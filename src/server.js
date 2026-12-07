@@ -188,7 +188,7 @@ export async function startServer({
         return json(response, 201, runner.start(input, { project, localSource }));
       }
       const route = path?.match(
-        /^\/api\/runs\/([a-f\d-]{36})(?:\/(stop|retry|import|approve|resume|finalize|export|delete))?$/,
+        /^\/api\/runs\/([a-f\d-]{36})(?:\/(stop|retry|import|approve|resume|finalize|clarify|export|delete))?$/,
       );
       if (route) {
         const [, id, action] = route;
@@ -203,6 +203,7 @@ export async function startServer({
           if (action === 'import') return json(response, 200, runner.import(id, input.text, { slotId: input.slotId }));
           if (action === 'retry') return json(response, 201, runner.retry(id, input.index, input.provider, input.model));
           if (action === 'resume') return json(response, 200, runner.resumeConsensus(id, input));
+          if (action === 'clarify') return json(response, 200, runner.clarify(id, input));
           if (action === 'finalize') return json(response, 200, runner.finalizeConsensus(id));
           if (action === 'delete') return json(response, 200, runner.delete(id));
           if (action === 'export') {

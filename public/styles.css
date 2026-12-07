@@ -605,3 +605,11 @@ textarea { resize: vertical; font: 0.88rem/1.55 ui-monospace, monospace; }
   .reviewer-slots { grid-template-columns: 1fr; }
   .folder-controls { flex-direction: column; }
 }
+
+.clarify-panel h2 { font-size: 1rem; margin: 0; }
+.clarify-turns { display: flex; flex-direction: column; gap: 0.7rem; margin: 0.8rem 0; max-height: 28rem; overflow-y: auto; }
+.chat-msg { border: 1px solid var(--line); border-radius: 10px; padding: 0.65rem 0.9rem; background: var(--panel-alt); max-width: 92%; }
+.chat-msg.agent { align-self: flex-start; }
+.chat-msg.user { align-self: flex-end; background: var(--lime-dim); border-color: var(--line-bright); }
+.chat-role { display: block; color: var(--muted); font-size: 0.75rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.25rem; }
+.clarify-form textarea { margin-bottom: 0.5rem; }

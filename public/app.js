@@ -367,6 +367,7 @@ function applyComposerMode() {
   $('classic-config').hidden = strategy !== 'classic';
 
   $('workflow-fields').hidden = existing;
+  $('clarify-option').hidden = strategy !== 'consensus';
   $('review-fields').hidden = !existing;
   $('review-instructions-fields').hidden = !existing;
   $('pasted-source').hidden = linked;
@@ -831,9 +832,117 @@ function buildClassicStepsView(run) {
   return wrap;
 }
 
+function buildClarifyTranscript(clarify, summaryText) {
+  const wrap = el('div', null, 'clarify-turns');
+  let agent = 0;
+  let user = 0;
+  for (const turn of clarify.transcript ?? []) {
+    const isUser = turn.role === 'user';
+    const msg = el('div', null, 'chat-msg ' + (isUser ? 'user' : 'agent'));
+    msg.append(el('span', isUser ? `You · answer ${++user}` : `${names[turn.source] ?? 'Lead Author'} · turn ${++agent}`, 'chat-role'));
+    const md = el('div', null, 'md-view');
+    md.innerHTML = renderMarkdownSafe(turn.text);
+    msg.append(md);
+    wrap.append(msg);
+  }
+  if (!summaryText) return wrap;
+  const det = el('details', null, 'round-card');
+  det.append(el('summary', summaryText), wrap);
+  return det;
+}
+
+function renderClarifyPanel(run) {
+  const panel = $('clarify-panel');
+  const c = run.consensus;
+  const clarify = run.mode === 'consensus' && c?.stage === 'clarifying' ? c.clarify : null;
+  panel.hidden = !clarify;
+  if (!clarify) {
+    delete panel.dataset.sig;
+    return;
+  }
+  const sig = [run.id, run.state, clarify.state, clarify.awaiting, clarify.transcript.length].join('|');
+  if (panel.dataset.sig === sig) return;
+  panel.dataset.sig = sig;
+
+  const head = el('div', null, 'aside-title');
+  head.append(
+    el('h2', `Discuss requirements · agent turn ${clarify.agentTurns} of ${clarify.maxTurns}`),
+    el('span', clarify.ready ? 'ready' : clarify.state, 'pill ' + (clarify.ready ? 'pill-lime' : clarify.state === 'running' ? 'pill-live' : '')),
+  );
+  panel.replaceChildren(head);
+
+  if (clarify.transcript.length) panel.append(buildClarifyTranscript(clarify));
+
+  const waitingForUser = run.state === 'waiting' && clarify.awaiting === 'user';
+  if (clarify.state === 'running') {
+    panel.append(buildLiveStreamBox('clarify', clarify.startedAt, run.live?.clarify));
+  } else if (clarify.awaiting === 'agent' && clarify.message) {
+    panel.append(el('p', clarify.message, 'help'));
+  }
+
+  const buttons = el('div', null, 'buttons');
+  const skip = el('button', 'Skip & draft plan now');
+  skip.type = 'button';
+  skip.onclick = () => void mutate('/clarify', { action: 'draft' });
+
+  if (waitingForUser) {
+    const form = el('form', null, 'clarify-form');
+    if (!clarify.limitReached && !clarify.ready) {
+      const answer = el('textarea');
+      answer.rows = 4;
+      answer.required = true;
+      answer.maxLength = 16000;
+      answer.placeholder = 'Answer the questions above (free text; you can pick suggested options or add your own)…';
+      const send = el('button', 'Send answer', 'primary');
+      send.type = 'submit';
+      buttons.append(send);
+      form.append(answer);
+      form.onsubmit = async event => {
+        event.preventDefault();
+        send.disabled = true;
+        const ok = await mutate('/clarify', { answer: answer.value });
+        if (!ok) send.disabled = false;
+      };
+    }
+    const brief = el('textarea');
+    brief.rows = 12;
+    brief.value = clarify.briefDraft || '';
+    brief.placeholder = 'Requirements brief (Markdown). Edit before confirming…';
+    const confirmBtn = el('button', 'Confirm brief & draft plan', clarify.ready || clarify.limitReached ? 'primary' : '');
+    confirmBtn.type = 'button';
+    confirmBtn.onclick = async () => {
+      if (!brief.value.trim()) return report(new Error('Enter a requirements brief, or skip.'));
+      confirmBtn.disabled = true;
+      const ok = await mutate('/clarify', { action: 'draft', brief: brief.value });
+      if (!ok) confirmBtn.disabled = false;
+    };
+    const showBrief = clarify.ready || clarify.limitReached;
+    const briefBox = el('details', null, 'clarify-brief');
+    briefBox.open = showBrief;
+    briefBox.append(
+      el('summary', clarify.ready
+        ? 'The agent has enough information: review and confirm the brief'
+        : clarify.limitReached
+          ? 'Discussion limit reached: confirm the brief'
+          : 'Requirements brief (edit, then confirm early if you like)'),
+      brief,
+      confirmBtn,
+    );
+    form.append(buttons, briefBox);
+    buttons.append(skip);
+    panel.append(form);
+  } else {
+    if (['failed', 'cancelled', 'interrupted', 'held', 'waiting'].includes(run.state)) buttons.append(skip);
+    panel.append(buttons);
+  }
+}
+
 function findPausedConsensusItems(run) {
   const c = run.consensus;
   if (!c) return [];
+  if (c.stage === 'clarifying' && c.clarify && c.clarify.awaiting === 'agent' && ['waiting', 'held', 'failed', 'interrupted', 'cancelled'].includes(c.clarify.state)) {
+    return [{ slotId: '', label: `Requirements discussion (${names[c.clarify.provider]})`, item: c.clarify }];
+  }
   if (c.stage === 'drafting' && c.initialDraft && ['waiting', 'held', 'failed', 'interrupted', 'cancelled'].includes(c.initialDraft.state)) {
     return [{ slotId: '', label: `Initial Plan Draft (${names[c.initialDraft.provider]})`, item: c.initialDraft }];
   }
@@ -871,7 +980,9 @@ function renderRun(run) {
     $('detail-eyebrow').textContent = 'Multi-Model Consensus Loop';
     const roundSummary = c.currentRound
       ? `Round ${c.currentRound} of ${c.maxRounds} · ${c.plans.length} plan version(s)`
-      : 'Drafting initial Plan v1';
+      : c.stage === 'clarifying'
+        ? `Requirements discussion · agent turn ${c.clarify?.agentTurns ?? 0} of ${c.clarify?.maxTurns ?? 5}`
+        : 'Drafting initial Plan v1';
     $('run-status').textContent = roundSummary + (run.workspaceDrift ? ' · workspace changed during run' : '');
   } else {
     $('detail-eyebrow').textContent = run.mode === 'review-revise'
@@ -907,7 +1018,8 @@ function renderRun(run) {
   }
 
   // Paused / waiting / held / failed action panel
-  const showActions = ['waiting', 'held', 'failed', 'cancelled', 'interrupted'].includes(run.state);
+  const showActions = ['waiting', 'held', 'failed', 'cancelled', 'interrupted'].includes(run.state) &&
+    !(run.consensus?.stage === 'clarifying' && run.consensus.clarify?.awaiting === 'user' && run.state === 'waiting');
   $('actions').hidden = !showActions;
   if (showActions) {
     if (run.mode === 'consensus') {
@@ -932,6 +1044,8 @@ function renderRun(run) {
     }
   }
 
+  renderClarifyPanel(run);
+
   // Tabs
   const tabsEl = $('detail-tabs');
   const contentEl = $('tab-content');
@@ -942,6 +1056,7 @@ function renderRun(run) {
     const hasPlans = c.plans.length > 0;
     const tabDefs = [
       ...(hasPlans ? [{ id: 'plan', label: c.settledPlan ? `Settled Plan (v${c.settledPlan.version}) ✓` : `Current Plan (v${c.plans.at(-1).version})` }] : []),
+      ...(c.brief ? [{ id: 'brief', label: 'Requirements Brief' }] : []),
       { id: 'report', label: 'Findings & Settlement Report' },
       { id: 'timeline', label: `Round Timeline (${c.rounds.length || 0})` },
       ...(docs.length >= 2 ? [{ id: 'diff', label: 'Plan Diff' }] : []),
@@ -1013,6 +1128,17 @@ function renderRun(run) {
           },
         }),
       );
+    } else if (activeTab === 'brief' && c.brief) {
+      contentEl.append(
+        buildDocumentViewer({
+          key: `${run.id}:brief`,
+          title: 'Confirmed Requirements Brief',
+          subtitle: `sha256:${c.brief.hash.slice(0, 10)}`,
+          text: c.brief.text,
+          filename: 'requirements-brief.md',
+        }),
+      );
+      if (c.clarify?.transcript?.length) contentEl.append(buildClarifyTranscript(c.clarify, 'Clarification transcript'));
     } else if (activeTab === 'report') {
       contentEl.append(
         buildDocumentViewer({
@@ -1344,6 +1470,7 @@ $('create').onsubmit = async event => {
         author: { provider: authorProv, ...authorChoice },
         reviewers,
         maxRounds: Number($('max-rounds').value) || 3,
+        ...(!existing && $('clarify-first').checked ? { clarify: true } : {}),
       };
     } else {
       const classicStep = idx => {

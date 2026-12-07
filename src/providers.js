@@ -20,7 +20,7 @@ const env = Object.fromEntries(
 const noShell = { env, timeout: 6000, maxBuffer: 256 * 1024, windowsHide: true };
 
 export const versionPolicy = {
-  claude: { min: '2.1.0', tested: '2.1.337' },
+  claude: { min: '2.1.302', tested: '2.1.337' },
   codex: { min: '0.150.0', tested: '0.173.0' },
   agy: { min: '1.5.14', tested: '1.5.25' },
 };

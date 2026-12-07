@@ -63,6 +63,9 @@
           <div id="workflow-fields">
             <label for="request">Task &amp; goals</label>
             <textarea id="request" rows="4" required placeholder="Describe what you want planned, reviewed, and settled across models…"></textarea>
+            <label id="clarify-option" class="inline-check">
+              <input id="clarify-first" type="checkbox" checked> Discuss requirements first (the Lead Author asks clarifying questions before drafting)
+            </label>
           </div>
 
           <div id="review-fields" class="review-fields" hidden>
@@ -224,6 +227,8 @@
             </form>
           </details>
         </section>
+
+        <section id="clarify-panel" class="actions clarify-panel" hidden></section>
 
         <div id="detail-tabs" class="tabs" role="tablist"></div>
 

@@ -4,10 +4,13 @@ import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  buildClarifyPrompt,
   buildConsensusReviewPrompt,
   buildConsensusRevisePrompt,
   buildInitialPlanPrompt,
   buildSettlementReport,
+  clarifyMaxTurns,
+  parseClarifyOutput,
   parseReviewVerdict,
   parseRevisionOutput,
   providerNames,
@@ -28,6 +31,10 @@ const modeRoles = { workflow: roles, review: ['Review'], 'review-revise': ['Revi
 const maximumArtifactBytes = 1024 * 1024;
 const modelPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:/\[\]-]{0,119}$/;
 const openStates = new Set(['queued', 'running', 'waiting', 'held']);
+const maxClarifyAnswerBytes = 16 * 1024;
+const maxClarifyBriefBytes = 64 * 1024;
+const maxClarifyTranscriptBytes = 256 * 1024;
+const pausedStates = ['waiting', 'held', 'failed', 'cancelled', 'interrupted'];
 const timestamps = () => new Date().toISOString();
 
 function sha256(text) {
@@ -101,12 +108,21 @@ function brief(run) {
 function collectConsensusProcesses(consensus) {
   if (!consensus) return [];
   const items = [];
+  if (consensus.clarify) items.push(consensus.clarify);
   if (consensus.initialDraft) items.push(consensus.initialDraft);
   for (const round of consensus.rounds ?? []) {
     for (const rev of round.reviews ?? []) items.push(rev);
     if (round.revision) items.push(round.revision);
   }
   return items;
+}
+
+function clarifyBytes(clarify) {
+  return (clarify.transcript ?? []).reduce((sum, turn) => sum + Buffer.byteLength(turn.text), 0);
+}
+
+function awaitingUser(c) {
+  return c?.stage === 'clarifying' && c.clarify?.awaiting === 'user';
 }
 
 function hasAnyLock(run) {
@@ -434,6 +450,7 @@ export class Runner extends EventEmitter {
     let stage = 'drafting';
     let currentRound = 0;
     let initialDraft;
+    let clarify;
 
     if (source) {
       plans.push({
@@ -453,6 +470,22 @@ export class Runner extends EventEmitter {
         ...(author.effort ? { effort: author.effort } : {}),
         state: 'pending',
       };
+      if (input.clarify === true) {
+        stage = 'clarifying';
+        clarify = {
+          provider: author.provider,
+          model: author.model,
+          ...(author.effort ? { effort: author.effort } : {}),
+          state: 'pending',
+          awaiting: 'agent',
+          maxTurns: clarifyMaxTurns,
+          agentTurns: 0,
+          ready: false,
+          limitReached: false,
+          briefDraft: '',
+          transcript: [],
+        };
+      }
     }
 
     const titleBase = source
@@ -484,6 +517,7 @@ export class Runner extends EventEmitter {
         stage,
         currentRound,
         outcome: undefined,
+        ...(clarify ? { clarify } : {}),
         ...(initialDraft ? { initialDraft } : {}),
         plans,
         rounds,
@@ -700,6 +734,70 @@ export class Runner extends EventEmitter {
 
         const c = run.consensus;
 
+        if (c.stage === 'clarifying') {
+          const clarify = c.clarify;
+          if (clarify.awaiting === 'user') {
+            clarify.state = 'waiting';
+            run.state = 'waiting';
+            this.save(run);
+            return;
+          }
+          if (clarify.provider === 'manual') {
+            clarify.state = 'waiting';
+            run.state = 'waiting';
+            this.save(run);
+            return;
+          }
+          clarify.state = 'running';
+          clarify.startedAt = timestamps();
+          run.state = 'running';
+          this.save(run);
+          const streamKey = 'clarify';
+
+          const result = await this.adapter(clarify.provider, {
+            prompt: buildClarifyPrompt({
+              prompt: run.prompt,
+              context: run.context,
+              localContext: ws.localContext,
+              transcript: clarify.transcript,
+              turn: clarify.agentTurns + 1,
+              maxTurns: clarify.maxTurns,
+              liveReadOnly: ws.liveReadOnly,
+              workspaceRoot: ws.workspaceRoot,
+            }),
+            model: clarify.model,
+            effort: clarify.effort,
+            workspaceRoot: ws.workspaceRoot,
+            liveReadOnly: ws.liveReadOnly,
+            allowWorkspaceHooks: ws.allowWorkspaceHooks,
+            signal: controller.signal,
+            onStart: info => {
+              clarify.process = info;
+              this.save(run);
+            },
+            onProgress: progress => {
+              clarify.events = typeof progress === 'number' ? progress : progress.events;
+              this.#setLiveStream(run.id, streamKey, progress);
+            },
+          });
+          this.#clearLiveStream(run.id, streamKey);
+
+          if (result.state === 'completed') {
+            this.#applyClarifyTurn(run, result.text, clarify.provider, result.telemetry);
+            return;
+          }
+
+          clarify.state = result.state;
+          clarify.message = result.message;
+          if (result.telemetry) clarify.telemetry = result.telemetry;
+          clarify.lock = result.state === 'interrupted';
+          if (!clarify.lock) delete clarify.process;
+          if (result.state === 'held') clarify.candidate = result.text;
+          run.state = result.state;
+          this.save(run);
+          return;
+        }
+
         if (c.stage === 'drafting') {
           const draft = c.initialDraft;
           if (draft.provider === 'manual') {
@@ -718,6 +816,7 @@ export class Runner extends EventEmitter {
             prompt: buildInitialPlanPrompt({
               prompt: run.prompt,
               context: run.context,
+              brief: c.brief?.text,
               localContext: ws.localContext,
               liveReadOnly: ws.liveReadOnly,
               workspaceRoot: ws.workspaceRoot,
@@ -810,6 +909,7 @@ export class Runner extends EventEmitter {
                       reviewerLabel: rev.label,
                       currentPlan,
                       previousRounds: priorRounds,
+                      brief: c.brief?.text,
                       localContext: ws.localContext,
                       liveReadOnly: ws.liveReadOnly,
                       workspaceRoot: ws.workspaceRoot,
@@ -935,6 +1035,7 @@ export class Runner extends EventEmitter {
               round: roundObj.round,
               currentPlan,
               reviews: roundObj.reviews,
+              brief: c.brief?.text,
               localContext: ws.localContext,
               liveReadOnly: ws.liveReadOnly,
               workspaceRoot: ws.workspaceRoot,
@@ -1000,6 +1101,85 @@ export class Runner extends EventEmitter {
     }
   }
 
+  #applyClarifyTurn(run, text, source, telemetry) {
+    const c = run.consensus;
+    const clarify = c.clarify;
+    const art = artifact(text, source, this.artifactsDir);
+    const parsed = parseClarifyOutput(text);
+    clarify.transcript.push({ role: 'agent', text: art.text, hash: art.hash, source, questions: parsed.questions });
+    clarify.agentTurns += 1;
+    clarify.ready = parsed.ready;
+    clarify.briefDraft = parsed.brief;
+    clarify.limitReached = clarify.agentTurns >= clarify.maxTurns || clarifyBytes(clarify) >= maxClarifyTranscriptBytes;
+    clarify.awaiting = 'user';
+    clarify.state = 'waiting';
+    if (telemetry) clarify.telemetry = telemetry;
+    delete clarify.process;
+    delete clarify.candidate;
+    delete clarify.message;
+    delete clarify.lock;
+    c.report = buildSettlementReport(run);
+    run.state = 'waiting';
+    this.save(run);
+  }
+
+  clarify(id, input = {}) {
+    const run = this.get(id);
+    const c = run.consensus;
+    if (run.mode !== 'consensus' || c?.stage !== 'clarifying' || !c.clarify) {
+      throw new Error('This run is not in the requirements discussion stage.');
+    }
+    const clarify = c.clarify;
+    if (['running', 'queued'].includes(run.state) || hasAnyLock(run)) {
+      throw new Error('Wait for the current agent turn to finish or stop the run first.');
+    }
+    this.ensureIdle(id);
+
+    if (input.action === 'draft' || input.action === 'skip') {
+      if (!pausedStates.includes(run.state)) throw new Error('The run is not paused for input.');
+      let briefArt;
+      if (input.brief !== undefined && input.action === 'draft') {
+        if (typeof input.brief !== 'string' || !input.brief.trim()) {
+          throw new Error('Enter a requirements brief, or skip to draft from the task alone.');
+        }
+        if (Buffer.byteLength(input.brief) > maxClarifyBriefBytes) throw new Error('The brief must fit within 64 KiB.');
+        briefArt = artifact(input.brief, 'user', this.artifactsDir);
+      }
+      if (briefArt) c.brief = { text: briefArt.text, hash: briefArt.hash, confirmedAt: timestamps() };
+      clarify.state = 'completed';
+      clarify.skipped = !briefArt;
+      delete clarify.process;
+      delete clarify.candidate;
+      delete clarify.message;
+      delete clarify.lock;
+      c.stage = 'drafting';
+      c.report = buildSettlementReport(run);
+      run.state = 'queued';
+      this.save(run);
+      void this.advance(run);
+      return this.get(id);
+    }
+
+    if (run.state !== 'waiting' || clarify.awaiting !== 'user') {
+      throw new Error('The agent is not waiting for an answer.');
+    }
+    const answer = typeof input.answer === 'string' ? input.answer.trim() : '';
+    if (!answer) throw new Error('Enter an answer.');
+    if (Buffer.byteLength(answer) > maxClarifyAnswerBytes) throw new Error('Answers must fit within 16 KiB.');
+    if (clarify.limitReached) throw new Error('The discussion limit was reached. Confirm the brief to continue.');
+    if (clarifyBytes(clarify) + Buffer.byteLength(answer) > maxClarifyTranscriptBytes) {
+      throw new Error('The discussion is too long. Confirm the brief to continue.');
+    }
+    clarify.transcript.push({ role: 'user', text: answer });
+    clarify.awaiting = 'agent';
+    clarify.state = 'pending';
+    c.report = buildSettlementReport(run);
+    run.state = 'queued';
+    this.save(run);
+    void this.advance(run);
+    return this.get(id);
+  }
+
   #applyCompletedConsensusReview(rev, text, source, telemetry) {
     const art = artifact(text, source, this.artifactsDir);
     const parsed = parseReviewVerdict(text);
@@ -1054,6 +1234,7 @@ export class Runner extends EventEmitter {
 
   #findPausedConsensusTarget(run, targetSlotId) {
     const c = run.consensus;
+    if (c.stage === 'clarifying') return { kind: 'clarify', item: c.clarify };
     if (c.stage === 'drafting') return { kind: 'draft', item: c.initialDraft };
     const roundObj = c.rounds.find(r => r.round === c.currentRound);
     if (c.stage === 'revising' && roundObj?.revision) {
@@ -1078,6 +1259,11 @@ export class Runner extends EventEmitter {
       const target = this.#findPausedConsensusTarget(run, options.slotId);
       if (!target || !['waiting', 'held', 'failed'].includes(target.item.state)) {
         throw new Error('No matching paused consensus step found.');
+      }
+      if (target.kind === 'clarify') {
+        if (target.item.awaiting !== 'agent') throw new Error('Answer the questions or confirm the brief instead.');
+        this.#applyClarifyTurn(run, text, 'manual');
+        return this.get(id);
       }
       if (target.kind === 'draft') {
         const art = artifact(text, 'manual', this.artifactsDir);
@@ -1121,6 +1307,10 @@ export class Runner extends EventEmitter {
         throw new Error('No held consensus output found.');
       }
       const acceptedSource = `${target.item.provider} (user accepted)`;
+      if (target.kind === 'clarify') {
+        this.#applyClarifyTurn(run, target.item.candidate, acceptedSource);
+        return this.get(id);
+      }
       if (target.kind === 'draft') {
         const art = artifact(target.item.candidate, acceptedSource, this.artifactsDir);
         target.item.state = 'completed';
@@ -1197,7 +1387,23 @@ export class Runner extends EventEmitter {
     }
     if (provider) checkStep(provider, model);
 
-    if (c.stage === 'drafting' && c.initialDraft) {
+    if (c.stage === 'clarifying' && c.clarify) {
+      const clarify = c.clarify;
+      if (clarify.awaiting === 'user') {
+        clarify.state = 'waiting';
+        run.state = 'waiting';
+        this.save(run);
+        return this.get(id);
+      }
+      if (provider) {
+        clarify.provider = provider;
+        clarify.model = model;
+        delete clarify.effort;
+      }
+      clarify.state = 'pending';
+      delete clarify.message;
+      delete clarify.candidate;
+    } else if (c.stage === 'drafting' && c.initialDraft) {
       if (provider) {
         c.initialDraft.provider = provider;
         c.initialDraft.model = model;
