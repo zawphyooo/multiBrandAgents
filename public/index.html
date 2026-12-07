@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MultiBrand Agents — Consensus Command Center</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <a href="/" class="brand" id="brand-home"><span aria-hidden="true">⌘</span> MultiBrand Agents</a>
+    <div class="header-meta">
+      <span class="local" id="connection">Connecting…</span>
+    </div>
+  </header>
+  <main>
+    <aside>
+      <div class="aside-title">
+        <h2>Run history</h2>
+        <button id="new-run" type="button" class="small-btn">+ New run</button>
+      </div>
+      <nav id="history" aria-label="Run history"></nav>
+      <div class="providers">
+        <div class="aside-title">
+          <h2>Providers</h2>
+          <button id="refresh-providers" type="button" class="icon-btn" title="Re-check local CLIs">↻</button>
+        </div>
+        <div id="providers"></div>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <p id="notice" role="status" hidden></p>
+
+      <section id="composer">
+        <p class="eyebrow">Multi-Agent Command Center</p>
+        <h1>New workflow</h1>
+
+        <form id="create">
+          <fieldset class="strategy-grid">
+            <legend>Workflow mode</legend>
+            <label class="strategy-card">
+              <input type="radio" name="workflow-strategy" value="consensus" checked>
+              <span class="strategy-title">Consensus Settlement Loop <span class="pill pill-lime">Recommended</span></span>
+              <span class="strategy-desc">All selected peer models review in parallel, arbitrate disagreements, and loop until every reviewer marks <strong>SETTLED</strong> — delivering a Final Plan + Per-Model Findings Report.</span>
+            </label>
+            <label class="strategy-card">
+              <input type="radio" name="workflow-strategy" value="classic">
+              <span class="strategy-title">Single-Pass Pipeline</span>
+              <span class="strategy-desc">Classic fixed pass (Plan → Review → Revise, or Review only) without multi-round re-verification.</span>
+            </label>
+          </fieldset>
+
+          <fieldset class="mode">
+            <legend>Starting point</legend>
+            <div class="mode-options">
+              <label><input type="radio" name="plan-source" value="generate" checked> Draft a new plan from task</label>
+              <label><input type="radio" name="plan-source" value="existing"> Start from an existing plan (.md)</label>
+            </div>
+          </fieldset>
+
+          <div id="workflow-fields">
+            <label for="request">Task &amp; goals</label>
+            <textarea id="request" rows="4" required placeholder="Describe what you want planned, reviewed, and settled across models…"></textarea>
+          </div>
+
+          <div id="review-fields" class="review-fields" hidden>
+            <fieldset class="mode">
+              <legend>Existing plan source</legend>
+              <div class="mode-options">
+                <label><input type="radio" name="document-source" value="paste" checked> Paste Markdown</label>
+                <label><input type="radio" name="document-source" value="local"> Link file from project folder</label>
+              </div>
+            </fieldset>
+            <div id="pasted-source">
+              <label for="source">Existing plan Markdown</label>
+              <textarea id="source" rows="7" placeholder="# Plan Title&#10;&#10;Paste your Markdown plan here…"></textarea>
+            </div>
+          </div>
+
+          <details class="advanced" id="local-folder" open>
+            <summary id="folder-summary">Project workspace folder &amp; codebase access (optional)</summary>
+            <label for="folder-path">Local repository / folder path</label>
+            <div class="buttons folder-controls">
+              <input type="text" id="folder-path" placeholder="/Users/you/path/to/project" autocomplete="off">
+              <button type="button" id="browse-folder">Inspect folder</button>
+              <button type="button" id="clear-folder" hidden>Clear</button>
+            </div>
+            <div id="folder-meta" class="folder-meta" hidden>
+              <p id="folder-status" role="status"></p>
+              <p id="folder-git" class="git-badge" hidden></p>
+              <p id="folder-warnings" class="warn-box" hidden></p>
+            </div>
+
+            <div id="workspace-access-box" class="access-box" hidden>
+              <fieldset class="mode">
+                <legend>How should agents inspect this codebase?</legend>
+                <div class="mode-options">
+                  <label><input type="radio" name="workspace-access" value="live-readonly" checked> Live Read-Only Repo Access (agents explore files directly)</label>
+                  <label><input type="radio" name="workspace-access" value="scratch"> Selected Reference Files Only (isolated scratch folder)</label>
+                </div>
+              </fieldset>
+              <label id="trust-hooks-wrap" class="inline-check" hidden>
+                <input type="checkbox" id="trust-workspace-hooks">
+                Trust workspace <code>.agents/hooks.json</code> for live Antigravity runs
+              </label>
+            </div>
+
+            <div id="local-source-fields" hidden>
+              <label for="local-source">Markdown file to review &amp; settle</label>
+              <select id="local-source"></select>
+              <div id="linked-source-summary" class="buttons linked-source-summary" hidden>
+                <p id="linked-source-path" class="help" role="status"></p>
+                <button id="unlink-source" type="button" class="small-btn">Switch to paste</button>
+              </div>
+            </div>
+
+            <details id="folder-files" hidden>
+              <summary id="refs-summary">Pinned reference files (optional priority context)</summary>
+              <input type="text" id="filter-files" placeholder="Filter files by name or path…" autocomplete="off">
+              <fieldset id="reference-files" aria-label="Reference files"></fieldset>
+            </details>
+          </details>
+
+          <details class="advanced">
+            <summary id="context-summary">Focus instructions &amp; project constraints (optional)</summary>
+            <div id="review-instructions-fields" hidden>
+              <label for="instructions">Review focus / criteria</label>
+              <textarea id="instructions" rows="2" placeholder="e.g., Focus on security boundaries, crash recovery, and MVP simplicity…"></textarea>
+            </div>
+            <label for="context">Extra context or architectural constraints</label>
+            <textarea id="context" rows="3" placeholder="Tech stack, non-goals, performance constraints, or environment notes…"></textarea>
+          </details>
+
+          <section id="consensus-config" class="config-panel">
+            <div class="config-header">
+              <div>
+                <h2>Consensus participants &amp; loop bounds</h2>
+                <p class="help">Peer reviewers evaluate each plan version in parallel. If any reviewer finds blocking issues or disagreements, the Lead Author revises and re-submits until all reviewers mark <strong>SETTLED</strong>.</p>
+              </div>
+              <div class="rounds-picker">
+                <label for="max-rounds">Max rounds</label>
+                <select id="max-rounds">
+                  <option value="2">2 rounds</option>
+                  <option value="3" selected>3 rounds (default)</option>
+                  <option value="4">4 rounds</option>
+                  <option value="5">5 rounds</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="consensus-roles">
+              <div id="author-card-slot"></div>
+              <div class="reviewers-box">
+                <label class="box-label">Peer Reviewers Panel (select 1–4 models to verify &amp; settle)</label>
+                <div id="reviewer-slots" class="reviewer-slots"></div>
+              </div>
+            </div>
+          </section>
+
+          <section id="classic-config" hidden>
+            <label id="revise-option" class="inline-check" hidden>
+              <input id="revise-after-review" type="checkbox" checked> Revise plan after review
+            </label>
+            <div id="selectors" class="selectors"></div>
+          </section>
+
+          <div id="model-datalists"></div>
+
+          <button id="start" class="primary" type="submit" disabled>
+            <span id="start-label">Start consensus loop</span> <span aria-hidden="true">→</span>
+          </button>
+        </form>
+      </section>
+
+      <section id="detail" hidden>
+        <div class="detail-top">
+          <div>
+            <p id="detail-eyebrow" class="eyebrow">Workflow run</p>
+            <h1 id="run-title"></h1>
+            <div class="status-bar">
+              <span id="run-badge" class="pill"></span>
+              <span id="run-status" class="sub-inline"></span>
+              <span id="linked-folder" class="git-badge" hidden></span>
+            </div>
+          </div>
+          <div class="detail-buttons">
+            <button id="stop" class="danger" type="button" hidden>Stop run</button>
+            <button id="delete-run" class="ghost-danger" type="button" hidden>Delete</button>
+          </div>
+        </div>
+
+        <section id="unsettled-banner" class="banner-warn" hidden>
+          <div>
+            <h2 id="unsettled-title">Max rounds reached before unanimous settlement</h2>
+            <p id="unsettled-desc" class="help">Inspect the Findings &amp; Settlement Report to review remaining disagreements, run an extra settlement round, or accept the current plan version as final.</p>
+          </div>
+          <div class="buttons">
+            <button id="add-round-btn" class="primary" type="button">+1 Settlement Round (Revise &amp; Re-verify)</button>
+            <button id="finalize-btn" type="button">Accept Current Plan as Final</button>
+          </div>
+        </section>
+
+        <section id="actions" class="actions" hidden>
+          <div class="aside-title">
+            <h2 id="action-title"></h2>
+            <div class="buttons">
+              <button id="approve" class="primary" type="button" hidden>Accept output &amp; continue</button>
+              <button id="resume-step" type="button" hidden>Retry failed step</button>
+            </div>
+          </div>
+          <p id="step-message"></p>
+          <details id="replace-output" open>
+            <summary id="replace-summary">Supply or replace with pasted Markdown</summary>
+            <form id="import-form">
+              <input type="hidden" id="import-slot-id" value="">
+              <label id="import-label" for="import-text">Paste Markdown output</label>
+              <textarea id="import-text" rows="6" required placeholder="# Heading&#10;&#10;Paste Markdown from another session or editor…"></textarea>
+              <div class="buttons">
+                <label class="file-button file-picker">Load .md file <input id="file" type="file" accept=".md,.markdown,.txt,text/plain,text/markdown"></label>
+                <button class="primary" type="submit">Save Markdown &amp; continue</button>
+              </div>
+            </form>
+          </details>
+        </section>
+
+        <div id="detail-tabs" class="tabs" role="tablist"></div>
+
+        <section id="export-modal" class="export-bar" hidden>
+          <form id="export-form" class="export-form">
+            <strong id="export-heading">Save to project folder</strong>
+            <div class="export-inputs">
+              <input type="text" id="export-root" placeholder="/absolute/path/to/project" required>
+              <input type="text" id="export-file" placeholder="settled-plan.md" required>
+              <button type="submit" class="primary small-btn">Save file</button>
+              <button type="button" id="export-cancel" class="small-btn">Cancel</button>
+            </div>
+            <p id="export-feedback" class="help" hidden></p>
+          </form>
+        </section>
+
+        <div id="tab-content"></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>
