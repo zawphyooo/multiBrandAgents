@@ -2,12 +2,11 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const maxFile = 1024 * 1024;
-const maxContext = 256 * 1024;
 const allowedFile = /^(?:Dockerfile|Makefile|Procfile|Gemfile|Rakefile)|(?:\.(?:md|markdown|txt|js|mjs|cjs|jsx|ts|tsx|json|jsonc|html|css|scss|py|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|hpp|cs|sql|toml|ya?ml|sh|bash|zsh|vue|svelte|astro|graphql|gql|proto|prisma|xml))$/i;
 const exportableMarkdown = /\.(?:md|markdown|txt)$/i;
 const excluded = new Set(['node_modules', 'vendor', 'dist', 'build', 'coverage', 'target', 'out', '__pycache__']);
@@ -175,30 +174,84 @@ export async function listLocal(input) {
   return { root, files, truncated, git, customizations };
 }
 
-export async function linkWorkspace(input) {
+export const maxProjectFolders = 5;
+
+// Every run's folders, primary first. Old runs only have `project`.
+export function runProjects(run) {
+  if (Array.isArray(run?.projects) && run.projects.length) return run.projects;
+  return run?.project ? [run.project] : [];
+}
+
+// Short unique display name per folder (basename, with " (2)" suffixes on collisions).
+export function folderNames(projects) {
+  const seen = new Map();
+  return projects.map(project => {
+    const base = basename(project.root) || project.root;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return count > 1 ? `${base} (${count})` : base;
+  });
+}
+
+// `limits` comes from Settings -> Limits ({ referenceFilesMax, referenceContextKiB }); defaults match the built-in values.
+// Links one folder. Pass `shared` ({ filesLeft, budget }) to account several folders against one total.
+export async function linkWorkspace(input, limits = {}, shared) {
+  const maxFiles = limits.referenceFilesMax ?? 25;
+  const contextBytes = (limits.referenceContextKiB ?? 256) * 1024;
   if (!input) return undefined;
   const root = await folder(input.root);
   const accessMode = input.accessMode === 'live-readonly' ? 'live-readonly' : 'scratch';
   const allowWorkspaceHooks = Boolean(input.allowWorkspaceHooks);
   const files = input.files ?? [];
-  if (!Array.isArray(files) || files.length > 25) throw new Error('Select up to 25 reference files.');
-  let budget = maxContext;
+  const filesLeft = shared ? shared.filesLeft : maxFiles;
+  if (!Array.isArray(files) || files.length > filesLeft) {
+    throw new Error(shared
+      ? `Select up to ${maxFiles} reference files in total across all folders (Settings → Limits).`
+      : `Select up to ${maxFiles} reference files (Settings → Limits).`);
+  }
+  let budget = shared ? shared.budget : contextBytes;
   const refs = [];
   for (const file of new Set(files)) {
-    const data = await readLocal(root, file, budget);
+    const data = await readLocal(root, file, Math.min(budget, maxFile)).catch(error => {
+      if (/size limit|too large/.test(error.message)) {
+        throw new Error(`${error.message} Reference files may total ${contextBytes / 1024} KiB${shared ? ' across all folders' : ''} (Settings → Limits).`);
+      }
+      throw error;
+    });
     budget -= Buffer.byteLength(data.text);
     refs.push({ file, hash: data.hash });
+  }
+  if (shared) {
+    shared.filesLeft -= refs.length;
+    shared.budget = budget;
   }
   const [git, customizations] = await Promise.all([gitSnapshot(root), inspectCustomizations(root)]);
   return { root, refs, accessMode, allowWorkspaceHooks, git, customizations };
 }
 
-export async function loadContext(project) {
+// Links up to maxProjectFolders folders. Reference file count and context size are totals across all of them.
+export async function linkWorkspaces(inputs, limits = {}) {
+  if (!Array.isArray(inputs) || !inputs.length) return [];
+  if (inputs.length > maxProjectFolders) throw new Error(`Link at most ${maxProjectFolders} folders per run.`);
+  const shared = {
+    filesLeft: limits.referenceFilesMax ?? 25,
+    budget: (limits.referenceContextKiB ?? 256) * 1024,
+  };
+  const projects = [];
+  for (const input of inputs) {
+    const project = await linkWorkspace(input, limits, shared);
+    if (projects.some(item => item.root === project.root)) throw new Error(`Folder "${project.root}" is linked twice.`);
+    projects.push(project);
+  }
+  return projects;
+}
+
+export async function loadContext(project, { contextKiB = 256 } = {}) {
   if (!project?.refs?.length) return [];
-  let budget = maxContext;
+  let budget = contextKiB * 1024;
   const parts = [];
   for (const ref of project.refs) {
-    const data = await readLocal(project.root, ref.file, budget);
+    const data = await readLocal(project.root, ref.file, Math.min(budget, maxFile));
     budget -= Buffer.byteLength(data.text);
     if (data.hash !== ref.hash) {
       throw new Error(`Linked reference file "${ref.file}" changed on disk. Start a new run to use the updated version.`);
@@ -208,11 +261,39 @@ export async function loadContext(project) {
   return parts;
 }
 
-export async function exportMarkdown(rootInput, targetFile, content, { overwrite = false } = {}) {
-  if (typeof content !== 'string' || !content.trim() || Buffer.byteLength(content) > maxFile) {
-    throw new Error('Artifact content must be non-empty Markdown up to 1 MiB.');
+// Creates a missing output folder (and missing parents). The nearest existing ancestor must be a real directory.
+async function ensureFolder(input) {
+  if (typeof input !== 'string' || !isAbsolute(input) || input.length > 4096) {
+    throw new Error('Enter an absolute local folder path.');
   }
-  const root = await folder(rootInput);
+  const target = resolve(input);
+  let ancestor = target;
+  while (!(await lstat(ancestor).catch(() => null))) {
+    const parent = dirname(ancestor);
+    if (parent === ancestor) throw new Error('Local folder was not found.');
+    ancestor = parent;
+  }
+  if (!(await stat(ancestor).catch(() => null))?.isDirectory()) throw new Error(`"${ancestor}" is not a directory.`);
+  await mkdir(target, { recursive: true, mode: 0o755 });
+  return folder(target);
+}
+
+export async function exportMarkdown(rootInput, targetFile, content, { overwrite = false, createRoot = false, maxBytes = maxFile } = {}) {
+  if (typeof content !== 'string' || !content.trim() || Buffer.byteLength(content) > maxBytes) {
+    throw new Error(`Artifact content must be non-empty Markdown up to ${Math.round(maxBytes / 1024)} KiB (Settings → Limits).`);
+  }
+  let root;
+  try {
+    root = await folder(rootInput);
+  } catch (error) {
+    if (error.message !== 'Local folder was not found.') throw error;
+    if (!createRoot) {
+      const err = new Error(`Folder "${rootInput}" does not exist yet.`);
+      err.code = 'ENOROOT';
+      throw err;
+    }
+    root = await ensureFolder(rootInput);
+  }
   const parts = safeParts(targetFile.trim(), { markdownOnly: true });
   let currentDir = root;
   for (const dirPart of parts.slice(0, -1)) {
@@ -245,4 +326,25 @@ export async function exportMarkdown(rootInput, targetFile, content, { overwrite
     throw error;
   }
   return { root, file: parts.join('/'), path: finalPath, bytes: Buffer.byteLength(content) };
+}
+
+// Reads reference files from every linked folder against one shared context budget.
+// With several folders each label names its folder so agents can tell identical file names apart.
+export async function loadContexts(projects, { contextKiB = 256 } = {}) {
+  const list = (projects ?? []).filter(Boolean);
+  if (list.length <= 1) return loadContext(list[0], { contextKiB });
+  const names = folderNames(list);
+  let budget = contextKiB * 1024;
+  const parts = [];
+  for (const [index, project] of list.entries()) {
+    for (const ref of project.refs ?? []) {
+      const data = await readLocal(project.root, ref.file, Math.min(budget, maxFile));
+      budget -= Buffer.byteLength(data.text);
+      if (data.hash !== ref.hash) {
+        throw new Error(`Linked reference file "${ref.file}" in folder "${names[index]}" changed on disk. Start a new run to use the updated version.`);
+      }
+      parts.push([`Local reference file ${ref.file} in folder "${names[index]}" (sha256:${ref.hash.slice(0, 12)})`, data.text]);
+    }
+  }
+  return parts;
 }

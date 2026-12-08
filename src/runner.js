@@ -1,7 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   buildClarifyPrompt,
@@ -9,13 +10,12 @@ import {
   buildConsensusRevisePrompt,
   buildInitialPlanPrompt,
   buildSettlementReport,
-  clarifyMaxTurns,
   parseClarifyOutput,
   parseReviewVerdict,
   parseRevisionOutput,
   providerNames,
 } from './consensus.js';
-import { gitSnapshot, loadContext, readLocal } from './local-files.js';
+import { folderNames, gitSnapshot, loadContexts, readLocal, runProjects } from './local-files.js';
 import {
   buildPrompt,
   groupSignal,
@@ -23,13 +23,16 @@ import {
   processIdentity,
   providers,
   runProvider,
+  toolCatalog,
+  validateAllowTools,
   validEfforts,
 } from './providers.js';
+import { ApprovalBroker, askableFor } from './approvals.js';
+import { defaultLimits, modelPattern, providerIdPattern, runBudgetHardCap, runLimitSpecs, validateRunOverrides } from './settings.js';
 
 const roles = ['Plan', 'Review', 'Revise'];
 const modeRoles = { workflow: roles, review: ['Review'], 'review-revise': ['Review', 'Revise'] };
-const maximumArtifactBytes = 1024 * 1024;
-const modelPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:/\[\]-]{0,119}$/;
+const defaultArtifactBytes = 1024 * 1024;
 const openStates = new Set(['queued', 'running', 'waiting', 'held']);
 const maxClarifyAnswerBytes = 16 * 1024;
 const maxClarifyBriefBytes = 64 * 1024;
@@ -37,13 +40,27 @@ const maxClarifyTranscriptBytes = 256 * 1024;
 const pausedStates = ['waiting', 'held', 'failed', 'cancelled', 'interrupted'];
 const timestamps = () => new Date().toISOString();
 
+// Optional "Plan output" destination chosen in the run form; only remembered here, written on Save.
+function normalizeOutput(output) {
+  if (output == null) return undefined;
+  const root = typeof output.root === 'string' ? output.root.trim() : '';
+  const file = typeof output.file === 'string' && output.file.trim() ? output.file.trim() : 'plan.md';
+  if (!root) return undefined;
+  if (!isAbsolute(root) || root.length > 4096) throw new Error('Plan output folder must be an absolute path.');
+  if (isAbsolute(file) || file.includes('\\') || file.split('/').some(part => part === '..' || part === '') ||
+      !/\.(?:md|markdown)$/i.test(file) || file.length > 512) {
+    throw new Error('Plan output file must be a relative .md path such as plan.md or docs/plan.md.');
+  }
+  return { root, file };
+}
+
 function sha256(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function artifact(text, source, artifactsDir) {
-  if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > maximumArtifactBytes) {
-    throw new Error('Markdown must contain text and fit within 1 MiB.');
+export function artifact(text, source, artifactsDir, maxBytes = defaultArtifactBytes) {
+  if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > maxBytes) {
+    throw new Error(`Markdown must contain text and fit within ${Math.round(maxBytes / 1024)} KiB (Settings → Limits).`);
   }
   const hash = sha256(text);
   if (artifactsDir) {
@@ -69,7 +86,7 @@ function artifact(text, source, artifactsDir) {
 }
 
 function checkStep(provider, model, effort) {
-  if (!providers.includes(provider)) throw new Error('Unknown provider.');
+  if (!providers.includes(provider) && !providerIdPattern.test(String(provider))) throw new Error('Unknown provider.');
   if (model != null && (typeof model !== 'string' || !modelPattern.test(model))) {
     throw new Error('Invalid model identifier.');
   }
@@ -78,8 +95,8 @@ function checkStep(provider, model, effort) {
   }
 }
 
-function sourceDocument(text, name, artifactsDir) {
-  const { hash } = artifact(text, 'user', artifactsDir);
+function sourceDocument(text, name, artifactsDir, maxBytes) {
+  const { hash } = artifact(text, 'user', artifactsDir, maxBytes);
   const label = typeof name === 'string' ? name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 200) : '';
   return label ? { text, hash, name: label } : { text, hash };
 }
@@ -133,10 +150,16 @@ function hasAnyLock(run) {
 }
 
 export class Runner extends EventEmitter {
-  constructor(file, adapter = runProvider) {
+  // hooks (optional, supplied by the server): check(providerId) throws if unusable; name(id); liveAllowed(id);
+  // defaultMaxRounds(). Without hooks only the built-in providers are accepted.
+  constructor(file, adapter = runProvider, hooks = {}) {
     super();
     this.adapter = adapter;
+    this.hooks = hooks;
     this.liveStreams = new Map();
+    this.approvals = new ApprovalBroker();
+    this.approvalReleases = new Map();
+    this.approvals.on('change', id => this.emit('update', id));
     this.artifactsDir = file && file !== ':memory:' ? join(dirname(file), 'artifacts') : null;
     if (this.artifactsDir) mkdirSync(this.artifactsDir, { recursive: true, mode: 0o700 });
 
@@ -147,6 +170,7 @@ export class Runner extends EventEmitter {
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, created TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS run_summaries (id TEXT PRIMARY KEY, created TEXT NOT NULL, summary TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS run_translations (id TEXT PRIMARY KEY, count INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, owner INTEGER NOT NULL);
     `);
     this.saveRow = this.db.prepare('INSERT INTO runs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
@@ -154,10 +178,148 @@ export class Runner extends EventEmitter {
     this.deleteRow = this.db.prepare('DELETE FROM runs WHERE id=?');
     this.deleteSummary = this.db.prepare('DELETE FROM run_summaries WHERE id=?');
     this.lookup = this.db.prepare('SELECT data FROM runs WHERE id=?');
+    this.translationCount = this.db.prepare('SELECT count FROM run_translations WHERE id=?');
+    this.bumpTranslations = this.db.prepare('INSERT INTO run_translations VALUES (?, 1) ON CONFLICT(id) DO UPDATE SET count=count+1');
+    this.deleteTranslations = this.db.prepare('DELETE FROM run_translations WHERE id=?');
     this.summaryRows = this.db.prepare('SELECT summary FROM run_summaries ORDER BY created DESC, rowid DESC');
     this.rows = this.db.prepare('SELECT id, created, data FROM runs ORDER BY created DESC, rowid DESC');
 
     this.#backfillSummaries();
+  }
+
+  // Effective run limits: Settings -> Limits via hooks.limits(), always clamped to the hard ceilings in code.
+  #limits() {
+    const configured = this.hooks.limits?.() ?? {};
+    const out = defaultLimits();
+    for (const [key, spec] of Object.entries(runLimitSpecs)) {
+      const value = configured[key];
+      if (Number.isInteger(value) && value >= spec.min && value <= spec.max) out[key] = value;
+    }
+    if (out.totalRoundsCeiling < out.maxRoundsCeiling) out.totalRoundsCeiling = out.maxRoundsCeiling;
+    return out;
+  }
+
+  #artifactMax() {
+    return this.#limits().artifactMaxKiB * 1024;
+  }
+
+  // Counts real provider calls against the run's optional budget. Returns true (and pauses the run
+  // as `budget-reached`) when `calls` more calls would exceed it; nothing has been started in that case.
+  #pauseForBudget(run, calls = 1) {
+    const budget = run.maxModelCalls ?? 0;
+    const used = run.callsUsed ?? 0;
+    if (budget > 0 && used + calls > budget) {
+      const c = run.consensus;
+      c.budgetPause = { stage: c.stage, needed: calls, callsUsed: used, budget, at: timestamps() };
+      c.outcome = 'budget-reached';
+      c.report = buildSettlementReport(run);
+      run.state = 'budget-reached';
+      this.save(run);
+      return true;
+    }
+    run.callsUsed = used + calls;
+    return false;
+  }
+
+  /** Counts one on-demand translation call on the run. Not part of the consensus model-call budget. */
+  recordTranslation(id) {
+    if (!this.lookup.get(id)) return 0;
+    this.bumpTranslations.run(id);
+    return this.translationCount.get(id).count;
+  }
+
+  #checkStep(provider, model, effort) {
+    checkStep(provider, model, effort);
+    if (providerIdPattern.test(String(provider)) && !this.hooks.check) throw new Error('Unknown provider.');
+    this.hooks.check?.(provider);
+  }
+
+  #name(provider) {
+    return this.hooks.name?.(provider) ?? providerNames[provider] ?? provider;
+  }
+
+  // Live read-only repo access is only granted to providers allowed to see it (never API/custom agents).
+  #live(ws, provider) {
+    return Boolean(ws.liveReadOnly) && (this.hooks.liveAllowed ? this.hooks.liveAllowed(provider) : true);
+  }
+
+  /**
+   * Per-call tool options for one item: the allowlist (item override > per-run override > Settings default,
+   * filtered to what the provider supports), the live/scratch decision (write/exec tools force scratch),
+   * and the live "ask me" approval channel (Claude only). Records what was allowed on the item.
+   */
+  #callOpts(run, item, ws, streamKey) {
+    const provider = item.provider;
+    const catalog = toolCatalog[provider] ?? {};
+    const supported = Object.keys(catalog).length > 0;
+    // Tool restrictions OFF: built-in CLIs get full tool access; nothing is denied, allow-listed, asked or forced to scratch.
+    if (run.toolRestrictions === false && Object.hasOwn(toolCatalog, provider)) {
+      delete item.allowed;
+      return { live: this.#live(ws, provider), allow: [], approval: undefined, unrestricted: true, extraWorkspaces: this.#live(ws, provider) ? ws.extraWorkspaces ?? [] : [] };
+    }
+    const requested = item.allowTools ?? run.overrides?.allowTools ?? this.hooks.allowTools?.(provider) ?? [];
+    const allow = supported ? requested.filter(name => Object.hasOwn(catalog, name)) : [];
+    const writes = allow.some(name => catalog[name] === 'write');
+    const wantsLive = this.#live(ws, provider);
+    const live = wantsLive && !writes;
+    if (allow.length) item.allowed = { tools: allow, scratch: wantsLive && writes ? true : !wantsLive };
+    else delete item.allowed;
+    let approval;
+    const ask = provider === 'claude' && (run.overrides?.askTools ?? this.hooks.toolApproval?.(provider) === 'ask');
+    if (ask && this.approvals.baseUrl) {
+      const { token, release } = this.approvals.register({
+        runId: run.id,
+        itemKey: streamKey,
+        timeoutMs: (ws.timeoutMinutes ?? this.hooks.timeoutMinutes?.(provider) ?? 15) * 60_000,
+        live,
+        onDecision: record => {
+          item.approvals = [...(item.approvals ?? []), record].slice(-50);
+          this.save(run);
+        },
+      });
+      this.approvalReleases.set(`${run.id}:${streamKey}`, release);
+      approval = { url: `${this.approvals.baseUrl}/api/approvals/request`, token, askTools: askableFor({ live }) };
+    }
+    return {
+      live,
+      allow,
+      approval,
+      extraWorkspaces: live ? ws.extraWorkspaces ?? [] : [],
+    };
+  }
+
+  #applyDenials(item, result) {
+    if (result.denials?.length) item.denials = result.denials;
+    else delete item.denials;
+  }
+
+  // Every linked folder with whether this provider may read it live (used by the prompt's access instruction).
+  #folders(ws, provider, liveOverride) {
+    const live = liveOverride ?? this.#live(ws, provider);
+    return (ws.folders ?? []).map(item => ({ ...item, live: live && item.mode === 'live-readonly' }));
+  }
+
+  // Live folders other than the working directory; claude/agy receive them via --add-dir.
+  #extraWorkspaces(ws, provider) {
+    return this.#live(ws, provider) ? ws.extraWorkspaces ?? [] : [];
+  }
+
+  // Stores the frozen folder list and per-run overrides on a new run.
+  #attachWorkspace(run, { project, projects, overrides }) {
+    const list = projects?.length ? projects : project ? [project] : [];
+    if (list.length) {
+      run.project = list[0];
+      run.projects = list;
+    }
+    if (overrides) run.overrides = overrides;
+    // Snapshot: the per-run override wins, else the Settings default at the moment the run was created.
+    run.toolRestrictions = overrides?.toolRestrictions ?? this.hooks.toolRestrictions?.() ?? true;
+    if (overrides?.referenceContextKiB) run.limits.referenceContextKiB = overrides.referenceContextKiB;
+  }
+
+  #recordLabels(run, providerIds) {
+    const labels = (run.providerLabels ??= {});
+    for (const id of providerIds) if (id && id !== 'manual') labels[id] = this.#name(id);
   }
 
   #backfillSummaries() {
@@ -184,7 +346,19 @@ export class Runner extends EventEmitter {
       if (owner && owner !== process.pid) {
         let active = true;
         try { process.kill(owner, 0); } catch (error) { if (error.code === 'ESRCH') active = false; }
-        if (active) throw new Error('Another Command Center already owns this data directory.');
+        if (active && process.platform !== 'win32') {
+          // A reused PID that is not a Node process cannot be the owner; treat the lease as stale.
+          try {
+            const command = execFileSync('ps', ['-o', 'command=', '-p', String(owner)], { encoding: 'utf8', timeout: 2000 });
+            if (!/\bnode\b/.test(command)) active = false;
+          } catch { /* keep active when ps is unavailable */ }
+        }
+        if (active) {
+          throw new Error(
+            `Another Command Center (PID ${owner}) already owns this data directory. ` +
+            `Use its open browser tab, or stop it first (for example: kill -INT ${owner}).`,
+          );
+        }
       }
       this.db.prepare("INSERT OR REPLACE INTO leases VALUES ('server', ?)").run(process.pid);
       this.db.exec('COMMIT');
@@ -206,6 +380,11 @@ export class Runner extends EventEmitter {
     const row = this.lookup.get(id);
     if (!row) throw new Error('Run was not found.');
     const run = JSON.parse(row.data);
+    // On-demand translations are kept outside the run JSON so they never race the active run's saves.
+    const translations = this.translationCount.get(id)?.count;
+    if (translations) run.translations = translations;
+    const pendingApprovals = this.approvals.list(id);
+    if (pendingApprovals.length) run.pendingApprovals = pendingApprovals;
     const activeStreams = this.liveStreams.get(id);
     if (activeStreams && activeStreams.size > 0) {
       run.live = Object.fromEntries(activeStreams.entries());
@@ -247,6 +426,12 @@ export class Runner extends EventEmitter {
   }
 
   #clearLiveStream(runId, targetKey) {
+    for (const key of [...this.approvalReleases.keys()]) {
+      if (key === `${runId}:${targetKey}` || (!targetKey && key.startsWith(`${runId}:`))) {
+        this.approvalReleases.get(key)();
+        this.approvalReleases.delete(key);
+      }
+    }
     const map = this.liveStreams.get(runId);
     if (!map) return;
     if (targetKey) map.delete(targetKey);
@@ -263,6 +448,7 @@ export class Runner extends EventEmitter {
     try {
       this.deleteRow.run(id);
       this.deleteSummary.run(id);
+      this.deleteTranslations.run(id);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -327,20 +513,22 @@ export class Runner extends EventEmitter {
     }
   }
 
-  start(input, { project, localSource } = {}) {
+  start(input, { project, projects, localSource } = {}) {
+    const output = normalizeOutput(input.output);
     if (!input || typeof input !== 'object') throw new Error('Run input is required.');
     const mode = input.mode ?? 'workflow';
-    if (mode === 'consensus') return this.#startConsensus(input, { project, localSource });
+    if (mode === 'consensus') return this.#startConsensus(input, { project, projects, localSource, output });
 
     if (!Object.hasOwn(modeRoles, mode)) throw new Error('Unknown run mode.');
     const existingDocument = mode !== 'workflow';
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
     const context = input.context ?? '';
+    const limits = this.#limits();
     if (existingDocument ? Buffer.byteLength(prompt) > 32_768 : !prompt || Buffer.byteLength(prompt) > 32_768) {
       throw new Error(existingDocument ? 'Review instructions must fit within 32 KiB.' : 'Enter a request up to 32 KiB.');
     }
-    if (typeof context !== 'string' || Buffer.byteLength(context) > 256 * 1024) {
-      throw new Error('Project context must fit within 256 KiB.');
+    if (typeof context !== 'string' || Buffer.byteLength(context) > limits.contextKiB * 1024) {
+      throw new Error(`Project notes must fit within ${limits.contextKiB} KiB (Settings → Limits).`);
     }
     const stepRoles = modeRoles[mode];
     if (!Array.isArray(input.steps) || input.steps.length !== stepRoles.length) {
@@ -348,11 +536,11 @@ export class Runner extends EventEmitter {
     }
     const steps = input.steps.map((choice, index) => {
       const { provider, model, effort } = choice ?? {};
-      checkStep(provider, model, effort);
+      this.#checkStep(provider, model, effort);
       return { role: stepRoles[index], provider, model, ...(effort ? { effort } : {}), state: 'pending' };
     });
     const source = existingDocument
-      ? sourceDocument(localSource?.text ?? input.source, localSource?.name ?? input.sourceName, this.artifactsDir)
+      ? sourceDocument(localSource?.text ?? input.source, localSource?.name ?? input.sourceName, this.artifactsDir, this.#artifactMax())
       : undefined;
     this.ensureIdle();
 
@@ -386,34 +574,49 @@ export class Runner extends EventEmitter {
         steps,
       };
     }
-    if (project) run.project = project;
+    if (output) run.output = output;
+    run.limits = { referenceContextKiB: limits.referenceContextKiB };
+    this.#attachWorkspace(run, { project, projects, overrides: validateRunOverrides(input.overrides, limits) });
+    this.#recordLabels(run, steps.map(step => step.provider));
     this.save(run);
     void this.advance(run);
     return this.get(run.id);
   }
 
-  #startConsensus(input, { project, localSource } = {}) {
+  #startConsensus(input, { project, projects, localSource, output } = {}) {
     const hasExisting = Boolean(localSource || (typeof input.source === 'string' && input.source.trim()));
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
     const context = input.context ?? '';
+    const limits = this.#limits();
     if (hasExisting ? Buffer.byteLength(prompt) > 32_768 : !prompt || Buffer.byteLength(prompt) > 32_768) {
       throw new Error(hasExisting ? 'Review instructions must fit within 32 KiB.' : 'Enter a task up to 32 KiB.');
     }
-    if (typeof context !== 'string' || Buffer.byteLength(context) > 256 * 1024) {
-      throw new Error('Project context must fit within 256 KiB.');
+    if (typeof context !== 'string' || Buffer.byteLength(context) > limits.contextKiB * 1024) {
+      throw new Error(`Project notes must fit within ${limits.contextKiB} KiB (Settings → Limits).`);
     }
     const authorChoice = input.author ?? {};
-    checkStep(authorChoice.provider, authorChoice.model, authorChoice.effort);
-    if (!Array.isArray(input.reviewers) || input.reviewers.length < 1 || input.reviewers.length > 4) {
-      throw new Error('Select between 1 and 4 peer reviewers for the consensus loop.');
+    this.#checkStep(authorChoice.provider, authorChoice.model, authorChoice.effort);
+    if (!Array.isArray(input.reviewers) || input.reviewers.length < 1 || input.reviewers.length > limits.maxReviewers) {
+      throw new Error(`Select between 1 and ${limits.maxReviewers} peer reviewers for the consensus loop (Settings → Limits).`);
     }
-    const maxRounds = Number.isInteger(input.maxRounds) ? input.maxRounds : 3;
-    if (maxRounds < 1 || maxRounds > 6) throw new Error('Max settlement rounds must be between 1 and 6.');
+    const requestedRounds = Number.isInteger(input.maxRounds) ? input.maxRounds : (this.hooks.defaultMaxRounds?.() ?? 3);
+    const maxRounds = Number.isInteger(input.maxRounds) ? requestedRounds : Math.min(requestedRounds, limits.maxRoundsCeiling);
+    if (maxRounds < 1 || maxRounds > limits.maxRoundsCeiling) {
+      throw new Error(`Max settlement rounds must be between 1 and ${limits.maxRoundsCeiling} (Settings → Limits).`);
+    }
+    const clarifyTurns = input.clarifyTurns == null ? limits.clarifyMaxTurns : input.clarifyTurns;
+    if (!Number.isInteger(clarifyTurns) || clarifyTurns < 1 || clarifyTurns > limits.clarifyMaxTurns) {
+      throw new Error(`Clarifying turns must be between 1 and ${limits.clarifyMaxTurns} (Settings → Limits).`);
+    }
+    const budgetInput = input.maxModelCalls == null || input.maxModelCalls === '' ? limits.maxModelCalls : input.maxModelCalls;
+    if (!Number.isInteger(budgetInput) || budgetInput < 0 || budgetInput > runLimitSpecs.maxModelCalls.max) {
+      throw new Error(`Model call budget must be a whole number from 0 (no cap) to ${runLimitSpecs.maxModelCalls.max}.`);
+    }
 
     const labelCounts = new Map();
     const reviewers = input.reviewers.map((rev, idx) => {
-      checkStep(rev?.provider, rev?.model, rev?.effort);
-      const baseName = providerNames[rev.provider] ?? rev.provider;
+      this.#checkStep(rev?.provider, rev?.model, rev?.effort);
+      const baseName = this.#name(rev.provider);
       const count = (labelCounts.get(baseName) ?? 0) + 1;
       labelCounts.set(baseName, count);
       const metaTag = [rev.model, rev.effort].filter(Boolean).join(' · ');
@@ -432,7 +635,7 @@ export class Runner extends EventEmitter {
     });
 
     const source = hasExisting
-      ? sourceDocument(localSource?.text ?? input.source, localSource?.name ?? input.sourceName, this.artifactsDir)
+      ? sourceDocument(localSource?.text ?? input.source, localSource?.name ?? input.sourceName, this.artifactsDir, this.#artifactMax())
       : undefined;
 
     this.ensureIdle();
@@ -442,7 +645,7 @@ export class Runner extends EventEmitter {
       provider: authorChoice.provider,
       model: authorChoice.model,
       ...(authorChoice.effort ? { effort: authorChoice.effort } : {}),
-      label: providerNames[authorChoice.provider] ?? authorChoice.provider,
+      label: this.#name(authorChoice.provider),
     };
 
     const plans = [];
@@ -478,7 +681,7 @@ export class Runner extends EventEmitter {
           ...(author.effort ? { effort: author.effort } : {}),
           state: 'pending',
           awaiting: 'agent',
-          maxTurns: clarifyMaxTurns,
+          maxTurns: clarifyTurns,
           agentTurns: 0,
           ready: false,
           limitReached: false,
@@ -498,6 +701,9 @@ export class Runner extends EventEmitter {
       prompt,
       context,
       mode: 'consensus',
+      callsUsed: 0,
+      maxModelCalls: budgetInput,
+      limits: { referenceContextKiB: limits.referenceContextKiB },
       ...(source
         ? {
             source: localSource
@@ -505,7 +711,7 @@ export class Runner extends EventEmitter {
               : source,
           }
         : {}),
-      ...(project ? { project } : {}),
+      ...(output ? { output } : {}),
       createdAt: now,
       index: 0,
       state: 'queued',
@@ -524,6 +730,8 @@ export class Runner extends EventEmitter {
         report: '',
       },
     };
+    this.#attachWorkspace(run, { project, projects, overrides: validateRunOverrides(input.overrides, limits) });
+    this.#recordLabels(run, [author.provider, ...reviewers.map(item => item.provider)]);
     run.consensus.report = buildSettlementReport(run);
     this.save(run);
     void this.advance(run);
@@ -567,7 +775,7 @@ export class Runner extends EventEmitter {
 
   finishStep(run, text, source, telemetry) {
     const step = run.steps[run.index];
-    step.artifact = artifact(text, source, this.artifactsDir);
+    step.artifact = artifact(text, source, this.artifactsDir, this.#artifactMax());
     if (telemetry) step.telemetry = telemetry;
     step.state = 'completed';
     delete step.candidate;
@@ -591,12 +799,20 @@ export class Runner extends EventEmitter {
         sourceText = run.source.text;
       }
     }
-    const localContext = run.project ? await loadContext(run.project) : [];
-    const liveReadOnly = Boolean(run.project?.root && run.project.accessMode === 'live-readonly');
+    const projects = runProjects(run);
+    const localContext = projects.length ? await loadContexts(projects, { contextKiB: run.limits?.referenceContextKiB ?? 256 }) : [];
+    const names = folderNames(projects);
+    const folders = projects.map((item, index) => ({ name: names[index], root: item.root, mode: item.accessMode }));
+    // Rule for mixed folders: the first live-readonly folder (primary first) is the working directory;
+    // any other live folder is added read-only. "Run settings -> live repo off" disables all live access.
+    const liveProjects = run.overrides?.liveRepo === false ? [] : projects.filter(item => item.accessMode === 'live-readonly');
+    const liveReadOnly = liveProjects.length > 0;
+    const cwd = liveProjects[0] ?? projects[0];
     let workspaceDrift = false;
-    if (liveReadOnly && run.project.git) {
-      const latestGit = await gitSnapshot(run.project.root);
-      if (latestGit && (latestGit.commit !== run.project.git.commit || latestGit.statusHash !== run.project.git.statusHash)) {
+    for (const item of liveProjects) {
+      if (!item.git) continue;
+      const latestGit = await gitSnapshot(item.root);
+      if (latestGit && (latestGit.commit !== item.git.commit || latestGit.statusHash !== item.git.statusHash)) {
         workspaceDrift = true;
       }
     }
@@ -604,8 +820,11 @@ export class Runner extends EventEmitter {
       sourceText,
       localContext,
       liveReadOnly,
-      workspaceRoot: run.project?.root,
-      allowWorkspaceHooks: Boolean(run.project?.allowWorkspaceHooks),
+      workspaceRoot: cwd?.root,
+      allowWorkspaceHooks: Boolean(cwd?.allowWorkspaceHooks),
+      extraWorkspaces: liveProjects.slice(1).map(item => ({ root: item.root, allowWorkspaceHooks: Boolean(item.allowWorkspaceHooks) })),
+      folders,
+      timeoutMinutes: run.overrides?.timeoutMinutes,
       workspaceDrift,
     };
   }
@@ -617,7 +836,7 @@ export class Runner extends EventEmitter {
     step.inputHashes = [
       ...(run.source ? [run.source.hash] : []),
       ...run.steps.slice(0, run.index).map(previous => previous.artifact.hash),
-      ...(run.project?.refs ?? []).map(ref => ref.hash),
+      ...runProjects(run).flatMap(item => item.refs ?? []).map(ref => ref.hash),
     ];
     if (step.provider === 'manual') {
       run.state = step.state = 'waiting';
@@ -637,9 +856,12 @@ export class Runner extends EventEmitter {
         liveReadOnly: false,
         workspaceRoot: undefined,
         allowWorkspaceHooks: false,
+        extraWorkspaces: [],
+        folders: [],
+        timeoutMinutes: run.overrides?.timeoutMinutes,
         workspaceDrift: false,
       };
-      if (run.source?.file || run.project) {
+      if (run.source?.file || runProjects(run).length) {
         try {
           ws = await this.#resolveWorkspaceInputs(run, { includeSource: Boolean(run.source) });
         } catch (error) {
@@ -655,17 +877,25 @@ export class Runner extends EventEmitter {
         this.save(run);
         return;
       }
+      const co = this.#callOpts(run, step, ws, streamKey);
       const result = await this.adapter(step.provider, {
         prompt: buildPrompt(run, run.index, {
           sourceText: ws.sourceText,
           localContext: ws.localContext,
-          liveReadOnly: ws.liveReadOnly,
+          liveReadOnly: co.live,
+          unrestricted: co.unrestricted,
+          folders: this.#folders(ws, step.provider, co.live),
         }),
         model: step.model,
         effort: step.effort,
         workspaceRoot: ws.workspaceRoot,
-        liveReadOnly: ws.liveReadOnly,
+        liveReadOnly: co.live,
+        unrestricted: co.unrestricted,
         allowWorkspaceHooks: ws.allowWorkspaceHooks,
+        extraWorkspaces: co.extraWorkspaces,
+        timeoutMinutes: ws.timeoutMinutes,
+        allowTools: co.allow,
+        approval: co.approval,
         signal: controller.signal,
         onStart: info => {
           step.process = info;
@@ -682,6 +912,7 @@ export class Runner extends EventEmitter {
       } else {
         run.state = step.state = result.state;
         step.message = result.message;
+        this.#applyDenials(step, result);
         if (result.telemetry) step.telemetry = result.telemetry;
         step.lock = result.state === 'interrupted';
         if (!step.lock) delete step.process;
@@ -713,9 +944,12 @@ export class Runner extends EventEmitter {
           liveReadOnly: false,
           workspaceRoot: undefined,
           allowWorkspaceHooks: false,
+          extraWorkspaces: [],
+          folders: [],
+          timeoutMinutes: run.overrides?.timeoutMinutes,
           workspaceDrift: false,
         };
-        if (run.source?.file || run.project) {
+        if (run.source?.file || runProjects(run).length) {
           try {
             ws = await this.#resolveWorkspaceInputs(run, { includeSource: Boolean(run.source) });
           } catch (error) {
@@ -748,11 +982,14 @@ export class Runner extends EventEmitter {
             this.save(run);
             return;
           }
+          if (this.#pauseForBudget(run, 1)) return;
           clarify.state = 'running';
           clarify.startedAt = timestamps();
           run.state = 'running';
           this.save(run);
           const streamKey = 'clarify';
+
+          const co = this.#callOpts(run, clarify, ws, streamKey);
 
           const result = await this.adapter(clarify.provider, {
             prompt: buildClarifyPrompt({
@@ -762,14 +999,21 @@ export class Runner extends EventEmitter {
               transcript: clarify.transcript,
               turn: clarify.agentTurns + 1,
               maxTurns: clarify.maxTurns,
-              liveReadOnly: ws.liveReadOnly,
+              liveReadOnly: co.live,
+              unrestricted: co.unrestricted,
               workspaceRoot: ws.workspaceRoot,
+              folders: this.#folders(ws, clarify.provider, co.live),
             }),
             model: clarify.model,
             effort: clarify.effort,
             workspaceRoot: ws.workspaceRoot,
-            liveReadOnly: ws.liveReadOnly,
+            liveReadOnly: co.live,
+            unrestricted: co.unrestricted,
             allowWorkspaceHooks: ws.allowWorkspaceHooks,
+            extraWorkspaces: co.extraWorkspaces,
+            timeoutMinutes: ws.timeoutMinutes,
+            allowTools: co.allow,
+            approval: co.approval,
             signal: controller.signal,
             onStart: info => {
               clarify.process = info;
@@ -789,6 +1033,7 @@ export class Runner extends EventEmitter {
 
           clarify.state = result.state;
           clarify.message = result.message;
+          this.#applyDenials(clarify, result);
           if (result.telemetry) clarify.telemetry = result.telemetry;
           clarify.lock = result.state === 'interrupted';
           if (!clarify.lock) delete clarify.process;
@@ -806,11 +1051,14 @@ export class Runner extends EventEmitter {
             this.save(run);
             return;
           }
+          if (this.#pauseForBudget(run, 1)) return;
           draft.state = 'running';
           draft.startedAt = timestamps();
           run.state = 'running';
           this.save(run);
           const streamKey = 'draft';
+
+          const co = this.#callOpts(run, draft, ws, streamKey);
 
           const result = await this.adapter(draft.provider, {
             prompt: buildInitialPlanPrompt({
@@ -818,14 +1066,21 @@ export class Runner extends EventEmitter {
               context: run.context,
               brief: c.brief?.text,
               localContext: ws.localContext,
-              liveReadOnly: ws.liveReadOnly,
+              liveReadOnly: co.live,
+              unrestricted: co.unrestricted,
               workspaceRoot: ws.workspaceRoot,
+              folders: this.#folders(ws, draft.provider, co.live),
             }),
             model: draft.model,
             effort: draft.effort,
             workspaceRoot: ws.workspaceRoot,
-            liveReadOnly: ws.liveReadOnly,
+            liveReadOnly: co.live,
+            unrestricted: co.unrestricted,
             allowWorkspaceHooks: ws.allowWorkspaceHooks,
+            extraWorkspaces: co.extraWorkspaces,
+            timeoutMinutes: ws.timeoutMinutes,
+            allowTools: co.allow,
+            approval: co.approval,
             signal: controller.signal,
             onStart: info => {
               draft.process = info;
@@ -839,7 +1094,7 @@ export class Runner extends EventEmitter {
           this.#clearLiveStream(run.id, streamKey);
 
           if (result.state === 'completed') {
-            const art = artifact(result.text, draft.provider, this.artifactsDir);
+            const art = artifact(result.text, draft.provider, this.artifactsDir, this.#artifactMax());
             draft.state = 'completed';
             draft.artifact = art;
             if (result.telemetry) draft.telemetry = result.telemetry;
@@ -866,6 +1121,7 @@ export class Runner extends EventEmitter {
 
           draft.state = result.state;
           draft.message = result.message;
+          this.#applyDenials(draft, result);
           if (result.telemetry) draft.telemetry = result.telemetry;
           draft.lock = result.state === 'interrupted';
           if (!draft.lock) delete draft.process;
@@ -888,6 +1144,8 @@ export class Runner extends EventEmitter {
 
           const toRun = roundObj.reviews.filter(rev => rev.state === 'pending' && rev.provider !== 'manual');
           if (toRun.length > 0) {
+            // All-or-nothing: a round's reviewers run in parallel, so the whole batch must fit the budget.
+            if (this.#pauseForBudget(run, toRun.length)) return;
             roundObj.state = 'running';
             run.state = 'running';
             for (const rev of toRun) {
@@ -900,6 +1158,7 @@ export class Runner extends EventEmitter {
               toRun.map(async rev => {
                 const streamKey = `round-${roundObj.round}-${rev.slotId}`;
                 try {
+                  const co = this.#callOpts(run, rev, ws, streamKey);
                   const result = await this.adapter(rev.provider, {
                     prompt: buildConsensusReviewPrompt({
                       taskPrompt: run.prompt,
@@ -911,14 +1170,21 @@ export class Runner extends EventEmitter {
                       previousRounds: priorRounds,
                       brief: c.brief?.text,
                       localContext: ws.localContext,
-                      liveReadOnly: ws.liveReadOnly,
+                      liveReadOnly: co.live,
+                      unrestricted: co.unrestricted,
                       workspaceRoot: ws.workspaceRoot,
+                      folders: this.#folders(ws, rev.provider, co.live),
                     }),
                     model: rev.model,
                     effort: rev.effort,
                     workspaceRoot: ws.workspaceRoot,
-                    liveReadOnly: ws.liveReadOnly,
+                    liveReadOnly: co.live,
+                    unrestricted: co.unrestricted,
                     allowWorkspaceHooks: ws.allowWorkspaceHooks,
+                    extraWorkspaces: co.extraWorkspaces,
+                    timeoutMinutes: ws.timeoutMinutes,
+                    allowTools: co.allow,
+                    approval: co.approval,
                     signal: controller.signal,
                     onStart: info => {
                       rev.process = info;
@@ -936,6 +1202,7 @@ export class Runner extends EventEmitter {
                   } else {
                     rev.state = result.state;
                     rev.message = result.message;
+                    this.#applyDenials(rev, result);
                     if (result.telemetry) rev.telemetry = result.telemetry;
                     rev.lock = result.state === 'interrupted';
                     if (!rev.lock) delete rev.process;
@@ -1022,11 +1289,14 @@ export class Runner extends EventEmitter {
             return;
           }
 
+          if (this.#pauseForBudget(run, 1)) return;
           revStep.state = 'running';
           revStep.startedAt = timestamps();
           run.state = 'running';
           this.save(run);
           const streamKey = `round-${roundObj.round}-revise`;
+
+          const co = this.#callOpts(run, revStep, ws, streamKey);
 
           const result = await this.adapter(revStep.provider, {
             prompt: buildConsensusRevisePrompt({
@@ -1037,14 +1307,21 @@ export class Runner extends EventEmitter {
               reviews: roundObj.reviews,
               brief: c.brief?.text,
               localContext: ws.localContext,
-              liveReadOnly: ws.liveReadOnly,
+              liveReadOnly: co.live,
+              unrestricted: co.unrestricted,
               workspaceRoot: ws.workspaceRoot,
+              folders: this.#folders(ws, revStep.provider, co.live),
             }),
             model: revStep.model,
             effort: revStep.effort,
             workspaceRoot: ws.workspaceRoot,
-            liveReadOnly: ws.liveReadOnly,
+            liveReadOnly: co.live,
+            unrestricted: co.unrestricted,
             allowWorkspaceHooks: ws.allowWorkspaceHooks,
+            extraWorkspaces: co.extraWorkspaces,
+            timeoutMinutes: ws.timeoutMinutes,
+            allowTools: co.allow,
+            approval: co.approval,
             signal: controller.signal,
             onStart: info => {
               revStep.process = info;
@@ -1076,6 +1353,7 @@ export class Runner extends EventEmitter {
 
           revStep.state = result.state;
           revStep.message = result.message;
+          this.#applyDenials(revStep, result);
           if (result.telemetry) revStep.telemetry = result.telemetry;
           revStep.lock = result.state === 'interrupted';
           if (!revStep.lock) delete revStep.process;
@@ -1104,7 +1382,7 @@ export class Runner extends EventEmitter {
   #applyClarifyTurn(run, text, source, telemetry) {
     const c = run.consensus;
     const clarify = c.clarify;
-    const art = artifact(text, source, this.artifactsDir);
+    const art = artifact(text, source, this.artifactsDir, this.#artifactMax());
     const parsed = parseClarifyOutput(text);
     clarify.transcript.push({ role: 'agent', text: art.text, hash: art.hash, source, questions: parsed.questions });
     clarify.agentTurns += 1;
@@ -1143,7 +1421,7 @@ export class Runner extends EventEmitter {
           throw new Error('Enter a requirements brief, or skip to draft from the task alone.');
         }
         if (Buffer.byteLength(input.brief) > maxClarifyBriefBytes) throw new Error('The brief must fit within 64 KiB.');
-        briefArt = artifact(input.brief, 'user', this.artifactsDir);
+        briefArt = artifact(input.brief, 'user', this.artifactsDir, this.#artifactMax());
       }
       if (briefArt) c.brief = { text: briefArt.text, hash: briefArt.hash, confirmedAt: timestamps() };
       clarify.state = 'completed';
@@ -1181,7 +1459,7 @@ export class Runner extends EventEmitter {
   }
 
   #applyCompletedConsensusReview(rev, text, source, telemetry) {
-    const art = artifact(text, source, this.artifactsDir);
+    const art = artifact(text, source, this.artifactsDir, this.#artifactMax());
     const parsed = parseReviewVerdict(text);
     rev.artifact = art;
     rev.state = 'completed';
@@ -1202,7 +1480,7 @@ export class Runner extends EventEmitter {
   #completeConsensusRevision(run, roundObj, planText, resolutionNotes, source, telemetry) {
     const c = run.consensus;
     const revStep = roundObj.revision;
-    const art = artifact(planText, source, this.artifactsDir);
+    const art = artifact(planText, source, this.artifactsDir, this.#artifactMax());
     revStep.artifact = art;
     revStep.resolutionNotes = resolutionNotes;
     revStep.state = 'completed';
@@ -1266,7 +1544,7 @@ export class Runner extends EventEmitter {
         return this.get(id);
       }
       if (target.kind === 'draft') {
-        const art = artifact(text, 'manual', this.artifactsDir);
+        const art = artifact(text, 'manual', this.artifactsDir, this.#artifactMax());
         target.item.state = 'completed';
         target.item.artifact = art;
         delete target.item.candidate;
@@ -1312,7 +1590,7 @@ export class Runner extends EventEmitter {
         return this.get(id);
       }
       if (target.kind === 'draft') {
-        const art = artifact(target.item.candidate, acceptedSource, this.artifactsDir);
+        const art = artifact(target.item.candidate, acceptedSource, this.artifactsDir, this.#artifactMax());
         target.item.state = 'completed';
         target.item.artifact = art;
         delete target.item.candidate;
@@ -1348,7 +1626,7 @@ export class Runner extends EventEmitter {
     return this.get(id);
   }
 
-  resumeConsensus(id, { slotId, provider, model, extraRounds } = {}) {
+  resumeConsensus(id, { slotId, provider, model, extraRounds, extraCalls, allowTools } = {}) {
     const run = this.get(id);
     if (run.mode !== 'consensus') throw new Error('This action is only available for consensus runs.');
     if (['running', 'queued'].includes(run.state) || hasAnyLock(run)) {
@@ -1356,11 +1634,36 @@ export class Runner extends EventEmitter {
     }
     this.ensureIdle(id);
     const c = run.consensus;
+    const wantsAllow = allowTools !== undefined && allowTools !== null;
+    if (wantsAllow && ['budget-reached', 'unsettled'].includes(run.state)) {
+      throw new Error('Allowed tools can only be set when retrying a held item.');
+    }
+
+    // Case 0: paused by the model-call budget -> raise it by `extraCalls` and continue exactly where it stopped.
+    if (run.state === 'budget-reached') {
+      const add = extraCalls;
+      if (!Number.isInteger(add) || add < 1 || add > runLimitSpecs.maxModelCalls.max) {
+        throw new Error(`Raise the budget by a whole number of calls from 1 to ${runLimitSpecs.maxModelCalls.max}.`);
+      }
+      const raised = (run.maxModelCalls ?? 0) + add;
+      if (raised > runBudgetHardCap) throw new Error(`A run's model call budget cannot exceed ${runBudgetHardCap}.`);
+      run.maxModelCalls = raised;
+      delete c.budgetPause;
+      c.outcome = undefined;
+      c.report = buildSettlementReport(run);
+      run.state = 'queued';
+      this.save(run);
+      void this.advance(run);
+      return this.get(id);
+    }
 
     // Case 1: Unsettled at maxRounds -> add extra rounds and start revision -> next verification round
     if (run.state === 'unsettled' && c.stage === 'unsettled') {
       const add = Number.isInteger(extraRounds) && extraRounds >= 1 && extraRounds <= 3 ? extraRounds : 1;
-      if (c.maxRounds + add > 10) throw new Error('Maximum total rounds limit (10) reached.');
+      const totalCeiling = this.#limits().totalRoundsCeiling;
+      if (c.maxRounds + add > totalCeiling) {
+        throw new Error(`Maximum total rounds limit (${totalCeiling}) reached (Settings → Limits).`);
+      }
       c.maxRounds += add;
       const roundObj = c.rounds.find(r => r.round === c.currentRound);
       const currentPlan = c.plans.at(-1);
@@ -1371,7 +1674,8 @@ export class Runner extends EventEmitter {
         model: provider ? model : (model ?? c.author.model),
         state: 'pending',
       };
-      checkStep(roundObj.revision.provider, roundObj.revision.model);
+      this.#checkStep(roundObj.revision.provider, roundObj.revision.model);
+      this.#recordLabels(run, [roundObj.revision.provider]);
       c.stage = 'revising';
       c.outcome = undefined;
       c.report = buildSettlementReport(run);
@@ -1385,7 +1689,31 @@ export class Runner extends EventEmitter {
     if (!['failed', 'cancelled', 'interrupted', 'held', 'waiting'].includes(run.state)) {
       throw new Error('Consensus run is already completed.');
     }
-    if (provider) checkStep(provider, model);
+    if (provider) {
+      this.#checkStep(provider, model);
+      this.#recordLabels(run, [provider]);
+    }
+
+    // "Retry with these tools allowed": re-runs only the one held item with an allowlist stored on it.
+    let allowList;
+    if (wantsAllow) {
+      const roundObj = c.rounds.find(r => r.round === c.currentRound);
+      let target;
+      if (c.stage === 'clarifying') target = c.clarify;
+      else if (c.stage === 'drafting') target = c.initialDraft;
+      else if (c.stage === 'revising') target = roundObj?.revision;
+      else if (c.stage === 'reviewing') {
+        if (!slotId) throw new Error('Choose which reviewer to retry.');
+        target = roundObj?.reviews.find(r => r.slotId === slotId);
+      }
+      if (!target || target.state !== 'held') throw new Error('Only a held item can be retried with tools allowed.');
+      allowList = validateAllowTools(provider ?? target.provider, allowTools);
+      if (!allowList.length) throw new Error('Choose at least one tool to allow.');
+    }
+    const applyAllow = item => {
+      if (!wantsAllow) { delete item.allowTools; delete item.allowed; return; }
+      item.allowTools = allowList;
+    };
 
     if (c.stage === 'clarifying' && c.clarify) {
       const clarify = c.clarify;
@@ -1403,6 +1731,8 @@ export class Runner extends EventEmitter {
       clarify.state = 'pending';
       delete clarify.message;
       delete clarify.candidate;
+      delete clarify.denials;
+      applyAllow(clarify);
     } else if (c.stage === 'drafting' && c.initialDraft) {
       if (provider) {
         c.initialDraft.provider = provider;
@@ -1411,6 +1741,8 @@ export class Runner extends EventEmitter {
       c.initialDraft.state = 'pending';
       delete c.initialDraft.message;
       delete c.initialDraft.candidate;
+      delete c.initialDraft.denials;
+      applyAllow(c.initialDraft);
     } else if (c.stage === 'reviewing') {
       const roundObj = c.rounds.find(r => r.round === c.currentRound);
       for (const rev of roundObj?.reviews ?? []) {
@@ -1418,11 +1750,13 @@ export class Runner extends EventEmitter {
           if (provider && (!slotId || rev.slotId === slotId)) {
             rev.provider = provider;
             rev.model = model;
-            rev.label = model ? `${providerNames[provider] ?? provider} (${model})` : (providerNames[provider] ?? provider);
+            rev.label = model ? `${this.#name(provider)} (${model})` : this.#name(provider);
           }
           rev.state = 'pending';
           delete rev.message;
           delete rev.candidate;
+          delete rev.denials;
+          applyAllow(rev);
         }
       }
     } else if (c.stage === 'revising') {
@@ -1435,6 +1769,8 @@ export class Runner extends EventEmitter {
         roundObj.revision.state = 'pending';
         delete roundObj.revision.message;
         delete roundObj.revision.candidate;
+        delete roundObj.revision.denials;
+        applyAllow(roundObj.revision);
       }
     }
     run.state = 'queued';
@@ -1446,7 +1782,7 @@ export class Runner extends EventEmitter {
   finalizeConsensus(id) {
     const run = this.get(id);
     if (run.mode !== 'consensus') throw new Error('Only consensus runs can be finalized.');
-    if (!['unsettled', 'failed', 'cancelled', 'waiting', 'held'].includes(run.state)) {
+    if (!['unsettled', 'budget-reached', 'failed', 'cancelled', 'waiting', 'held'].includes(run.state)) {
       throw new Error('Consensus run cannot be finalized in its current state.');
     }
     this.ensureIdle(id);
@@ -1454,6 +1790,7 @@ export class Runner extends EventEmitter {
     if (!latestPlan) throw new Error('No plan version exists yet to finalize.');
     run.consensus.stage = 'settled';
     run.consensus.outcome = 'accepted-by-user';
+    delete run.consensus.budgetPause;
     run.consensus.settledPlan = latestPlan;
     run.consensus.report = buildSettlementReport(run);
     run.state = 'completed';
@@ -1463,6 +1800,7 @@ export class Runner extends EventEmitter {
 
   async stop(id) {
     const run = this.get(id);
+    this.approvals.cancelRun(id);
     if (run.state === 'running' && this.active?.id === id) {
       this.active.controller.abort();
       return;
@@ -1496,7 +1834,7 @@ export class Runner extends EventEmitter {
       return;
     }
 
-    if (!['queued', 'waiting', 'held'].includes(run.state)) throw new Error('There is no active step to stop.');
+    if (!['queued', 'waiting', 'held', 'budget-reached'].includes(run.state)) throw new Error('There is no active step to stop.');
     run.state = 'cancelled';
     if (step) step.state = 'cancelled';
     if (run.mode === 'consensus') {
@@ -1507,7 +1845,7 @@ export class Runner extends EventEmitter {
     this.save(run);
   }
 
-  retry(id, index, provider, model) {
+  retry(id, index, provider, model, { allowTools } = {}) {
     const prior = this.get(id);
     if (prior.mode === 'consensus') {
       throw new Error('Use consensus resume or +1 round controls on consensus runs.');
@@ -1518,7 +1856,13 @@ export class Runner extends EventEmitter {
     if (['running', 'queued'].includes(prior.state) || prior.steps[prior.index]?.lock) {
       throw new Error('Stop the previous run before retrying.');
     }
-    checkStep(provider, model);
+    this.#checkStep(provider, model);
+    let allowList;
+    if (allowTools !== undefined && allowTools !== null) {
+      if (prior.state !== 'held' || index !== prior.index) throw new Error('Only a held step can be retried with tools allowed.');
+      allowList = validateAllowTools(provider, allowTools);
+      if (!allowList.length) throw new Error('Choose at least one tool to allow.');
+    }
     this.ensureIdle(id);
     if (['waiting', 'held'].includes(prior.state)) {
       const closed = this.get(id);
@@ -1532,10 +1876,12 @@ export class Runner extends EventEmitter {
         provider: position === index ? provider : step.provider,
         model: position === index ? model : step.model,
         state: 'pending',
+        ...(position === index && allowList ? { allowTools: allowList } : {}),
       };
     });
     const run = { ...prior, id: randomUUID(), retryOf: id, createdAt: timestamps(), state: 'queued', index, steps };
     delete run.live;
+    this.#recordLabels(run, steps.map(step => step.provider));
     this.save(run);
     void this.advance(run);
     return this.get(run.id);

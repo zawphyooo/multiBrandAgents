@@ -246,3 +246,10 @@ test('parseReviewVerdict and parseRevisionOutput handle variations safely and co
   assert.equal(rev.resolutionNotes, 'Fixed auth.');
   assert.equal(rev.planText, '# Clean Plan\n\nBody text here.');
 });
+
+test('parseReviewVerdict reads BLOCKING_FINDINGS even though the header cleaner strips underscores', async () => {
+  const { parseReviewVerdict } = await import('../src/consensus.js');
+  const review = '# Peer Review\n\nVERDICT: NEEDS_REVISION\nBLOCKING_FINDINGS: 7\nSUMMARY: x\n\n## Blocking Findings\n' +
+    Array.from({ length: 30 }, (_, i) => `- point ${i}`).join('\n');
+  assert.equal(parseReviewVerdict(review).blockingCount, 7);
+});

@@ -22,7 +22,7 @@ test('semver comparison and live-readonly vs scratch invocation profiles enforce
   const claudeScratch = invocation('claude', 'hi', '/tmp/out.md', { liveReadOnly: false });
   assert.equal(claudeScratch.args[claudeScratch.args.indexOf('--tools') + 1], '');
   const claudeLive = invocation('claude', 'hi', '/tmp/out.md', { liveReadOnly: true, model: 'opus' });
-  assert.equal(claudeLive.args[claudeLive.args.indexOf('--tools') + 1], 'Read,Glob,Grep');
+  assert.equal(claudeLive.args[claudeLive.args.indexOf('--tools') + 1], 'Read,Glob,Grep,Bash');
   assert.ok(claudeLive.args.includes('--permission-prompts'));
   assert.ok(claudeLive.args.includes('opus'));
 
@@ -36,7 +36,7 @@ test('semver comparison and live-readonly vs scratch invocation profiles enforce
   const agyLiveSettings = JSON.parse(agyLive.args[agyLive.args.indexOf('--settings') + 1]);
   assert.ok(!agyLiveSettings.permissions.deny.includes('read_file(*)'));
   assert.ok(agyLiveSettings.permissions.deny.includes('write_file(*)'));
-  assert.ok(agyLiveSettings.permissions.deny.includes('command(*)'));
+  assert.ok(!agyLiveSettings.permissions.deny.includes('command(*)')); // read-only commands allowed by rule in live mode
   assert.ok(agyLiveSettings.permissions.deny.includes('mcp(*)'));
 });
 

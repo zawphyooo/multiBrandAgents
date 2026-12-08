@@ -5,26 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MultiBrand Agents — Consensus Command Center</title>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/boot-check.js" defer></script>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header>
     <a href="/" class="brand" id="brand-home"><span aria-hidden="true">⌘</span> MultiBrand Agents</a>
     <div class="header-meta">
-      <span class="local" id="connection">Connecting…</span>
+      <div class="lang-switch" role="group" data-i18n-aria-label="lang.switchLabel" aria-label="Interface language">
+        <button type="button" class="lang-btn" data-lang="en" lang="en" aria-pressed="true">EN</button>
+        <button type="button" class="lang-btn" data-lang="my" lang="my" aria-pressed="false">မြန်မာ</button>
+      </div>
+      <button id="open-settings" type="button" class="small-btn" data-i18n-title="nav.settings" title="Settings"><span aria-hidden="true">⚙</span> <span data-i18n="nav.settings">Settings</span></button>
+      <span id="busy-indicator" class="busy-indicator" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text" data-i18n="busy.working">Working…</span></span>
+      <span class="local" id="connection" data-i18n="conn.connecting">Connecting…</span>
     </div>
   </header>
   <main>
     <aside>
       <div class="aside-title">
-        <h2>Run history</h2>
-        <button id="new-run" type="button" class="small-btn">+ New run</button>
+        <h2 data-i18n="history.title">Run history</h2>
+        <button id="new-run" type="button" class="small-btn" data-i18n="history.newRun">+ New run</button>
       </div>
-      <nav id="history" aria-label="Run history"></nav>
+      <nav id="history" data-i18n-aria-label="history.title" aria-label="Run history"></nav>
       <div class="providers">
         <div class="aside-title">
-          <h2>Providers</h2>
-          <button id="refresh-providers" type="button" class="icon-btn" title="Re-check local CLIs">↻</button>
+          <h2 data-i18n="providers.title">Providers</h2>
+          <button id="refresh-providers" type="button" class="icon-btn" data-i18n-title="providers.recheck" title="Re-check local CLIs">↻</button>
         </div>
         <div id="providers"></div>
       </div>
@@ -33,62 +40,70 @@
     <section class="workspace">
       <p id="notice" role="status" hidden></p>
 
+      <section id="settings-view" class="settings-view" hidden></section>
+
       <section id="composer">
-        <p class="eyebrow">Multi-Agent Command Center</p>
-        <h1>New workflow</h1>
+        <p class="eyebrow" data-i18n="composer.eyebrow">Multi-Agent Command Center</p>
+        <h1 data-i18n="composer.title">New workflow</h1>
 
         <form id="create">
+          <div class="create-main">
           <fieldset class="strategy-grid">
-            <legend>Workflow mode</legend>
+            <legend data-i18n="mode.legend">Workflow mode</legend>
             <label class="strategy-card">
               <input type="radio" name="workflow-strategy" value="consensus" checked>
-              <span class="strategy-title">Consensus Settlement Loop <span class="pill pill-lime">Recommended</span></span>
-              <span class="strategy-desc">All selected peer models review in parallel, arbitrate disagreements, and loop until every reviewer marks <strong>SETTLED</strong> — delivering a Final Plan + Per-Model Findings Report.</span>
+              <span class="strategy-title"><span data-i18n="mode.consensus.title">Consensus Settlement Loop</span> <span class="pill pill-lime" data-i18n="mode.recommended">Recommended</span></span>
+              <span class="strategy-desc" data-i18n="mode.consensus.desc">All selected peer models review in parallel, arbitrate disagreements, and loop until every reviewer marks SETTLED — delivering a Final Plan + Per-Model Findings Report.</span>
             </label>
             <label class="strategy-card">
               <input type="radio" name="workflow-strategy" value="classic">
-              <span class="strategy-title">Single-Pass Pipeline</span>
-              <span class="strategy-desc">Classic fixed pass (Plan → Review → Revise, or Review only) without multi-round re-verification.</span>
+              <span class="strategy-title" data-i18n="mode.classic.title">Single-Pass Pipeline</span>
+              <span class="strategy-desc" data-i18n="mode.classic.desc">Classic fixed pass (Plan → Review → Revise, or Review only) without multi-round re-verification.</span>
             </label>
           </fieldset>
 
           <fieldset class="mode">
-            <legend>Starting point</legend>
+            <legend data-i18n="start.legend">Starting point</legend>
             <div class="mode-options">
-              <label><input type="radio" name="plan-source" value="generate" checked> Draft a new plan from task</label>
-              <label><input type="radio" name="plan-source" value="existing"> Start from an existing plan (.md)</label>
+              <label><input type="radio" name="plan-source" value="generate" checked> <span data-i18n="start.generate">Draft a new plan from task</span></label>
+              <label><input type="radio" name="plan-source" value="existing"> <span data-i18n="start.existing">Start from an existing plan (.md)</span></label>
             </div>
           </fieldset>
 
           <div id="workflow-fields">
-            <label for="request">Task &amp; goals</label>
-            <textarea id="request" rows="4" required placeholder="Describe what you want planned, reviewed, and settled across models…"></textarea>
+            <label for="request" data-i18n="task.label">Task &amp; goals</label>
+            <textarea id="request" rows="4" required data-i18n-placeholder="task.placeholder" placeholder="Describe what you want planned, reviewed, and settled across models…"></textarea>
+            <div id="prompt-suggestions" class="prompt-suggestions" hidden>
+              <span class="help" data-i18n="suggest.help">Suggested from the folder (free, no model call):</span>
+              <div id="prompt-chips" class="prompt-chips"></div>
+            </div>
             <label id="clarify-option" class="inline-check">
-              <input id="clarify-first" type="checkbox" checked> Discuss requirements first (the Lead Author asks clarifying questions before drafting)
+              <input id="clarify-first" type="checkbox" checked> <span data-i18n="clarify.option">Discuss requirements first (the Lead Author asks clarifying questions before drafting)</span>
             </label>
           </div>
 
           <div id="review-fields" class="review-fields" hidden>
             <fieldset class="mode">
-              <legend>Existing plan source</legend>
+              <legend data-i18n="src.legend">Existing plan source</legend>
               <div class="mode-options">
-                <label><input type="radio" name="document-source" value="paste" checked> Paste Markdown</label>
-                <label><input type="radio" name="document-source" value="local"> Link file from project folder</label>
+                <label><input type="radio" name="document-source" value="paste" checked> <span data-i18n="src.paste">Paste Markdown</span></label>
+                <label><input type="radio" name="document-source" value="local"> <span data-i18n="src.local">Link file from project folder</span></label>
               </div>
             </fieldset>
             <div id="pasted-source">
-              <label for="source">Existing plan Markdown</label>
-              <textarea id="source" rows="7" placeholder="# Plan Title&#10;&#10;Paste your Markdown plan here…"></textarea>
+              <label for="source" data-i18n="src.pasteLabel">Existing plan Markdown</label>
+              <textarea id="source" rows="7" data-i18n-placeholder="src.pastePlaceholder" placeholder="# Plan Title&#10;&#10;Paste your Markdown plan here…"></textarea>
             </div>
           </div>
 
           <details class="advanced" id="local-folder" open>
-            <summary id="folder-summary">Project workspace folder &amp; codebase access (optional)</summary>
-            <label for="folder-path">Local repository / folder path</label>
+            <summary id="folder-summary">Study folders &amp; codebase access (optional)</summary>
+            <p class="help" data-i18n="folders.help">Add up to 5 folders. The first one drives prompt suggestions and the linked plan file; each folder has its own access mode and reference files. Reference file limits apply to the total across folders.</p>
+            <label for="folder-path" data-i18n="folders.pathLabel">Local repository / folder path</label>
             <div class="buttons folder-controls">
               <input type="text" id="folder-path" placeholder="/Users/you/path/to/project" autocomplete="off">
-              <button type="button" id="browse-folder">Inspect folder</button>
-              <button type="button" id="clear-folder" hidden>Clear</button>
+              <button type="button" id="browse-folder" data-i18n="folders.inspect">Inspect folder</button>
+              <button type="button" id="clear-folder" data-i18n="common.clear" hidden>Clear</button>
             </div>
             <div id="folder-meta" class="folder-meta" hidden>
               <p id="folder-status" role="status"></p>
@@ -98,65 +113,79 @@
 
             <div id="workspace-access-box" class="access-box" hidden>
               <fieldset class="mode">
-                <legend>How should agents inspect this codebase?</legend>
+                <legend data-i18n="access.legend">How should agents inspect this codebase?</legend>
                 <div class="mode-options">
-                  <label><input type="radio" name="workspace-access" value="live-readonly" checked> Live Read-Only Repo Access (agents explore files directly)</label>
-                  <label><input type="radio" name="workspace-access" value="scratch"> Selected Reference Files Only (isolated scratch folder)</label>
+                  <label><input type="radio" name="workspace-access" value="live-readonly" checked> <span data-i18n="access.live">Live Read-Only Repo Access (agents explore files directly)</span></label>
+                  <label><input type="radio" name="workspace-access" value="scratch"> <span data-i18n="access.scratch">Selected Reference Files Only (isolated scratch folder)</span></label>
                 </div>
               </fieldset>
               <label id="trust-hooks-wrap" class="inline-check" hidden>
                 <input type="checkbox" id="trust-workspace-hooks">
-                Trust workspace <code>.agents/hooks.json</code> for live Antigravity runs
+                <span data-i18n="access.trustHooks">Trust workspace .agents/hooks.json for live Antigravity runs</span>
               </label>
             </div>
 
             <div id="local-source-fields" hidden>
-              <label for="local-source">Markdown file to review &amp; settle</label>
+              <label for="local-source" data-i18n="localsrc.label">Markdown file to review &amp; settle</label>
               <select id="local-source"></select>
               <div id="linked-source-summary" class="buttons linked-source-summary" hidden>
                 <p id="linked-source-path" class="help" role="status"></p>
-                <button id="unlink-source" type="button" class="small-btn">Switch to paste</button>
+                <button id="unlink-source" type="button" class="small-btn" data-i18n="localsrc.unlink">Switch to paste</button>
               </div>
             </div>
 
             <details id="folder-files" hidden>
               <summary id="refs-summary">Pinned reference files (optional priority context)</summary>
-              <input type="text" id="filter-files" placeholder="Filter files by name or path…" autocomplete="off">
-              <fieldset id="reference-files" aria-label="Reference files"></fieldset>
+              <input type="text" id="filter-files" data-i18n-placeholder="refs.filterPlaceholder" placeholder="Filter files by name or path…" autocomplete="off">
+              <fieldset id="reference-files" data-i18n-aria-label="refs.ariaLabel" aria-label="Reference files"></fieldset>
             </details>
+
+            <div id="extra-folders" class="extra-folders"></div>
+            <div class="buttons">
+              <button type="button" id="add-folder" class="small-btn" data-i18n="folders.add">+ Add another folder</button>
+            </div>
+          </details>
+
+          <details class="advanced" id="output-folder">
+            <summary data-i18n="output.title">Plan output folder (optional)</summary>
+            <p class="help" data-i18n="output.help">Where Save puts the final plan. It can be a subfolder of the study folder above or any new path outside it; a missing folder is created when you save (after you confirm).</p>
+            <div class="output-inputs">
+              <div>
+                <label for="output-root" data-i18n="output.folder">Folder</label>
+                <input type="text" id="output-root" placeholder="/Users/you/projects/new-project" autocomplete="off">
+              </div>
+              <div>
+                <label for="output-file" data-i18n="output.file">File name</label>
+                <input type="text" id="output-file" placeholder="plan.md" autocomplete="off">
+              </div>
+            </div>
+            <div class="buttons"><button type="button" id="output-subfolder" class="small-btn" data-i18n="output.subfolder">Use a subfolder of the study folder</button></div>
           </details>
 
           <details class="advanced">
             <summary id="context-summary">Focus instructions &amp; project constraints (optional)</summary>
             <div id="review-instructions-fields" hidden>
-              <label for="instructions">Review focus / criteria</label>
-              <textarea id="instructions" rows="2" placeholder="e.g., Focus on security boundaries, crash recovery, and MVP simplicity…"></textarea>
+              <label for="instructions" data-i18n="ctx.reviewLabel">Review focus / criteria</label>
+              <textarea id="instructions" rows="2" data-i18n-placeholder="ctx.reviewPlaceholder" placeholder="e.g., Focus on security boundaries, crash recovery, and MVP simplicity…"></textarea>
             </div>
-            <label for="context">Extra context or architectural constraints</label>
-            <textarea id="context" rows="3" placeholder="Tech stack, non-goals, performance constraints, or environment notes…"></textarea>
+            <label for="context" data-i18n="ctx.contextLabel">Extra context or architectural constraints</label>
+            <textarea id="context" rows="3" data-i18n-placeholder="ctx.contextPlaceholder" placeholder="Tech stack, non-goals, performance constraints, or environment notes…"></textarea>
           </details>
 
+          </div>
+          <div class="create-side">
           <section id="consensus-config" class="config-panel">
             <div class="config-header">
               <div>
-                <h2>Consensus participants &amp; loop bounds</h2>
-                <p class="help">Peer reviewers evaluate each plan version in parallel. If any reviewer finds blocking issues or disagreements, the Lead Author revises and re-submits until all reviewers mark <strong>SETTLED</strong>.</p>
-              </div>
-              <div class="rounds-picker">
-                <label for="max-rounds">Max rounds</label>
-                <select id="max-rounds">
-                  <option value="2">2 rounds</option>
-                  <option value="3" selected>3 rounds (default)</option>
-                  <option value="4">4 rounds</option>
-                  <option value="5">5 rounds</option>
-                </select>
+                <h2 data-i18n="consensus.title">Consensus participants &amp; loop bounds</h2>
+                <p class="help" data-i18n="consensus.help">Peer reviewers evaluate each plan version in parallel. If any reviewer finds blocking issues or disagreements, the Lead Author revises and re-submits until all reviewers mark SETTLED.</p>
               </div>
             </div>
 
             <div class="consensus-roles">
               <div id="author-card-slot"></div>
               <div class="reviewers-box">
-                <label class="box-label">Peer Reviewers Panel (select 1–4 models to verify &amp; settle)</label>
+                <label class="box-label" id="reviewer-label">Peer Reviewers Panel (select 1–4 models to verify &amp; settle)</label>
                 <div id="reviewer-slots" class="reviewer-slots"></div>
               </div>
             </div>
@@ -164,16 +193,64 @@
 
           <section id="classic-config" hidden>
             <label id="revise-option" class="inline-check" hidden>
-              <input id="revise-after-review" type="checkbox" checked> Revise plan after review
+              <input id="revise-after-review" type="checkbox" checked> <span data-i18n="classic.revise">Revise plan after review</span>
             </label>
             <div id="selectors" class="selectors"></div>
           </section>
 
+          <section id="run-settings" class="config-panel run-settings" aria-labelledby="run-settings-title">
+            <div class="config-header">
+              <div>
+                <h2 id="run-settings-title" data-i18n="rs.title">Run settings</h2>
+                <p class="help" data-i18n="rs.help">Prefilled from Settings. Changes apply to this run only unless you save them as defaults.</p>
+              </div>
+            </div>
+            <div class="run-settings-grid">
+              <div id="run-settings-consensus" class="run-settings-group">
+                <label for="max-rounds"><span data-i18n="rs.maxRounds">Max rounds</span> <span id="max-rounds-range" class="help"></span></label>
+                <input id="max-rounds" type="number" min="1" max="6" step="1" value="3" inputmode="numeric">
+                <label for="clarify-turns" id="clarify-turns-label"><span data-i18n="rs.clarifyTurns">Clarify turns</span> <span id="clarify-turns-range" class="help"></span></label>
+                <input id="clarify-turns" type="number" min="1" max="5" step="1" value="5" inputmode="numeric">
+                <label for="model-call-budget"><span data-i18n="rs.budget">Model call budget</span> <span class="help" data-i18n="rs.budgetHint">(blank = settings default)</span></label>
+                <input id="model-call-budget" type="number" min="0" max="500" step="1" inputmode="numeric" placeholder="Settings default">
+              </div>
+              <div class="run-settings-group">
+                <label for="run-timeout"><span data-i18n="rs.timeout">Timeout per call (minutes)</span> <span id="run-timeout-range" class="help">(1–60)</span></label>
+                <input id="run-timeout" type="number" min="1" max="60" step="1" inputmode="numeric" data-i18n-placeholder="rs.timeoutPlaceholder" placeholder="Each provider's setting">
+                <label for="run-ref-files"><span data-i18n="rs.refFiles">Reference files</span> <span id="run-ref-files-range" class="help"></span></label>
+                <input id="run-ref-files" type="number" min="1" max="200" step="1" inputmode="numeric">
+                <label for="run-ref-kib"><span data-i18n="rs.refKib">Reference context KiB</span> <span id="run-ref-kib-range" class="help"></span></label>
+                <input id="run-ref-kib" type="number" min="16" max="4096" step="1" inputmode="numeric">
+                <label id="run-live-label" class="inline-check" for="run-live">
+                  <input id="run-live" type="checkbox" checked> <span data-i18n="rs.live">Allow live read-only repo access</span>
+                </label>
+                <label for="run-allow-tools" data-i18n="rs.allowTools">Allow tools for this run (comma list)</label>
+                <input id="run-allow-tools" type="text" maxlength="200" autocomplete="off" placeholder="WebFetch, read_url">
+                <p class="help" data-i18n="rs.allowToolsHelp">Opt-in, default blocked.</p>
+                <label id="run-ask-label" class="inline-check" for="run-ask-tools">
+                  <input id="run-ask-tools" type="checkbox"> <span data-i18n="rs.askTools">Ask me before blocked tools (Claude)</span>
+                </label>
+                <label id="run-tool-restrictions-label" class="inline-check" for="run-tool-restrictions">
+                  <input id="run-tool-restrictions" type="checkbox" checked> <span data-i18n="rs.toolRestrictions">Tool restrictions</span>
+                </label>
+                <p id="run-tool-restrictions-warn" class="help tool-warn" data-i18n="tr.warn" hidden>Agents can edit or delete files in your study folders and run any command (including network). Use only with folders you have backed up / under Git.</p>
+              </div>
+            </div>
+            <p id="run-settings-status" class="help" role="status" hidden></p>
+            <div class="buttons run-settings-actions">
+              <button id="run-save-default" type="button" class="small-btn" data-i18n="rs.saveDefault">Save as default</button>
+              <button id="run-reset" type="button" class="small-btn" data-i18n="rs.reset">Reset to defaults</button>
+            </div>
+          </section>
+
           <div id="model-datalists"></div>
+
+          <p id="call-estimate" class="help call-estimate" role="status"></p>
 
           <button id="start" class="primary" type="submit" disabled>
             <span id="start-label">Start consensus loop</span> <span aria-hidden="true">→</span>
           </button>
+          </div>
         </form>
       </section>
 
@@ -184,49 +261,52 @@
             <h1 id="run-title"></h1>
             <div class="status-bar">
               <span id="run-badge" class="pill"></span>
+              <span id="run-unrestricted-badge" class="pill pill-warn" data-i18n="tr.badge" hidden>Tool restrictions: off</span>
               <span id="run-status" class="sub-inline"></span>
               <span id="linked-folder" class="git-badge" hidden></span>
             </div>
           </div>
           <div class="detail-buttons">
-            <button id="stop" class="danger" type="button" hidden>Stop run</button>
-            <button id="delete-run" class="ghost-danger" type="button" hidden>Delete</button>
+            <button id="stop" class="danger" type="button" data-i18n="run.stop" hidden>Stop run</button>
+            <button id="delete-run" class="ghost-danger" type="button" data-i18n="run.delete" hidden>Delete</button>
           </div>
         </div>
 
         <section id="unsettled-banner" class="banner-warn" hidden>
           <div>
             <h2 id="unsettled-title">Max rounds reached before unanimous settlement</h2>
-            <p id="unsettled-desc" class="help">Inspect the Findings &amp; Settlement Report to review remaining disagreements, run an extra settlement round, or accept the current plan version as final.</p>
+            <p id="unsettled-desc" class="help" data-i18n="unsettled.desc">Inspect the Findings &amp; Settlement Report to review remaining disagreements, run an extra settlement round, or accept the current plan version as final.</p>
           </div>
           <div class="buttons">
-            <button id="add-round-btn" class="primary" type="button">+1 Settlement Round (Revise &amp; Re-verify)</button>
-            <button id="finalize-btn" type="button">Accept Current Plan as Final</button>
+            <button id="add-round-btn" class="primary" type="button" data-i18n="unsettled.addRound">+1 Settlement Round (Revise &amp; Re-verify)</button>
+            <button id="finalize-btn" type="button" data-i18n="unsettled.finalize">Accept Current Plan as Final</button>
           </div>
         </section>
 
-        <section id="actions" class="actions" hidden>
-          <div class="aside-title">
-            <h2 id="action-title"></h2>
-            <div class="buttons">
-              <button id="approve" class="primary" type="button" hidden>Accept output &amp; continue</button>
-              <button id="resume-step" type="button" hidden>Retry failed step</button>
-            </div>
+        <section id="budget-banner" class="banner-warn" hidden>
+          <div>
+            <h2 id="budget-title">Model call budget reached</h2>
+            <p id="budget-desc" class="help"></p>
           </div>
-          <p id="step-message"></p>
-          <details id="replace-output" open>
-            <summary id="replace-summary">Supply or replace with pasted Markdown</summary>
-            <form id="import-form">
-              <input type="hidden" id="import-slot-id" value="">
-              <label id="import-label" for="import-text">Paste Markdown output</label>
-              <textarea id="import-text" rows="6" required placeholder="# Heading&#10;&#10;Paste Markdown from another session or editor…"></textarea>
-              <div class="buttons">
-                <label class="file-button file-picker">Load .md file <input id="file" type="file" accept=".md,.markdown,.txt,text/plain,text/markdown"></label>
-                <button class="primary" type="submit">Save Markdown &amp; continue</button>
-              </div>
-            </form>
-          </details>
+          <div class="buttons">
+            <label for="budget-raise" class="help" data-i18n="budget.raiseBy">Raise by</label>
+            <input id="budget-raise" type="number" min="1" max="500" step="1" value="10" inputmode="numeric" class="budget-raise-input">
+            <button id="budget-continue-btn" class="primary" type="button" data-i18n="budget.continue">Raise budget &amp; continue</button>
+            <button id="budget-accept-btn" type="button" data-i18n="unsettled.finalize">Accept Current Plan as Final</button>
+          </div>
         </section>
+
+        <section id="working-bar" class="working-bar" role="status" aria-live="polite" hidden></section>
+
+        <section id="unresolved-panel" class="unresolved-panel" hidden></section>
+
+        <div id="decision-notice" class="decision-notice" role="status" hidden>
+          <span id="decision-text"></span>
+          <span class="buttons">
+            <button id="decision-go" class="primary small-btn" type="button" data-i18n="decide.go">Go to it</button>
+            <button id="decision-retry" class="small-btn" type="button" data-i18n="actions.resume" hidden>Retry failed step</button>
+          </span>
+        </div>
 
         <section id="clarify-panel" class="actions clarify-panel" hidden></section>
 
@@ -234,12 +314,12 @@
 
         <section id="export-modal" class="export-bar" hidden>
           <form id="export-form" class="export-form">
-            <strong id="export-heading">Save to project folder</strong>
+            <strong id="export-heading" data-i18n="export.heading">Save to project folder</strong>
             <div class="export-inputs">
               <input type="text" id="export-root" placeholder="/absolute/path/to/project" required>
               <input type="text" id="export-file" placeholder="settled-plan.md" required>
-              <button type="submit" class="primary small-btn">Save file</button>
-              <button type="button" id="export-cancel" class="small-btn">Cancel</button>
+              <button type="submit" class="primary small-btn" data-i18n="export.save">Save file</button>
+              <button type="button" id="export-cancel" class="small-btn" data-i18n="common.cancel">Cancel</button>
             </div>
             <p id="export-feedback" class="help" hidden></p>
           </form>

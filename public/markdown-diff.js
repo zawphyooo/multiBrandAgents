@@ -59,6 +59,45 @@ function splitTableRow(line) {
   return trimmed.split('|').map(cell => cell.trim());
 }
 
+const LIST_ITEM = /^(\s*)([-*+]|\d+\.)\s+(.+)$/;
+const MAX_LIST_DEPTH = 6;
+
+function listIndent(line) {
+  return line.match(/^\s*/)[0].replace(/\t/g, '    ').length;
+}
+
+function renderListItem(text) {
+  return renderInline(text)
+    .replace(/^\[x\]\s+/i, '<span class="md-check checked">\u2611</span> ')
+    .replace(/^\[\s\]\s+/, '<span class="md-check">\u2610</span> ');
+}
+
+// Renders consecutive list items at `indent`; deeper-indented items nest under the previous item.
+function renderList(lines, start, indent, depth) {
+  let i = start;
+  let ordered;
+  const items = [];
+  while (i < lines.length) {
+    const m = lines[i].match(LIST_ITEM);
+    if (!m) break;
+    const ind = listIndent(lines[i]);
+    if (ind < indent) break;
+    if (ind > indent && items.length && depth < MAX_LIST_DEPTH) {
+      const [html, next] = renderList(lines, i, ind, depth + 1);
+      items.at(-1).children += html;
+      i = next;
+      continue;
+    }
+    const isOrdered = /\d+\./.test(m[2]);
+    if (ordered === undefined) ordered = isOrdered;
+    else if (isOrdered !== ordered) break;
+    items.push({ html: renderListItem(m[3]), children: '' });
+    i += 1;
+  }
+  const tag = ordered ? 'ol' : 'ul';
+  return [`<${tag}>${items.map(item => `<li>${item.html}${item.children}</li>`).join('')}</${tag}>`, i];
+}
+
 export function renderMarkdownSafe(markdown) {
   const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n');
   const out = [];
@@ -136,23 +175,11 @@ export function renderMarkdownSafe(markdown) {
       continue;
     }
 
-    // Lists
-    const listMatch = line.match(/^(\s*)([-*+]|\d+\.)\s+(.+)$/);
-    if (listMatch) {
-      const ordered = /\d+\./.test(listMatch[2]);
-      const tag = ordered ? 'ol' : 'ul';
-      const items = [];
-      while (i < lines.length) {
-        const m = lines[i].match(/^(\s*)([-*+]|\d+\.)\s+(.+)$/);
-        if (!m) break;
-        let itemHtml = renderInline(m[3]);
-        itemHtml = itemHtml
-          .replace(/^\[x\]\s+/i, '<span class="md-check checked">☑</span> ')
-          .replace(/^\[\s\]\s+/, '<span class="md-check">☐</span> ');
-        items.push(`<li>${itemHtml}</li>`);
-        i += 1;
-      }
-      out.push(`<${tag}>${items.join('')}</${tag}>`);
+    // Lists (nested, ordered/unordered mixing)
+    if (LIST_ITEM.test(line)) {
+      const [html, next] = renderList(lines, i, listIndent(line), 0);
+      out.push(html);
+      i = next;
       continue;
     }
 

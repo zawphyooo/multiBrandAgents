@@ -4,17 +4,42 @@ import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { exportMarkdown, linkWorkspace, listLocal, readLocal } from './local-files.js';
-import { discover, providers } from './providers.js';
+import { exportMarkdown, linkWorkspace, linkWorkspaces, listLocal, readLocal } from './local-files.js';
+import { suggestPrompts } from './suggest.js';
+import { createAgentRegistry } from './agents.js';
+import { listApiModels } from './api-provider.js';
+import { probeBuiltin, probeCustom, setMaxFrame } from './providers.js';
 import { Runner } from './runner.js';
+import { createTranslator } from './translate.js';
+import { assertValue, createSecretStore, last4Of, newRef } from './secrets.js';
+import {
+  API_PRESETS,
+  builtinProviders,
+  commandHash,
+  hostOf,
+  isLocalBaseUrl,
+  refPattern,
+  resolveCommand,
+  createSettingsStore,
+  runBudgetHardCap,
+  runLimitSpecs,
+  validateRunOverrides,
+} from './settings.js';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
   '/markdown-diff.js': ['markdown-diff.js', 'application/javascript; charset=utf-8'],
+  '/i18n.js': ['i18n.js', 'application/javascript; charset=utf-8'],
+  '/estimate.js': ['estimate.js', 'application/javascript; charset=utf-8'],
+  '/unresolved.js': ['unresolved.js', 'application/javascript; charset=utf-8'],
+  '/boot-check.js': ['boot-check.js', 'application/javascript; charset=utf-8'],
+  '/folders.js': ['folders.js', 'application/javascript; charset=utf-8'],
+  '/run-settings.js': ['run-settings.js', 'application/javascript; charset=utf-8'],
+  '/settings.js': ['settings.js', 'application/javascript; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
 };
-const maxRequest = 2 * 1024 * 1024;
+const baseRequest = 2 * 1024 * 1024;
 const token = () => randomBytes(32).toString('base64url');
 
 function same(a, b) {
@@ -31,7 +56,7 @@ function json(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-async function body(request) {
+async function body(request, maxRequest = baseRequest) {
   if (request.headers['content-type']?.split(';')[0] !== 'application/json') {
     throw new Error('JSON body required.');
   }
@@ -39,10 +64,15 @@ async function body(request) {
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > maxRequest) throw new Error('Request exceeds 2 MiB.');
+    if (size > maxRequest) throw new Error(`Request exceeds ${Math.round(maxRequest / 1024 / 1024)} MiB.`);
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+  } catch {
+    // Deliberately generic: V8's parse error text can quote part of the body (which may hold a secret).
+    throw new Error('Request body is not valid JSON.');
+  }
 }
 
 function resolveExportContent(run, input) {
@@ -73,23 +103,161 @@ export async function startServer({
   dataDir = process.env.COMMAND_CENTER_DATA ?? join(homedir(), '.multi-brand-agents'),
   port = process.env.COMMAND_CENTER_PORT !== undefined ? Number(process.env.COMMAND_CENTER_PORT) : null,
   adapter,
+  secretStore,
+  fetchImpl = globalThis.fetch,
 } = {}) {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const runner = new Runner(join(dataDir, 'runs.sqlite'), adapter);
+  const settingsStore = createSettingsStore({ dataDir });
+  await settingsStore.load();
+  // Request bodies carry notes, a source plan and imported Markdown, so they scale with the configured limits.
+  const readBody = request => {
+    const { contextKiB, artifactMaxKiB } = settingsStore.get().limits;
+    return body(request, baseRequest + (contextKiB + artifactMaxKiB * 2) * 1024);
+  };
+  const applyLimits = () => setMaxFrame(settingsStore.get().limits.artifactMaxKiB * 1024);
+  applyLimits();
+  const secretBackend = secretStore ?? createSecretStore({ dataDir });
+  const registry = createAgentRegistry({ settings: settingsStore, secrets: secretBackend, fetchImpl });
+  const runner = new Runner(join(dataDir, 'runs.sqlite'), adapter ?? registry.adapter, registry.hooks);
+  const translator = createTranslator({
+    dataDir,
+    runner,
+    settings: settingsStore,
+    registry,
+    adapter: adapter ?? registry.adapter,
+    limits: () => settingsStore.get().limits,
+  });
   runner.claim();
   await runner.reconcile();
 
-  let secrets;
+  let sessionSecrets;
   const sessionPath = join(dataDir, 'session.json');
   try {
     const saved = JSON.parse(await readFile(sessionPath, 'utf8'));
-    if (saved?.launchTicket && saved?.session && saved?.csrf) secrets = saved;
+    if (saved?.launchTicket && saved?.session && saved?.csrf) sessionSecrets = saved;
   } catch {}
-  if (!secrets) {
-    secrets = { launchTicket: token(), session: token(), csrf: token() };
-    await writeFile(sessionPath, JSON.stringify(secrets), { mode: 0o600 }).catch(() => {});
+  if (!sessionSecrets) {
+    sessionSecrets = { launchTicket: token(), session: token(), csrf: token() };
+    await writeFile(sessionPath, JSON.stringify(sessionSecrets), { mode: 0o600 }).catch(() => {});
   }
-  const { launchTicket, session, csrf } = secrets;
+  const { launchTicket, session, csrf } = sessionSecrets;
+
+  async function settingsPayload() {
+    const settings = settingsStore.get();
+    return {
+      settings,
+      secrets: settingsStore.secrets(),
+      limitBounds: runLimitSpecs,
+      budgetHardCap: runBudgetHardCap,
+      secretStore: await secretBackend.status(),
+      warning: settingsStore.warning(),
+      presets: Object.fromEntries(
+        Object.entries(API_PRESETS).map(([id, preset]) => [id, {
+          label: preset.label, format: preset.format, baseUrl: preset.baseUrl, custom: Boolean(preset.custom),
+        }]),
+      ),
+      derived: {
+        customAgents: Object.fromEntries(settings.customAgents.map(agent => [agent.id, {
+          command: resolveCommand(agent),
+          commandHash: commandHash(agent),
+          confirmed: agent.confirmedCommandHash === commandHash(agent),
+        }])),
+        apiProviders: Object.fromEntries(settings.apiProviders.map(entry => [entry.id, {
+          host: hostOf(entry.baseUrl),
+          confirmed: entry.confirmedHost === hostOf(entry.baseUrl),
+        }])),
+      },
+    };
+  }
+
+  async function handleSettings(method, path, request, response) {
+    if (method === 'GET' && path === '/api/settings') return json(response, 200, await settingsPayload());
+    if (method === 'PUT' && path === '/api/settings') {
+      await settingsStore.save(await readBody(request));
+      applyLimits();
+      return json(response, 200, await settingsPayload());
+    }
+    if (method === 'POST' && path === '/api/settings/test-cli') {
+      const input = await readBody(request);
+      const current = settingsStore.get();
+      if (typeof input.provider === 'string' && builtinProviders.includes(input.provider)) {
+        const result = await probeBuiltin(input.provider, { cliPath: current.providers[input.provider].cliPath || undefined });
+        return json(response, 200, result);
+      }
+      const agent = typeof input.customId === 'string' && current.customAgents.find(item => item.id === input.customId);
+      if (!agent) throw new Error('Choose a built-in provider or a saved custom agent to test.');
+      return json(response, 200, await probeCustom(agent));
+    }
+    if (method === 'POST' && path === '/api/settings/confirm') {
+      const input = await readBody(request);
+      const current = settingsStore.get();
+      if (input.kind === 'custom') {
+        const agent = current.customAgents.find(item => item.id === input.id);
+        if (!agent) throw new Error('Unknown custom agent.');
+        if (input.hash !== commandHash(agent)) throw new Error('The command changed since it was shown. Review it again.');
+        await settingsStore.mutate(draft => {
+          draft.settings.customAgents.find(item => item.id === input.id).confirmedCommandHash = input.hash;
+        });
+      } else if (input.kind === 'api') {
+        const entry = current.apiProviders.find(item => item.id === input.id);
+        if (!entry) throw new Error('Unknown API provider.');
+        if (input.host !== hostOf(entry.baseUrl)) throw new Error('The host changed since it was shown. Review it again.');
+        await settingsStore.mutate(draft => {
+          draft.settings.apiProviders.find(item => item.id === input.id).confirmedHost = input.host;
+        });
+      } else {
+        throw new Error('Unknown confirmation kind.');
+      }
+      return json(response, 200, await settingsPayload());
+    }
+    if (method === 'POST' && path === '/api/settings/secrets') {
+      const input = await readBody(request);
+      if (input.ref !== undefined && (typeof input.ref !== 'string' || !refPattern.test(input.ref))) throw new Error('Invalid secret reference.');
+      assertValue(input.value);
+      const known = settingsStore.secrets();
+      if (input.ref && !known.some(item => item.ref === input.ref)) throw new Error('Unknown secret reference.');
+      const ref = input.ref ?? newRef();
+      const last4 = last4Of(input.value);
+      await secretBackend.set(ref, input.value);
+      await settingsStore.mutate(draft => {
+        const entry = draft.secrets.find(item => item.ref === ref);
+        if (entry) entry.last4 = last4;
+        else draft.secrets.push({ ref, last4, createdAt: new Date().toISOString() });
+        for (const api of draft.settings.apiProviders) if (api.apiKey?.ref === ref) api.apiKey.last4 = last4;
+      });
+      return json(response, 200, { ref, last4 });
+    }
+    const secretRoute = path.match(/^\/api\/settings\/secrets\/([^/]+)$/);
+    if (method === 'DELETE' && secretRoute) {
+      const ref = decodeURIComponent(secretRoute[1]);
+      if (!refPattern.test(ref)) throw new Error('Invalid secret reference.');
+      await secretBackend.delete(ref);
+      await settingsStore.mutate(draft => {
+        draft.secrets = draft.secrets.filter(item => item.ref !== ref);
+        for (const provider of Object.values(draft.settings.providers)) if (provider.apiKeyRef === ref) provider.apiKeyRef = null;
+        for (const api of draft.settings.apiProviders) if (api.apiKey?.ref === ref) api.apiKey = null;
+      });
+      return json(response, 200, { ok: true });
+    }
+    if (method === 'POST' && path === '/api/settings/test-api') {
+      const input = await readBody(request);
+      const entry = settingsStore.get().apiProviders.find(item => item.id === input.apiProviderId);
+      if (!entry) throw new Error('Unknown API provider.');
+      let apiKey = null;
+      if (entry.apiKey?.ref) apiKey = await secretBackend.get(entry.apiKey.ref).catch(() => null);
+      if (!apiKey && !isLocalBaseUrl(entry.baseUrl)) {
+        return json(response, 200, { ok: false, error: 'No API key is stored for this provider.' });
+      }
+      const result = await listApiModels(entry, { apiKey, fetchImpl });
+      if (result.ok) {
+        await settingsStore.mutate(draft => {
+          draft.settings.apiProviders.find(item => item.id === entry.id).models = result.models;
+        });
+      }
+      return json(response, 200, result);
+    }
+    return false;
+  }
   let origin;
   let host;
   const streams = new Set();
@@ -122,11 +290,26 @@ export async function startServer({
         response.writeHead(200, { 'Content-Type': type });
         return response.end(content);
       }
-      if (method === 'POST' && request.headers.origin !== origin) {
+      // Approval MCP callback: loopback script only. Authenticated by a per-call random token (never the session
+      // cookie) and refused for anything that looks like a browser (an Origin header is always sent by browsers).
+      if (method === 'POST' && path === '/api/approvals/request') {
+        if (request.headers.origin !== undefined || request.headers.cookie !== undefined) {
+          return json(response, 403, { error: 'Unexpected origin.' });
+        }
+        const input = await readBody(request);
+        try {
+          const decision = await runner.approvals.request(input.token, { tool: input.tool, input: input.input, toolUseId: input.toolUseId });
+          return json(response, 200, decision);
+        } catch (error) {
+          return json(response, error.status ?? 400, { error: error.message });
+        }
+      }
+      const mutating = method !== 'GET' && method !== 'HEAD';
+      if (mutating && request.headers.origin !== origin) {
         return json(response, 403, { error: 'Unexpected origin.' });
       }
       if (method === 'POST' && path === '/api/login') {
-        const input = await body(request);
+        const input = await readBody(request);
         if (!same(input.ticket, launchTicket)) {
           return json(response, 401, { error: 'Invalid launch link. Open the current launch URL printed in the terminal.' });
         }
@@ -141,18 +324,16 @@ export async function startServer({
       if (!same(cookie, session)) {
         return json(response, 401, { error: 'Open the launch URL printed by the server.' });
       }
-      if (method === 'POST' && !same(request.headers['x-csrf-token'], csrf)) {
+      if (mutating && !same(request.headers['x-csrf-token'], csrf)) {
         return json(response, 403, { error: 'Invalid request token.' });
       }
       if (method === 'GET' && path === '/api/session') return json(response, 200, { csrf });
       if (method === 'GET' && path === '/api/providers') {
-        const output = await Promise.all(
-          providers.map(async name => {
-            const { binary, ...status } = await discover(name);
-            return status;
-          }),
-        );
-        return json(response, 200, output);
+        return json(response, 200, await registry.list());
+      }
+      if (path?.startsWith('/api/settings')) {
+        const handled = await handleSettings(method, path, request, response);
+        if (handled !== false) return;
       }
       if (method === 'GET' && path === '/api/events') {
         if (streams.size >= 16) return json(response, 429, { error: 'Too many open tabs.' });
@@ -169,13 +350,35 @@ export async function startServer({
         return;
       }
       if (method === 'GET' && path === '/api/runs') return json(response, 200, runner.list());
+      if (method === 'POST' && (path === '/api/translate' || path === '/api/translate/preview')) {
+        const input = await readBody(request);
+        const result = path === '/api/translate' ? await translator.translate(input) : await translator.preview(input);
+        return json(response, 200, result);
+      }
       if (method === 'POST' && path === '/api/local-files') {
-        const input = await body(request);
-        return json(response, 200, await listLocal(input.root));
+        const input = await readBody(request);
+        const listing = await listLocal(input.root);
+        // Free, local suggestions for the task and notes boxes (no model call).
+        const prompts = await suggestPrompts(listing.root, listing.files, listing.git).catch(() => undefined);
+        return json(response, 200, { ...listing, ...(prompts ? { prompts } : {}) });
       }
       if (method === 'POST' && path === '/api/runs') {
-        const input = await body(request);
-        const project = await linkWorkspace(input.project);
+        const input = await readBody(request);
+        const configured = settingsStore.get().limits;
+        const overrides = validateRunOverrides(input.overrides, configured);
+        const linkLimits = {
+          referenceFilesMax: overrides?.referenceFilesMax ?? configured.referenceFilesMax,
+          referenceContextKiB: overrides?.referenceContextKiB ?? configured.referenceContextKiB,
+        };
+        // `projects` (array, primary first) supersedes the legacy single `project`.
+        let projects = [];
+        if (input.projects !== undefined) {
+          if (!Array.isArray(input.projects)) throw new Error('projects must be a list of folders.');
+          projects = await linkWorkspaces(input.projects, linkLimits);
+        } else if (input.project) {
+          projects = [await linkWorkspace(input.project, linkLimits)];
+        }
+        const project = projects[0];
         let localSource;
         if (input.localSource !== undefined) {
           const allowsLocalSource = ['review', 'review-revise', 'consensus'].includes(input.mode);
@@ -185,7 +388,12 @@ export async function startServer({
           }
           localSource = await readLocal(project.root, input.localSource);
         }
-        return json(response, 201, runner.start(input, { project, localSource }));
+        return json(response, 201, runner.start(input, { project, projects, localSource }));
+      }
+      if (method === 'POST' && /^\/api\/approvals\/[a-f\d-]{36}$/.test(path ?? '')) {
+        const input = await readBody(request);
+        runner.approvals.decide(path.split('/').pop(), input.decision);
+        return json(response, 200, { ok: true });
       }
       const route = path?.match(
         /^\/api\/runs\/([a-f\d-]{36})(?:\/(stop|retry|import|approve|resume|finalize|clarify|export|delete))?$/,
@@ -194,14 +402,14 @@ export async function startServer({
         const [, id, action] = route;
         if (method === 'GET' && !action) return json(response, 200, runner.get(id));
         if (method === 'POST' && action) {
-          const input = await body(request);
+          const input = await readBody(request);
           if (action === 'stop') {
             await runner.stop(id);
             return json(response, 200, runner.get(id));
           }
           if (action === 'approve') return json(response, 200, runner.approve(id, { slotId: input.slotId }));
           if (action === 'import') return json(response, 200, runner.import(id, input.text, { slotId: input.slotId }));
-          if (action === 'retry') return json(response, 201, runner.retry(id, input.index, input.provider, input.model));
+          if (action === 'retry') return json(response, 201, runner.retry(id, input.index, input.provider, input.model, { allowTools: input.allowTools }));
           if (action === 'resume') return json(response, 200, runner.resumeConsensus(id, input));
           if (action === 'clarify') return json(response, 200, runner.clarify(id, input));
           if (action === 'finalize') return json(response, 200, runner.finalizeConsensus(id));
@@ -217,11 +425,16 @@ export async function startServer({
             try {
               const saved = await exportMarkdown(targetRoot, input.file, content, {
                 overwrite: Boolean(input.overwrite),
+                createRoot: input.createRoot === true,
+                maxBytes: settingsStore.get().limits.artifactMaxKiB * 1024,
               });
               return json(response, 200, saved);
             } catch (err) {
               if (err.code === 'EEXIST') {
                 return json(response, 409, { error: err.message, exists: true });
+              }
+              if (err.code === 'ENOROOT') {
+                return json(response, 409, { error: err.message, missingRoot: true });
               }
               throw err;
             }
@@ -268,6 +481,7 @@ export async function startServer({
 
   host = '127.0.0.1:' + server.address().port;
   origin = 'http://' + host;
+  runner.approvals.baseUrl = origin;
   const launchUrl = origin + '/#ticket=' + launchTicket;
 
   let closing = false;
@@ -276,6 +490,7 @@ export async function startServer({
     closing = true;
     for (const stream of streams) stream.end();
     const active = runner.active;
+    translator.close();
     const stopped = new Promise(resolve => server.close(resolve));
     if (active) {
       await runner.stop(active.id).catch(() => {});
@@ -292,7 +507,9 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv
 if (isMain) {
   try {
     const app = await startServer();
-    console.log('Open Command Center: ' + app.launchUrl);
+    console.log('Command Center is running at ' + app.origin);
+    console.log('  Browser already signed in: just open or refresh ' + app.origin);
+    console.log('  First time in a new browser, open this one-time sign-in link: ' + app.launchUrl);
     process.on('SIGINT', () => void app.shutdown());
     process.on('SIGTERM', () => void app.shutdown());
   } catch (error) {

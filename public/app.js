@@ -1,9 +1,43 @@
+import { describeEstimate, estimateCalls } from './estimate.js';
+import { createFolderRows, folderName, gitText, folderStatusText, projectsPayload } from './folders.js';
+import { applyStaticTranslations, getLanguage, i18nText, initLanguage, onLanguageChange, setLanguage, t, tk, tn, tOr } from './i18n.js';
 import { computeLineDiff, renderMarkdownSafe } from './markdown-diff.js';
+import { buildOverrides, defaultRunSettings, runSettingsErrors, settingsWithRunValues, classLabel, decisionLabel, toolClasses, toolOverrides } from './run-settings.js';
+import { confirmUnverified, createSettingsView } from './settings.js';
+import { collectUnresolved } from './unresolved.js';
 
 const $ = id => document.getElementById(id);
-const names = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', manual: 'Paste Markdown' };
-const automatedProviders = ['claude', 'codex', 'agy'];
+const builtinNames = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
+const builtinOrder = ['claude', 'codex', 'agy'];
+
+// Display name for any provider id: run snapshot first, then live capabilities, then built-in names.
+function providerName(id) {
+  if (typeof id !== 'string') return undefined;
+  if (id === 'manual') return t('provider.manual');
+  const cap = capabilities.find(c => c.provider === id);
+  const base = currentRun?.providerLabels?.[id] ?? cap?.name ?? builtinNames[id];
+  if (!base) return undefined;
+  const unverified = cap ? cap.unverified : id.startsWith('custom:');
+  return unverified ? `${base} · ${t('provider.unverified')}` : base;
+}
+const names = new Proxy({}, { get: (_, id) => providerName(id) });
+const automatedProviders = () => capabilities.filter(c => c.provider !== 'manual').map(c => c.provider);
+let appDefaults = { maxRounds: 3, reviewerCount: 3, clarifyDefault: true, toolRestrictions: true };
+// Settings -> Limits (the server enforces these; the form only mirrors them for hints and bounds).
+let appLimits = { maxRoundsCeiling: 6, totalRoundsCeiling: 10, maxReviewers: 4, clarifyMaxTurns: 5, maxModelCalls: 0 };
 const classicRoles = ['Plan', 'Review', 'Revise'];
+const roleKeys = { Plan: tk('role.plan'), Review: tk('role.review'), Revise: tk('role.revise') };
+// Role names come from the server in English ('Plan', 'Review', 'Revise'); show them translated.
+const roleLabel = role => (roleKeys[role] ? t(roleKeys[role]) : String(role ?? ''));
+const stateKeys = {
+  pending: tk('state.pending'), queued: tk('state.queued'), running: tk('state.running'), completed: tk('state.completed'),
+  failed: tk('state.failed'), cancelled: tk('state.cancelled'), interrupted: tk('state.interrupted'), held: tk('state.held'),
+  waiting: tk('state.waiting'), unsettled: tk('state.unsettled'), 'budget-reached': tk('state.budgetReached'),
+  settled: tk('state.settled'), ready: tk('state.ready'), 'setup-required': tk('state.setupRequired'),
+  'unsupported-version': tk('state.unsupportedVersion'), 'unverified-platform': tk('state.unverifiedPlatform'),
+};
+// Run/step/provider state words are translated; unknown values fall back to the raw value.
+const stateLabel = state => (stateKeys[state] ? t(stateKeys[state]) : String(state ?? '').replaceAll('-', ' '));
 
 let csrf;
 let capabilities = [];
@@ -11,6 +45,8 @@ let currentId = null;
 let currentRun = null;
 let activeTab = null;
 let userPickedTab = false;
+const lastFocus = new Map(); // run id -> last scrolled-to signature (round + decision)
+let lastRoundSeen = { id: null, round: null };
 let viewModes = {}; // key -> 'rendered' | 'raw'
 let selectedPlanVersion = null;
 let diffSelection = { left: 0, right: -1 };
@@ -20,6 +56,9 @@ let refreshTimer;
 let localFolder;
 let localFolderMeta;
 let folderRequest = 0;
+let appSettings; // last settings payload (prefills Run settings)
+let runDefaults; // defaultRunSettings(appSettings)
+let folderRows;
 let authorPicker = null;
 let reviewerPickers = new Map();
 let classicPickers = [];
@@ -40,15 +79,21 @@ function report(error) {
   notice(error?.message || String(error));
 }
 
-async function api(path, data) {
-  const response = await fetch('/api' + path, data === undefined ? {} : {
-    method: 'POST',
+// Set once; restored when the language changes (see refreshLanguageUi).
+function setConnection(key) {
+  i18nText($('connection'), key);
+}
+
+async function api(path, data, method) {
+  const verb = method ?? (data === undefined ? 'GET' : 'POST');
+  const response = await fetch('/api' + path, verb === 'GET' ? {} : {
+    method: verb,
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf || '' },
-    body: JSON.stringify(data),
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const err = new Error(result.error || `Request failed (${response.status}).`);
+    const err = new Error(result.error || t('err.requestFailed', { status: response.status }));
     err.status = response.status;
     err.payload = result;
     throw err;
@@ -61,8 +106,27 @@ function isReady(provider) {
   return capabilities.find(c => c.provider === provider)?.status === 'ready';
 }
 
-function firstReadyAutomated(preferList = automatedProviders) {
-  return preferList.find(isReady) || automatedProviders.find(isReady) || 'manual';
+function firstReadyAutomated(preferList = builtinOrder) {
+  return preferList.find(isReady) || automatedProviders().find(isReady) || 'manual';
+}
+
+function providerOptionLabel(cap, { paren = false } = {}) {
+  const tags = [];
+  if (cap.unverified) tags.push(t('provider.unverified'));
+  if (cap.perToken) tags.push(t('provider.perToken'));
+  if (cap.kind !== 'manual' && cap.confirmed === false) tags.push(t('provider.needsConfirmation'));
+  const ready = cap.provider === 'manual' || cap.status === 'ready';
+  const name = cap.provider === 'manual' ? t('provider.manual') : (cap.name ?? providerName(cap.provider) ?? cap.provider);
+  const unavailable = ready ? '' : paren ? ` (${t('provider.unavailable')})` : ` · ${t('provider.unavailable')}`;
+  return name + (tags.length ? ` · ${tags.join(' · ')}` : '') + unavailable;
+}
+
+// Re-label an existing provider <select> in place (keeps the chosen value).
+function relabelProviderSelect(select) {
+  for (const option of select.options) {
+    const cap = capabilities.find(c => c.provider === option.value);
+    if (cap) option.textContent = providerOptionLabel(cap);
+  }
 }
 
 const effortNames = {
@@ -76,10 +140,11 @@ const effortNames = {
 
 function createProviderSelect(chosen, { allowManual = true } = {}) {
   const select = el('select');
-  for (const [value, label] of Object.entries(names)) {
+  for (const cap of capabilities) {
+    const value = cap.provider;
     if (value === 'manual' && !allowManual) continue;
     const enabled = isReady(value);
-    const opt = el('option', label + (enabled ? '' : ' · unavailable'));
+    const opt = el('option', providerOptionLabel(cap));
     opt.value = value;
     opt.disabled = !enabled;
     select.append(opt);
@@ -100,12 +165,15 @@ function createModelEffortPicker(initialProvider) {
   const root = el('div', null, 'model-picker-wrap');
   const row = el('div', null, 'model-row');
   const modelSelect = el('select', null, 'model-select');
-  modelSelect.setAttribute('aria-label', 'Model');
   const effortSelect = el('select', null, 'effort-select');
-  effortSelect.setAttribute('aria-label', 'Reasoning effort');
   const customInput = el('input', null, 'model-custom-input');
   customInput.type = 'text';
-  customInput.placeholder = 'Enter custom model ID…';
+  const labelStatic = () => {
+    modelSelect.setAttribute('aria-label', t('picker.model'));
+    effortSelect.setAttribute('aria-label', t('picker.reasoningEffort'));
+    customInput.placeholder = t('picker.customPlaceholder');
+  };
+  labelStatic();
   customInput.maxLength = 120;
   customInput.hidden = true;
 
@@ -122,11 +190,13 @@ function createModelEffortPicker(initialProvider) {
     const isCustom = chosenId === '__custom__';
     customInput.hidden = !isCustom || currentProv === 'manual';
 
-    // agy model slugs already include effort (-low/-medium/-high/-xhigh); only show effort picker for agy when CLI Default is used
+    // agy model slugs already include effort (-low/-medium/-high/-xhigh); only show effort picker for agy when CLI Default is used.
+    // API providers take no effort; custom CLI agents only when their args use {effort}.
     const supportsEffort =
       currentProv === 'claude' ||
       currentProv === 'codex' ||
-      (currentProv === 'agy' && chosenId === '');
+      (currentProv === 'agy' && chosenId === '') ||
+      (cap?.kind === 'custom' && Boolean(cap.usesEffort));
 
     if (!supportsEffort || currentProv === 'manual') {
       effortSelect.hidden = true;
@@ -143,7 +213,8 @@ function createModelEffortPicker(initialProvider) {
 
     const prevEffort = effortSelect.value;
     effortSelect.replaceChildren();
-    const defLabel = cap?.defaultEffort ? `Effort (${cap.defaultEffort})` : 'Effort';
+    const effortDefault = cap?.settingsDefaultEffort ?? cap?.defaultEffort;
+    const defLabel = effortDefault ? t('picker.effortWith', { effort: effortDefault }) : t('picker.effort');
     const defOpt = el('option', defLabel);
     defOpt.value = '';
     effortSelect.append(defOpt);
@@ -163,13 +234,16 @@ function createModelEffortPicker(initialProvider) {
       root.hidden = true;
       return;
     }
-    root.hidden = false;
     const cap = capabilities.find(c => c.provider === prov);
+    root.hidden = cap?.kind === 'custom' && !cap.usesModel && !cap.usesEffort;
     const models = cap?.models ?? [];
     const prevVal = modelSelect.value;
     modelSelect.replaceChildren();
 
-    const defText = cap?.defaultModel ? `CLI Default (${cap.defaultModel})` : 'CLI Default';
+    const shownDefault = cap?.settingsDefaultModel ?? cap?.defaultModel;
+    const defText = cap?.kind === 'api'
+      ? (cap.defaultModel ? t('picker.defaultWith', { model: cap.defaultModel }) : t('picker.chooseModel'))
+      : shownDefault ? t('picker.cliDefaultWith', { model: shownDefault }) : t('picker.cliDefault');
     const defOpt = el('option', defText);
     defOpt.value = '';
     modelSelect.append(defOpt);
@@ -179,14 +253,14 @@ function createModelEffortPicker(initialProvider) {
 
     if (mainList.length > 0 && moreList.length > 0) {
       const grpMain = el('optgroup');
-      grpMain.label = 'Latest Models';
+      grpMain.label = t('picker.latest');
       for (const m of mainList) {
         const opt = el('option', formatModelOptionLabel(m));
         opt.value = m.id;
         grpMain.append(opt);
       }
       const grpMore = el('optgroup');
-      grpMore.label = 'Additional Models';
+      grpMore.label = t('picker.additional');
       for (const m of moreList) {
         const opt = el('option', formatModelOptionLabel(m));
         opt.value = m.id;
@@ -201,7 +275,7 @@ function createModelEffortPicker(initialProvider) {
       }
     }
 
-    const customOpt = el('option', 'Custom model ID…');
+    const customOpt = el('option', t('picker.customOption'));
     customOpt.value = '__custom__';
     modelSelect.append(customOpt);
 
@@ -232,6 +306,11 @@ function createModelEffortPicker(initialProvider) {
     root,
     syncProvider,
     setDisabled,
+    // Language switch: re-label options and aria text, keeping the current selections.
+    relabel() {
+      labelStatic();
+      syncProvider(currentProv);
+    },
     getValue() {
       if (currentProv === 'manual') return { model: undefined, effort: undefined };
       const rawModel = modelSelect.value === '__custom__' ? customInput.value.trim() : modelSelect.value;
@@ -244,35 +323,41 @@ function createModelEffortPicker(initialProvider) {
   };
 }
 
-function renderProviders() {
+function renderProviderList() {
   $('providers').replaceChildren(
     ...capabilities
       .filter(c => c.provider !== 'manual')
-      .map(({ provider, version, status, versionNote, message, models }) => {
+      .map(({ provider, name, version, status, versionNote, message, models, unverified, perToken }) => {
         const row = el('div', null, 'provider-row');
-        const countNote = models?.length ? `${models.length} models` : '';
+        const countNote = models?.length ? t('provider.models', { count: models.length }) : '';
         const tip = [message, versionNote, countNote].filter(Boolean).join(' · ') || status;
         row.title = tip;
         const left = el('strong');
         const dot = el('span', null, 'dot ' + (status === 'ready' ? 'ok' : 'warn'));
-        left.append(dot, document.createTextNode(names[provider]));
-        const right = el('span', status === 'ready' ? (version || 'ready') : status.replaceAll('-', ' '));
+        left.append(dot, document.createTextNode(name ?? builtinNames[provider] ?? provider));
+        if (unverified) left.append(el('span', t('provider.unverified'), 'pill pill-warn badge-inline'));
+        if (perToken) left.append(el('span', '$/token', 'pill pill-amber badge-inline'));
+        const right = el('span', status === 'ready' ? (version || t('state.ready')) : stateLabel(status));
         row.append(left, right);
         return row;
       }),
   );
+}
+
+function renderProviders() {
+  renderProviderList();
 
   // Author card for Consensus mode
   const authorSlot = $('author-card-slot');
   authorSlot.replaceChildren();
   const authorCard = el('div', null, 'selector');
-  const authorLabel = el('label', 'Lead Author & Consolidator');
+  const authorLabel = i18nText(el('label'), 'author.label');
   const authorSelect = createProviderSelect(firstReadyAutomated(['claude', 'agy', 'codex']), { allowManual: true });
   authorSelect.id = 'consensus-author-provider';
   authorLabel.htmlFor = authorSelect.id;
   authorPicker = createModelEffortPicker(authorSelect.value);
   authorSelect.addEventListener('change', () => authorPicker.syncProvider(authorSelect.value));
-  const authorHelp = el('p', 'Drafts Plan v1 (when starting from task) and arbitrates findings into Revised Plans.', 'help');
+  const authorHelp = i18nText(el('p', null, 'help'), 'author.help');
   authorCard.append(authorLabel, authorSelect, authorPicker.root, authorHelp);
   authorSlot.append(authorCard);
 
@@ -280,8 +365,11 @@ function renderProviders() {
   const revContainer = $('reviewer-slots');
   revContainer.replaceChildren();
   reviewerPickers = new Map();
-  const readyAuto = automatedProviders.filter(isReady);
-  for (const prov of ['claude', 'codex', 'agy', 'manual']) {
+  // Settings default reviewer count: pre-check the first N ready built-in CLIs (others stay opt-in).
+  const preChecked = new Set(builtinOrder.filter(isReady).slice(0, Math.min(appDefaults.reviewerCount, appLimits.maxReviewers)));
+  const reviewerOrder = [...builtinOrder.filter(id => capabilities.some(c => c.provider === id)),
+    ...automatedProviders().filter(id => !builtinOrder.includes(id)), 'manual'];
+  for (const prov of reviewerOrder) {
     const ready = isReady(prov);
     const box = el('div', null, 'reviewer-slot');
     const lbl = el('label', null, 'slot-check');
@@ -289,8 +377,11 @@ function renderProviders() {
     cb.type = 'checkbox';
     cb.dataset.provider = prov;
     cb.disabled = !ready;
-    cb.checked = prov !== 'manual' && ready && (readyAuto.length <= 2 || prov !== authorSelect.value || readyAuto.length === 3);
-    lbl.append(cb, el('span', names[prov] + (ready ? '' : ' (unavailable)')));
+    cb.checked = prov !== 'manual' && ready && preChecked.has(prov);
+    const capEntry = capabilities.find(c => c.provider === prov);
+    const slotText = el('span', reviewerSlotText(prov));
+    slotText.dataset.slotProvider = prov;
+    lbl.append(cb, slotText);
     box.append(lbl);
 
     if (prov !== 'manual') {
@@ -316,7 +407,7 @@ function renderProviders() {
       const card = el('div', null, 'selector');
       const select = createProviderSelect(['claude', 'codex', 'claude'][index], { allowManual: true });
       select.id = 'provider-' + index;
-      const lbl = el('label', role);
+      const lbl = i18nText(el('label'), roleKeys[role]);
       lbl.htmlFor = select.id;
       const picker = createModelEffortPicker(select.value);
       select.addEventListener('change', () => picker.syncProvider(select.value));
@@ -325,6 +416,28 @@ function renderProviders() {
       return card;
     }),
   );
+}
+
+function reviewerSlotText(prov) {
+  const capEntry = capabilities.find(c => c.provider === prov);
+  return capEntry ? providerOptionLabel(capEntry, { paren: true }) : names[prov];
+}
+
+// Language switch: re-label provider lists/pickers in place so nothing the user chose is reset.
+function relabelProviders() {
+  renderProviderList();
+  const author = $('consensus-author-provider');
+  if (author) relabelProviderSelect(author);
+  authorPicker?.relabel();
+  for (const node of $('reviewer-slots').querySelectorAll('[data-slot-provider]')) {
+    node.textContent = reviewerSlotText(node.dataset.slotProvider);
+  }
+  for (const picker of reviewerPickers.values()) picker.relabel();
+  classicPickers.forEach((picker, index) => {
+    const select = $('provider-' + index);
+    if (select) relabelProviderSelect(select);
+    picker.relabel();
+  });
 }
 
 function selectedStrategy() {
@@ -347,15 +460,14 @@ function selectedClassicMode() {
 function updateContextSummary() {
   const fields = Number(Boolean($('context').value.trim())) +
     Number(isExistingSource() && Boolean($('instructions').value.trim()));
-  $('context-summary').textContent = 'Focus instructions & project constraints' +
-    (fields ? ` · ${fields} filled` : ' (optional)');
+  $('context-summary').textContent = fields ? t('ctx.summary.filled', { count: fields }) : t('ctx.summary.optional');
 }
 
 function updateRefsSummary() {
   const checked = $('reference-files').querySelectorAll('input:checked').length;
   $('refs-summary').textContent = checked
-    ? `Pinned reference files · ${checked} selected`
-    : 'Pinned reference files (optional priority context)';
+    ? t('refs.summary.selected', { count: checked })
+    : t('refs.summary.optional');
 }
 
 function applyComposerMode() {
@@ -364,10 +476,13 @@ function applyComposerMode() {
   const linked = existing && linkSelected();
 
   $('consensus-config').hidden = strategy !== 'consensus';
+  $('run-settings-consensus').hidden = strategy !== 'consensus';
   $('classic-config').hidden = strategy !== 'classic';
 
   $('workflow-fields').hidden = existing;
   $('clarify-option').hidden = strategy !== 'consensus';
+  const showClarifyTurns = strategy === 'consensus' && !existing && $('clarify-first').checked;
+  $('clarify-turns').hidden = $('clarify-turns-label').hidden = !showClarifyTurns;
   $('review-fields').hidden = !existing;
   $('review-instructions-fields').hidden = !existing;
   $('pasted-source').hidden = linked;
@@ -391,14 +506,168 @@ function applyComposerMode() {
     $('selectors').classList.toggle('single', mode === 'review');
     $('selectors').classList.toggle('pair', mode === 'review-revise');
     $('start-label').textContent = existing
-      ? (mode === 'review-revise' ? 'Review & revise plan' : 'Run single review')
-      : 'Run 3-step pipeline';
+      ? (mode === 'review-revise' ? t('start.reviewRevise') : t('start.singleReview'))
+      : t('start.pipeline');
   } else {
     $('start-label').textContent = existing
-      ? 'Review & settle existing plan across models'
-      : 'Draft, peer-review & settle plan across models';
+      ? t('start.consensusExisting')
+      : t('start.consensusDraft');
   }
   updateContextSummary();
+  updateEstimate();
+}
+
+// Blank budget field = the settings default; an explicit 0 = no cap for this run.
+function runBudgetValue() {
+  const raw = $('model-call-budget').value.trim();
+  return raw === '' ? appLimits.maxModelCalls : Math.max(0, Math.floor(Number(raw)) || 0);
+}
+
+function currentSelection() {
+  const strategy = selectedStrategy();
+  const existing = isExistingSource();
+  if (strategy === 'consensus') {
+    return {
+      strategy,
+      existing,
+      clarify: !existing && $('clarify-first').checked,
+      maxRounds: Number($('max-rounds').value) || 3,
+      clarifyTurns: Number($('clarify-turns').value) || appLimits.clarifyMaxTurns,
+      budget: runBudgetValue(),
+      author: { provider: $('consensus-author-provider')?.value },
+      reviewers: [...$('reviewer-slots').querySelectorAll('input[type="checkbox"]:checked')]
+        .map(cb => ({ provider: cb.dataset.provider })),
+    };
+  }
+  const mode = selectedClassicMode();
+  const indexes = mode === 'workflow' ? [0, 1, 2] : mode === 'review-revise' ? [1, 2] : [1];
+  return { strategy, steps: indexes.map(i => ({ provider: $('provider-' + i)?.value })) };
+}
+
+function updateEstimate() {
+  const estimate = estimateCalls({
+    ...currentSelection(),
+    perToken: id => Boolean(capabilities.find(c => c.provider === id)?.perToken),
+  });
+  $('call-estimate').textContent = describeEstimate(estimate, id => names[id] ?? id);
+  return estimate;
+}
+
+// Text-only parts of the defaults (hints, placeholders, tooltips): safe to repaint when the language changes.
+function applyDefaultLabels() {
+  $('max-rounds-range').textContent = `(1–${appLimits.maxRoundsCeiling})`;
+  $('clarify-turns-range').textContent = `(1–${appLimits.clarifyMaxTurns})`;
+  $('model-call-budget').placeholder = appLimits.maxModelCalls
+    ? t('rs.budgetPlaceholder.cap', { count: appLimits.maxModelCalls })
+    : t('rs.budgetPlaceholder.none');
+  $('reviewer-label').textContent = t('consensus.reviewersLabel', { range: `1–${appLimits.maxReviewers}` });
+  if (runDefaults) {
+    $('run-ref-files-range').textContent = `(1–${runDefaults.referenceFilesMax})`;
+    $('run-ref-kib-range').textContent = `(16–${runDefaults.referenceContextKiB})`;
+    $('run-live-label').title = runDefaults.liveRepoAllowed ? '' : t('rs.liveOff');
+  }
+}
+
+function applyDefaults() {
+  $('max-rounds').max = String(appLimits.maxRoundsCeiling);
+  $('max-rounds').value = String(Math.min(appDefaults.maxRounds, appLimits.maxRoundsCeiling));
+  $('clarify-turns').max = String(appLimits.clarifyMaxTurns);
+  $('clarify-turns').value = String(appLimits.clarifyMaxTurns);
+  $('model-call-budget').value = '';
+  $('clarify-first').checked = Boolean(appDefaults.clarifyDefault);
+  applyRunSettingsDefaults();
+  applyDefaultLabels();
+}
+
+// ---- Run settings (quick settings) ----
+function applyRunSettingsDefaults() {
+  if (!appSettings) return;
+  runDefaults = defaultRunSettings(appSettings);
+  $('run-timeout').value = runDefaults.timeoutMinutes === '' ? '' : String(runDefaults.timeoutMinutes);
+  $('run-ref-files').max = String(runDefaults.referenceFilesMax);
+  $('run-ref-files').value = String(runDefaults.referenceFilesMax);
+  $('run-ref-kib').max = String(runDefaults.referenceContextKiB);
+  $('run-ref-kib').value = String(runDefaults.referenceContextKiB);
+  $('run-live').checked = runDefaults.liveRepo;
+  $('run-live').disabled = !runDefaults.liveRepoAllowed;
+  $('run-allow-tools').value = '';
+  $('run-ask-tools').checked = appSettings.providers.claude.toolApproval === 'ask';
+  $('run-tool-restrictions').checked = appSettings.defaults.toolRestrictions !== false;
+  $('run-tool-restrictions-warn').hidden = $('run-tool-restrictions').checked;
+  $('max-rounds').value = String(runDefaults.maxRounds);
+  $('clarify-turns').value = String(runDefaults.clarifyTurns);
+  $('model-call-budget').value = '';
+  applyDefaultLabels();
+  setRunSettingsStatus();
+}
+
+function setRunSettingsStatus(message = '') {
+  $('run-settings-status').textContent = message;
+  $('run-settings-status').hidden = !message;
+}
+
+function readRunSettings() {
+  return {
+    maxRounds: $('max-rounds').value,
+    clarifyTurns: $('clarify-turns').value,
+    maxModelCalls: $('model-call-budget').value.trim(),
+    timeoutMinutes: $('run-timeout').value.trim(),
+    liveRepo: $('run-live').checked,
+    referenceFilesMax: $('run-ref-files').value,
+    referenceContextKiB: $('run-ref-kib').value,
+  };
+}
+
+// Throws the first problem so the user sees it before the server round-trip.
+function validatedRunSettings() {
+  const errors = runSettingsErrors(readRunSettings(), appSettings);
+  const first = Object.values(errors)[0];
+  if (first) throw new Error(first);
+  const base = buildOverrides(readRunSettings(), runDefaults);
+  const tools = toolOverrides({ allowText: $('run-allow-tools').value, askTools: $('run-ask-tools').checked, toolRestrictions: $('run-tool-restrictions').checked }, appSettings);
+  return base || tools ? { ...base, ...tools } : undefined;
+}
+
+$('run-reset').onclick = () => {
+  applyRunSettingsDefaults();
+  updateEstimate();
+  setRunSettingsStatus(t('rs.status.reset'));
+};
+
+$('run-save-default').onclick = async () => {
+  const button = $('run-save-default');
+  button.disabled = true;
+  try {
+    const values = readRunSettings();
+    const errors = runSettingsErrors(values, appSettings);
+    const first = Object.values(errors)[0];
+    if (first) throw new Error(first);
+    if (!runDefaults.liveRepoAllowed) delete values.liveRepo;
+    const fresh = (await api('/settings')).settings;
+    const saved = await api('/settings', settingsWithRunValues(fresh, values), 'PUT');
+    appSettings = saved.settings;
+    appDefaults = saved.settings.defaults;
+    appLimits = saved.settings.limits ?? appLimits;
+    runDefaults = defaultRunSettings(appSettings);
+    setRunSettingsStatus(t('rs.status.saved'));
+  } catch (error) {
+    setRunSettingsStatus(t('rs.status.notSaved', { message: error.message }));
+  } finally {
+    button.disabled = false;
+  }
+};
+for (const id of ['run-timeout', 'run-ref-files', 'run-ref-kib', 'run-live', 'run-allow-tools', 'run-ask-tools', 'run-tool-restrictions']) $(id).onchange = () => setRunSettingsStatus();
+$('run-tool-restrictions').addEventListener('change', () => { $('run-tool-restrictions-warn').hidden = $('run-tool-restrictions').checked; });
+
+async function refreshCapabilities() {
+  const [providersList, settings] = await Promise.all([api('/providers'), api('/settings')]);
+  capabilities = providersList;
+  appSettings = settings.settings;
+  appDefaults = settings.settings.defaults;
+  appLimits = settings.settings.limits ?? appLimits;
+  renderProviders();
+  applyDefaults();
+  applyComposerMode();
 }
 
 function formatDuration(ms) {
@@ -416,14 +685,14 @@ function formatTelemetry(telemetry) {
   if (telemetry.usage) {
     const u = telemetry.usage;
     const fmt = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n ?? 0));
-    let tok = `${fmt(u.inputTokens)} in · ${fmt(u.outputTokens)} out`;
+    let tok = t('telemetry.tokens', { in: fmt(u.inputTokens), out: fmt(u.outputTokens) });
     const sub = [];
-    if (u.thinkingTokens) sub.push(`${fmt(u.thinkingTokens)} thinking`);
-    if (u.cacheReadTokens) sub.push(`${fmt(u.cacheReadTokens)} cached`);
+    if (u.thinkingTokens) sub.push(t('telemetry.thinking', { count: fmt(u.thinkingTokens) }));
+    if (u.cacheReadTokens) sub.push(t('telemetry.cached', { count: fmt(u.cacheReadTokens) }));
     if (sub.length) tok += ` (${sub.join(', ')})`;
     parts.push(tok);
     if (typeof u.estimatedCostUsd === 'number' && u.estimatedCostUsd > 0) {
-      parts.push(`~$${u.estimatedCostUsd.toFixed(4)} API-equiv`);
+      parts.push(t('telemetry.cost', { cost: u.estimatedCostUsd.toFixed(4) }));
     }
   }
   return parts.join(' · ');
@@ -433,16 +702,17 @@ function runBadgeInfo(run) {
   if (run.mode === 'consensus') {
     const outcome = run.consensus?.outcome ?? run.consensus?.outcome;
     if (run.state === 'completed' && outcome === 'settled') return ['SETTLED ✓', 'pill-lime'];
-    if (run.state === 'completed') return ['FINALIZED ✓', 'pill-lime'];
-    if (run.state === 'unsettled') return ['UNSETTLED · MAX ROUNDS', 'pill-amber'];
-    if (run.state === 'running' || run.state === 'queued') return ['RUNNING ●', 'pill-live'];
-    if (['waiting', 'held'].includes(run.state)) return [run.state.toUpperCase(), 'pill-amber'];
-    return [run.state.toUpperCase(), 'pill-warn'];
+    if (run.state === 'completed') return [t('badge.finalized'), 'pill-lime'];
+    if (run.state === 'unsettled') return [t('badge.unsettled'), 'pill-amber'];
+    if (run.state === 'budget-reached') return [t('badge.budget'), 'pill-amber'];
+    if (run.state === 'running' || run.state === 'queued') return [t('badge.running'), 'pill-live'];
+    if (['waiting', 'held'].includes(run.state)) return [stateLabel(run.state).toUpperCase(), 'pill-amber'];
+    return [stateLabel(run.state).toUpperCase(), 'pill-warn'];
   }
-  if (run.state === 'completed') return ['COMPLETED ✓', 'pill-lime'];
-  if (run.state === 'running' || run.state === 'queued') return ['RUNNING ●', 'pill-live'];
-  if (['waiting', 'held'].includes(run.state)) return [run.state.toUpperCase(), 'pill-amber'];
-  return [run.state.toUpperCase(), 'pill-warn'];
+  if (run.state === 'completed') return [t('badge.completed'), 'pill-lime'];
+  if (run.state === 'running' || run.state === 'queued') return [t('badge.running'), 'pill-live'];
+  if (['waiting', 'held'].includes(run.state)) return [stateLabel(run.state).toUpperCase(), 'pill-amber'];
+  return [stateLabel(run.state).toUpperCase(), 'pill-warn'];
 }
 
 function downloadFile(text, filename) {
@@ -458,24 +728,308 @@ async function copyText(button, text) {
   const prev = button.textContent;
   try {
     await navigator.clipboard.writeText(text);
-    button.textContent = 'Copied ✓';
+    button.textContent = t('common.copied');
     setTimeout(() => { button.textContent = prev; }, 1400);
   } catch {
-    notice('Clipboard access was blocked by the browser.');
+    notice(t('err.clipboard'));
+  }
+}
+
+// Everything that is running right now in a run, with a human label, for the working bar.
+function runningItems(run) {
+  const items = [];
+  const label = item => {
+    const base = names[item?.provider] ?? item?.label ?? item?.provider ?? t('work.agent');
+    return item?.model ? `${base} (${item.model})` : base;
+  };
+  if (run.mode === 'consensus' && run.consensus) {
+    const c = run.consensus;
+    if (c.clarify?.state === 'running') {
+      items.push({ key: 'clarify', who: label(c.clarify), what: t('work.clarify', { turn: (c.clarify.agentTurns ?? 0) + 1 }), startedAt: c.clarify.startedAt });
+    }
+    if (c.initialDraft?.state === 'running') {
+      items.push({ key: 'draft', who: label(c.initialDraft), what: t('work.draft'), startedAt: c.initialDraft.startedAt });
+    }
+    for (const round of c.rounds ?? []) {
+      for (const review of round.reviews ?? []) {
+        if (review.state === 'running') {
+          items.push({ key: `round-${round.round}-${review.slotId}`, who: review.label ?? label(review), what: t('work.review', { version: round.planVersion, round: round.round }), startedAt: review.startedAt });
+        }
+      }
+      if (round.revision?.state === 'running') {
+        items.push({ key: `round-${round.round}-revise`, who: label(round.revision), what: t('work.revise', { round: round.round }), startedAt: round.revision.startedAt });
+      }
+    }
+  } else {
+    (run.steps ?? []).forEach((step, index) => {
+      if (step.state === 'running') items.push({ key: `step-${index}`, who: label(step), what: t('work.step', { role: step.role ? roleLabel(step.role) : t('work.stepDefault'), n: index + 1 }), startedAt: step.startedAt });
+    });
+  }
+  return items;
+}
+
+function renderWorkingBar(run) {
+  const bar = $('working-bar');
+  const items = runningItems(run);
+  const queued = run.state === 'queued';
+  if (!items.length && !queued) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    bar.dataset.key = '';
+    return;
+  }
+  const key = items.map(i => i.key + i.startedAt).join('|') + (queued ? '|queued' : '') + '|' + getLanguage();
+  bar.hidden = false;
+  if (bar.dataset.key === key) return; // keep live text nodes; stream events update them in place
+  bar.dataset.key = key;
+  bar.replaceChildren();
+  if (!items.length) {
+    const row = el('div', null, 'working-row');
+    row.append(el('span', null, 'spinner'), el('strong', t('work.preparing')));
+    bar.append(row);
+    return;
+  }
+  for (const item of items) {
+    const row = el('div', null, 'working-row');
+    const head = el('div', null, 'working-head');
+    const timer = el('span', '', 'working-timer');
+    if (item.startedAt) timer.dataset.elapsedSince = item.startedAt;
+    // Compact summary only: the streamed text appears once, in the step's own live box below.
+    const jump = el('button', t('work.jump'), 'link-btn working-jump');
+    jump.type = 'button';
+    jump.onclick = () => {
+      const target = document.querySelector(`[data-stream-text="${item.key}"]`);
+      if (!target) return;
+      target.closest('details')?.setAttribute('open', '');
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+    head.append(el('span', null, 'spinner'), el('strong', item.who), el('span', item.what, 'working-what'), timer, jump);
+    row.append(head);
+    bar.append(row);
+  }
+}
+
+// Last few lines of streamed text for the compact preview.
+function tail(text, lines = 4) {
+  return String(text).trimEnd().split('\n').slice(-lines).join('\n').slice(-600);
+}
+
+function updateBusyIndicator(list) {
+  const busy = (list ?? []).filter(r => ['running', 'queued'].includes(r.state));
+  $('busy-indicator').hidden = busy.length === 0;
+  if (busy.length) $('busy-text').textContent = tn('busy.runs', busy.length);
+}
+
+// Highlights the open objections that kept a consensus run from settling (shown when the run is
+// unsettled, or when the user accepted a plan that still had open objections).
+function renderUnresolved(run) {
+  const panel = $('unresolved-panel');
+  const relevant = run.mode === 'consensus' &&
+    (run.state === 'unsettled' || run.consensus?.outcome === 'accepted-by-user');
+  const data = relevant ? collectUnresolved(run) : { reviewers: [] };
+  if (!data.reviewers.length) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    return;
+  }
+  const key = `${run.id}:${data.round}:${data.total}:${getLanguage()}`;
+  if (panel.dataset.key === key && !panel.hidden) return; // keep open/closed state across live refreshes
+  panel.dataset.key = key;
+  panel.replaceChildren();
+  panel.hidden = false;
+
+  const head = el('div', null, 'unresolved-head');
+  const accepted = run.consensus.outcome === 'accepted-by-user';
+  head.append(
+    el('h2', accepted ? t('unresolved.acceptedTitle') : t('unresolved.title')),
+    el('p', t('unresolved.summary', {
+      points: tn('unresolved.point', data.total),
+      reviewers: tn('unresolved.reviewer', data.reviewers.length),
+      round: data.round,
+      version: data.planVersion,
+    }), 'help'),
+  );
+  panel.append(head);
+
+  for (const reviewer of data.reviewers) {
+    const card = el('article', null, 'unresolved-reviewer');
+    const title = el('div', null, 'unresolved-reviewer-head');
+    title.append(el('strong', reviewer.label), el('span', 'NEEDS_REVISION', 'pill pill-warn'));
+    let burmese;
+    if (reviewer.reviewText) {
+      // Items are excerpts of the reviewer's review; translating the whole review shows the matching Burmese text.
+      burmese = el('div', null, 'unresolved-burmese');
+      burmese.hidden = true;
+      const paint = (host, value) => {
+        const md = el('div', null, 'md-view');
+        md.innerHTML = renderMarkdownSafe(value);
+        host.append(md);
+      };
+      const ui = createTranslateUi({
+        key: `${run.id}:r${data.round}:${reviewer.slotId}:my`,
+        kind: 'review',
+        text: reviewer.reviewText,
+        onChange: () => showBurmese(),
+      });
+      const showBurmese = () => {
+        ui.fill(burmese, paint, true);
+        burmese.hidden = !burmese.childNodes.length;
+      };
+      title.append(ui.toggle);
+      showBurmese();
+    }
+    card.append(title);
+    if (reviewer.summary) card.append(el('p', reviewer.summary, 'help'));
+    if (!reviewer.items.length) {
+      card.append(el('p', t('unresolved.noItems'), 'help'));
+    }
+    for (const item of reviewer.items) {
+      const row = el('div', null, `unresolved-item sev-${item.severity || 'none'}`);
+      const tags = el('div', null, 'unresolved-tags');
+      tags.append(el('span', item.kind === 'finding' ? t('unresolved.finding') : t('unresolved.disagreement'), 'pill'));
+      if (item.severity) tags.append(el('span', tOr(`sev.${item.severity}`, item.severity).toUpperCase(), `pill sev-pill sev-${item.severity}`));
+      row.append(tags);
+      const body = el('div', null, 'md-view unresolved-text');
+      body.innerHTML = renderMarkdownSafe(item.text);
+      row.append(body);
+      for (const section of item.sections) {
+        const ref = el('details', null, 'unresolved-ref');
+        ref.append(el('summary', t('unresolved.ref', { version: data.planVersion, title: section.title })));
+        const excerpt = el('div', null, 'md-view');
+        excerpt.innerHTML = renderMarkdownSafe(section.excerpt || t('unresolved.emptySection'));
+        ref.append(excerpt);
+        row.append(ref);
+      }
+      card.append(row);
+    }
+    if (burmese) card.append(burmese);
+    panel.append(card);
   }
 }
 
 function openExportBar({ kind, version, index, defaultFile, heading }) {
   exportContext = { kind, version, index };
-  $('export-heading').textContent = heading || 'Save Markdown to project folder';
-  $('export-root').value = currentRun?.project?.root || localFolder || '';
-  $('export-file').value = defaultFile || 'settled-plan.md';
+  $('export-heading').textContent = heading || t('export.headingDefault');
+  const output = currentRun?.output;
+  $('export-root').value = output?.root || currentRun?.project?.root || localFolder || '';
+  // The chosen output file name applies to the plan; other artifacts keep their own default name in the same folder.
+  const isPlan = /plan/.test(String(kind ?? '')) || (kind === 'step' && !/review/i.test(`${heading ?? ''} ${defaultFile ?? ''}`));
+  $('export-file').value = (isPlan && output?.file) || defaultFile || 'settled-plan.md';
   $('export-feedback').hidden = true;
   $('export-modal').hidden = false;
   ($('export-root').value ? $('export-file') : $('export-root')).focus();
 }
 
-function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec, headerExtra }) {
+// ---- On-demand Burmese display (display only: copy, download and save always use the original text) ----
+const translationUi = new Map(); // key -> { shown, loading, error, entry }
+const translationEntries = new Map(); // source hash -> { text, provider, model }
+
+async function sha256Hex(text) {
+  if (!globalThis.crypto?.subtle) throw new Error(t('doc.translateUnavailable'));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Returns { toggle: element row (button + cost hint), view(): null | translation entry, badge(): element }.
+// `onChange` repaints whatever the host shows for this document.
+function createTranslateUi({ key, kind, text, onChange }) {
+  const state = translationUi.get(key) ?? { shown: false, loading: false, error: '', entry: null };
+  translationUi.set(key, state);
+  const row = el('span', null, 'translate-ctl');
+  const button = el('button', null, 'small-btn');
+  button.type = 'button';
+  button.title = t('doc.originalOnly');
+  const cost = el('span', t('doc.translateCost'), 'state');
+  row.append(button, cost);
+
+  const sync = () => {
+    button.textContent = state.loading ? t('doc.translating') : state.shown ? t('doc.showOriginal') : t('doc.translate');
+    button.disabled = state.loading;
+    cost.hidden = state.shown || state.loading || Boolean(state.entry);
+  };
+  const change = () => { sync(); onChange(); };
+
+  const toggle = async () => {
+    if (state.loading) return;
+    state.error = '';
+    if (state.shown) {
+      state.shown = false;
+      return change();
+    }
+    try {
+      if (!state.entry) {
+        const hash = await sha256Hex(text);
+        const known = translationEntries.get(hash);
+        if (known) {
+          state.entry = known;
+        } else {
+          const runId = currentRun?.id;
+          const info = await api('/translate/preview', { runId, hash, kind });
+          if (!info.cached && !window.confirm(t('doc.translateConfirm', { provider: info.providerName || info.provider }))) return;
+          state.loading = true;
+          change();
+          const result = await api('/translate', { runId, hash, kind });
+          state.entry = { text: result.text, provider: result.provider, model: result.model };
+          translationEntries.set(hash, state.entry);
+        }
+      }
+      state.shown = true;
+    } catch (error) {
+      state.error = t('doc.translateFailed', { message: error.message || String(error) });
+    } finally {
+      state.loading = false;
+      change();
+    }
+  };
+  button.onclick = () => void toggle();
+  sync();
+
+  const badge = () => {
+    const wrap = el('div', null, 'translation-badge');
+    wrap.append(el('span', t('doc.translateBadge', { provider: names[state.entry?.provider] ?? capabilities.find(c => c.provider === state.entry?.provider)?.name ?? state.entry?.provider ?? '' }), 'pill'));
+    const back = el('button', t('doc.showOriginal'), 'link-btn');
+    back.type = 'button';
+    back.onclick = () => void toggle();
+    wrap.append(back);
+    return wrap;
+  };
+  // Fills `host` with the translation (badge + paint) or the original, plus a spinner/error line.
+  const fill = (host, paint, translatedOnly = false) => {
+    host.replaceChildren();
+    if (state.loading) {
+      const line = el('p', null, 'help translating');
+      line.append(el('span', null, 'spinner'), document.createTextNode(' ' + t('doc.translating')));
+      host.append(line);
+    }
+    if (state.error) host.append(el('p', state.error, 'help translate-error'));
+    if (state.shown && state.entry) {
+      host.append(badge());
+      paint(host, state.entry.text);
+    } else if (!translatedOnly) {
+      paint(host, text);
+    }
+  };
+  return { toggle: row, fill, state };
+}
+
+// A Markdown view with its own Burmese toggle (used inside details, review cards and chat turns).
+function buildTranslatableMd({ key, kind, text }) {
+  const wrap = el('div');
+  const body = el('div');
+  const paint = (host, value) => {
+    const md = el('div', null, 'md-view');
+    md.innerHTML = renderMarkdownSafe(value);
+    host.append(md);
+  };
+  const ui = createTranslateUi({ key, kind, text, onChange: () => ui.fill(body, paint) });
+  const bar = el('div', null, 'translate-bar');
+  bar.append(ui.toggle);
+  ui.fill(body, paint);
+  wrap.append(bar, body);
+  return wrap;
+}
+
+function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec, headerExtra, kind = 'other', translatable = true }) {
   const card = el('section', null, 'doc-card');
   const mode = viewModes[key] ?? 'rendered';
 
@@ -486,41 +1040,55 @@ function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec,
   if (headerExtra) left.append(headerExtra);
 
   const right = el('div', null, 'toolbar-group');
-  const btnRendered = el('button', 'Rendered', 'seg-btn' + (mode === 'rendered' ? ' active' : ''));
+  const btnRendered = el('button', t('doc.rendered'), 'seg-btn' + (mode === 'rendered' ? ' active' : ''));
   btnRendered.type = 'button';
-  const btnRaw = el('button', 'Markdown Source', 'seg-btn' + (mode === 'raw' ? ' active' : ''));
+  const btnRaw = el('button', t('doc.source'), 'seg-btn' + (mode === 'raw' ? ' active' : ''));
   btnRaw.type = 'button';
 
   const bodyWrap = el('div');
+  let currentView = mode;
+  const translateUi = translatable ? createTranslateUi({ key: `${key}:my`, kind, text, onChange: () => renderBody(currentView) }) : null;
+  const paint = (host, value) => {
+    if (currentView === 'raw') {
+      host.append(el('pre', value, 'doc'));
+    } else {
+      const md = el('div', null, 'md-view');
+      md.innerHTML = renderMarkdownSafe(value);
+      host.append(md);
+    }
+  };
   const renderBody = currentMode => {
+    currentView = currentMode;
     viewModes[key] = currentMode;
     btnRendered.classList.toggle('active', currentMode === 'rendered');
     btnRaw.classList.toggle('active', currentMode === 'raw');
-    bodyWrap.replaceChildren();
-    if (currentMode === 'raw') {
-      bodyWrap.append(el('pre', text, 'doc'));
-    } else {
-      const md = el('div', null, 'md-view');
-      md.innerHTML = renderMarkdownSafe(text);
-      bodyWrap.append(md);
+    if (translateUi) translateUi.fill(bodyWrap, paint);
+    else {
+      bodyWrap.replaceChildren();
+      paint(bodyWrap, text);
     }
   };
   btnRendered.onclick = () => renderBody('rendered');
   btnRaw.onclick = () => renderBody('raw');
 
-  const btnCopy = el('button', 'Copy', 'small-btn');
+  const btnCopy = el('button', t('common.copy'), 'small-btn');
   btnCopy.type = 'button';
+  btnCopy.title = t('doc.originalOnly');
   btnCopy.onclick = () => void copyText(btnCopy, text);
 
-  const btnDownload = el('button', 'Download .md', 'small-btn');
+  const btnDownload = el('button', t('doc.download'), 'small-btn');
   btnDownload.type = 'button';
+  btnDownload.title = t('doc.originalOnly');
   btnDownload.onclick = () => downloadFile(text, filename);
 
-  right.append(btnRendered, btnRaw, btnCopy, btnDownload);
+  right.append(btnRendered, btnRaw);
+  if (translateUi) right.append(translateUi.toggle);
+  right.append(btnCopy, btnDownload);
 
   if (exportSpec) {
-    const btnExport = el('button', 'Save to folder…', 'small-btn');
+    const btnExport = el('button', t('doc.saveToFolder'), 'small-btn');
     btnExport.type = 'button';
+    btnExport.title = t('doc.originalOnly');
     btnExport.onclick = () => openExportBar(exportSpec);
     right.append(btnExport);
   }
@@ -534,13 +1102,13 @@ function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec,
 function buildLiveStreamBox(streamKey, startedAtIso, liveData) {
   const box = el('div', null, 'live-box');
   const header = el('div', null, 'live-header');
-  const act = el('span', liveData?.activity || 'Starting provider…');
+  const act = el('span', liveData?.activity || t('live.starting'));
   act.dataset.streamActivity = streamKey;
   const timer = el('span', '');
   if (startedAtIso) timer.dataset.elapsedSince = startedAtIso;
   header.append(act, timer);
 
-  const pre = el('pre', liveData?.liveText || 'Waiting for first tokens…', 'live-stream');
+  const pre = el('pre', liveData?.liveText || t('live.waitingTokens'), 'live-stream');
   pre.dataset.streamText = streamKey;
   box.append(header, pre);
   return box;
@@ -551,17 +1119,17 @@ function collectComparableDocs(run) {
   if (run.mode === 'consensus' && run.consensus) {
     for (const p of run.consensus.plans ?? []) {
       const tag = run.consensus.settledPlan?.version === p.version
-        ? `Plan v${p.version} (Final Settled)`
+        ? t('diffdoc.final', { version: p.version })
         : p.version === 1
-          ? `Plan v1 (Initial)`
-          : `Plan v${p.version} (Revised)`;
+          ? t('diffdoc.initial')
+          : t('diffdoc.revised', { version: p.version });
       docs.push({ label: tag, text: p.text });
     }
   } else {
     const srcText = run.source?.text ?? run.source?.snapshotText;
-    if (srcText) docs.push({ label: `Source (${run.source.name || run.source.file || 'original'})`, text: srcText });
+    if (srcText) docs.push({ label: t('diffdoc.source', { name: run.source.name || run.source.file || t('diffdoc.original') }), text: srcText });
     for (const s of run.steps ?? []) {
-      if (s.artifact?.text) docs.push({ label: `${s.role} (${names[s.provider] ?? s.provider})`, text: s.artifact.text });
+      if (s.artifact?.text) docs.push({ label: `${roleLabel(s.role)} (${names[s.provider] ?? s.provider})`, text: s.artifact.text });
     }
   }
   return docs;
@@ -571,7 +1139,7 @@ function buildDiffPanel(run) {
   const docs = collectComparableDocs(run);
   const card = el('section', null, 'doc-card');
   if (docs.length < 2) {
-    card.append(el('p', 'At least two document versions are required to compare a diff.', 'help'));
+    card.append(el('p', t('diff.needTwo'), 'help'));
     return card;
   }
   const leftIdx = Math.min(Math.max(0, diffSelection.left), docs.length - 1);
@@ -599,11 +1167,11 @@ function buildDiffPanel(run) {
     const bIdx = Number(selRight.value);
     diffSelection = { left: aIdx, right: bIdx };
     const diff = computeLineDiff(docs[aIdx].text, docs[bIdx].text, { contextLines: 3 });
-    statsPill.textContent = `+${diff.added} added · -${diff.removed} removed · ${diff.unchanged} unchanged`;
+    statsPill.textContent = t('diff.stats', { added: diff.added, removed: diff.removed, unchanged: diff.unchanged });
     statsPill.className = 'pill ' + (diff.added || diff.removed ? 'pill-lime' : '');
 
     if (diff.added === 0 && diff.removed === 0) {
-      tableWrap.replaceChildren(el('p', 'These two versions are byte-for-byte identical.', 'help'));
+      tableWrap.replaceChildren(el('p', t('diff.identical'), 'help'));
       return;
     }
 
@@ -613,7 +1181,7 @@ function buildDiffPanel(run) {
       const tr = el('tr');
       if (row.type === 'fold') {
         tr.className = 'diff-fold';
-        const td = el('td', `⋯ ${row.count} unchanged line${row.count === 1 ? '' : 's'} ⋯`);
+        const td = el('td', `⋯ ${tn('diff.fold', row.count)} ⋯`);
         td.colSpan = 4;
         tr.append(td);
       } else {
@@ -634,7 +1202,7 @@ function buildDiffPanel(run) {
 
   selLeft.onchange = renderDiffTable;
   selRight.onchange = renderDiffTable;
-  controls.append(el('span', 'Compare:', 'state'), selLeft, el('span', '→', 'state'), selRight, statsPill);
+  controls.append(el('span', t('diff.compare'), 'state'), selLeft, el('span', '→', 'state'), selRight, statsPill);
   renderDiffTable();
   card.append(controls, tableWrap);
   return card;
@@ -651,21 +1219,22 @@ function buildConsensusTimeline(run) {
     const card = el('article', null, 'round-card');
     const head = el('div', null, 'aside-title');
     head.append(
-      el('h2', `Step 0 · Initial Plan v1 (${names[d.provider] ?? d.provider})`),
-      el('span', d.state, 'pill ' + (d.state === 'completed' ? 'pill-lime' : d.state === 'running' ? 'pill-live' : '')),
+      el('h2', t('tl.initial', { provider: names[d.provider] ?? d.provider })),
+      el('span', stateLabel(d.state), 'pill ' + (d.state === 'completed' ? 'pill-lime' : d.state === 'running' ? 'pill-live' : '')),
     );
     card.append(head);
     if (d.message) card.append(el('p', d.message, 'help'));
     const telem = formatTelemetry(d.telemetry);
     if (telem) card.append(el('p', telem, 'telemetry-line'));
+    markDecision(card, run, d, 'draft');
+    const draftActions = buildItemActions(run, d, { key: 'draft' });
+    if (draftActions) card.append(draftActions);
     if (d.state === 'running') {
       card.append(buildLiveStreamBox('draft', d.startedAt, live.draft));
     } else if (d.artifact?.text) {
       const det = el('details');
-      det.append(el('summary', `View Draft Plan v1 (sha256:${d.artifact.hash.slice(0, 8)})`));
-      const md = el('div', null, 'md-view');
-      md.innerHTML = renderMarkdownSafe(d.artifact.text);
-      det.append(md);
+      det.append(el('summary', t('tl.viewDraft', { hash: d.artifact.hash.slice(0, 8) })));
+      det.append(buildTranslatableMd({ key: `${run.id}:draft:my`, kind: 'plan', text: d.artifact.text }));
       card.append(det);
     }
     wrap.append(card);
@@ -673,21 +1242,35 @@ function buildConsensusTimeline(run) {
     const p1 = c.plans[0];
     const card = el('article', null, 'round-card');
     const head = el('div', null, 'aside-title');
-    head.append(el('h2', `Input · Existing Plan v1 (${p1.source})`), el('span', `sha256:${p1.hash.slice(0, 8)}`, 'pill'));
+    head.append(el('h2', t('tl.input', { source: p1.source })), el('span', `sha256:${p1.hash.slice(0, 8)}`, 'pill'));
     card.append(head);
     wrap.append(card);
   }
 
   // 2. Rounds
   for (const r of c.rounds ?? []) {
-    const rCard = el('article', null, 'round-card');
-    const rHead = el('div', null, 'aside-title');
+    const rCard = el('details', null, 'round-card');
+    const active = c.stage !== 'settled' && r.round === c.currentRound;
+    const needsYou = (r.reviews ?? []).some(rev => decisionStates.includes(rev.state)) ||
+      (r.revision && decisionStates.includes(r.revision.state)) ||
+      (run.pendingApprovals ?? []).some(entry => entry.itemKey.startsWith(`round-${r.round}-`));
+    keepOpen(rCard, `${run.id}:round:${r.round}`, active || needsYou);
+    if (active) rCard.dataset.activeRound = '1';
     const badgeClass = r.state === 'settled' ? 'pill-lime' : r.state === 'running' ? 'pill-live' : r.state === 'unsettled' ? 'pill-amber' : '';
-    rHead.append(
-      el('h2', `Round ${r.round} · Peer Reviews of Plan v${r.planVersion}`),
-      el('span', r.state.replaceAll('-', ' '), 'pill ' + badgeClass),
-    );
-    rCard.append(rHead);
+    const sumParts = [t('tl.sum.head', { round: r.round, version: r.planVersion })];
+    for (const rev of r.reviews ?? []) {
+      sumParts.push(rev.state === 'completed'
+        ? (rev.settled ? t('tl.sum.settled', { label: rev.label }) : t('tl.sum.needs', { label: rev.label, count: rev.blockingCount ?? '?' }))
+        : t('tl.sum.state', { label: rev.label, state: stateLabel(rev.state) }));
+    }
+    if (r.revision) {
+      sumParts.push(r.revision.state === 'completed'
+        ? t('tl.sum.revised', { version: r.revision.targetVersion })
+        : t('tl.sum.state', { label: names[r.revision.provider] ?? r.revision.provider, state: stateLabel(r.revision.state) }));
+    }
+    const rSummary = el('summary', null, 'round-summary');
+    rSummary.append(el('span', sumParts.join(' · '), 'round-summary-text'), el('span', stateLabel(r.state), 'pill ' + badgeClass));
+    rCard.append(rSummary, el('h2', t('tl.round', { round: r.round, version: r.planVersion }), 'round-heading'));
 
     const grid = el('div', null, 'round-reviews-grid');
     for (const rev of r.reviews ?? []) {
@@ -703,7 +1286,7 @@ function buildConsensusTimeline(run) {
           ),
         );
       } else {
-        top.append(el('span', rev.state, 'pill ' + (rev.state === 'running' ? 'pill-live' : 'pill-warn')));
+        top.append(el('span', stateLabel(rev.state), 'pill ' + (rev.state === 'running' ? 'pill-live' : 'pill-warn')));
       }
       sub.append(top);
       if (rev.summary) sub.append(el('p', rev.summary, 'help'));
@@ -712,14 +1295,16 @@ function buildConsensusTimeline(run) {
       if (telem) sub.append(el('p', telem, 'telemetry-line'));
 
       const streamKey = `round-${r.round}-${rev.slotId}`;
+      markDecision(sub, run, rev, streamKey);
+      const revActions = buildItemActions(run, rev, { key: streamKey, slotId: rev.slotId });
+      if (revActions) sub.append(revActions);
       if (rev.state === 'running') {
         sub.append(buildLiveStreamBox(streamKey, rev.startedAt, live[streamKey]));
       } else if (rev.artifact?.text || rev.candidate) {
-        const det = el('details');
-        det.append(el('summary', rev.candidate ? 'Inspect held output' : 'Read full review'));
-        const md = el('div', null, 'md-view');
-        md.innerHTML = renderMarkdownSafe(rev.artifact?.text ?? rev.candidate);
-        det.append(md);
+        const det = keepOpen(el('details'), `${run.id}:r${r.round}:${rev.slotId}:text`, false);
+        det.append(el('summary', rev.candidate ? t('tl.inspectHeld') : t('tl.readReview')));
+        const reviewText = rev.artifact?.text ?? rev.candidate;
+        det.append(buildTranslatableMd({ key: `${run.id}:r${r.round}:${rev.slotId}:my`, kind: 'review', text: reviewText }));
         sub.append(det);
       }
       grid.append(sub);
@@ -733,8 +1318,8 @@ function buildConsensusTimeline(run) {
       revBox.style.marginTop = '0.85rem';
       const top = el('div', null, 'aside-title');
       top.append(
-        el('strong', `Consolidation & Disagreement Arbitration → Plan v${revStep.targetVersion} (${names[revStep.provider] ?? revStep.provider})`),
-        el('span', revStep.state, 'pill ' + (revStep.state === 'completed' ? 'pill-lime' : revStep.state === 'running' ? 'pill-live' : '')),
+        el('strong', t('tl.consolidate', { version: revStep.targetVersion, provider: names[revStep.provider] ?? revStep.provider })),
+        el('span', stateLabel(revStep.state), 'pill ' + (revStep.state === 'completed' ? 'pill-lime' : revStep.state === 'running' ? 'pill-live' : '')),
       );
       revBox.append(top);
       if (revStep.message) revBox.append(el('p', revStep.message, 'help'));
@@ -742,15 +1327,18 @@ function buildConsensusTimeline(run) {
       if (telem) revBox.append(el('p', telem, 'telemetry-line'));
 
       const streamKey = `round-${r.round}-revise`;
+      markDecision(revBox, run, revStep, streamKey);
+      const revisionActions = buildItemActions(run, revStep, { key: streamKey });
+      if (revisionActions) revBox.append(revisionActions);
       if (revStep.state === 'running') {
         revBox.append(buildLiveStreamBox(streamKey, revStep.startedAt, live[streamKey]));
       } else if (revStep.resolutionNotes) {
-        const det = el('details', null);
-        det.open = r.round === c.currentRound - 1;
-        det.append(el('summary', `Resolution Notes for Plan v${revStep.targetVersion}`));
-        const md = el('div', null, 'md-view');
-        md.innerHTML = renderMarkdownSafe(revStep.resolutionNotes);
-        det.append(md);
+        const det = keepOpen(el('details', null), `${run.id}:r${r.round}:notes`, false);
+        const noteLines = revStep.resolutionNotes.split('\n');
+        const bullets = noteLines.filter(line => /^\s*(?:[-*+]|\d+[.)])\s+/.test(line)).length;
+        const noteCount = bullets || revStep.resolutionNotes.split(/\n\s*\n/).filter(part => part.trim()).length;
+        det.append(el('summary', tn('tl.resolutionCount', noteCount)));
+        det.append(buildTranslatableMd({ key: `${run.id}:r${r.round}:notes:my`, kind: 'notes', text: revStep.resolutionNotes }));
         revBox.append(det);
       }
       rCard.append(revBox);
@@ -769,7 +1357,8 @@ function buildClassicStepsView(run) {
     wrap.append(
       buildDocumentViewer({
         key: `${run.id}:source`,
-        title: `Source Document · ${run.source.name || run.source.file || 'input'}`,
+        kind: 'source',
+        title: t('classic.source', { name: run.source.name || run.source.file || t('classic.input') }),
         subtitle: `sha256:${run.source.hash.slice(0, 10)}`,
         text: srcText,
         filename: (run.source.name || 'source.md').replace(/\.(?:md|markdown|txt)$/i, '') + '.md',
@@ -781,25 +1370,26 @@ function buildClassicStepsView(run) {
     if (step.artifact?.text) {
       const card = buildDocumentViewer({
         key: `${run.id}:step:${index}`,
-        title: `${step.role} · ${names[step.provider] ?? step.provider}`,
-        subtitle: formatTelemetry(step.telemetry) || step.state,
+        kind: 'step',
+        title: `${roleLabel(step.role)} · ${names[step.provider] ?? step.provider}`,
+        subtitle: formatTelemetry(step.telemetry) || stateLabel(step.state),
         text: step.artifact.text,
         filename: `${step.role.toLowerCase()}.md`,
         exportSpec: {
           kind: 'step',
           index,
           defaultFile: `${step.role.toLowerCase()}.md`,
-          heading: `Save ${step.role} Markdown to project folder`,
+          heading: t('classic.saveHeading', { role: roleLabel(step.role) }),
         },
       });
       if (!['running', 'queued'].includes(run.state) && !run.steps[run.index]?.lock) {
         const retryDet = el('details');
-        retryDet.append(el('summary', `Retry branch from ${step.role}`));
+        retryDet.append(el('summary', t('classic.retryFrom', { role: roleLabel(step.role) })));
         const row = el('div', null, 'buttons');
         row.style.marginTop = '0.5rem';
         const sel = createProviderSelect(step.provider);
         sel.style.width = 'auto';
-        const btn = el('button', 'Start retry branch', 'small-btn');
+        const btn = el('button', t('classic.startRetry'), 'small-btn');
         btn.type = 'button';
         btn.onclick = () => void mutate('/retry', {
           index,
@@ -815,12 +1405,17 @@ function buildClassicStepsView(run) {
       const card = el('article', null, 'step-card');
       const top = el('div', null, 'aside-title');
       top.append(
-        el('h2', `${step.role} · ${names[step.provider] ?? step.provider}`),
-        el('span', step.state, 'pill ' + (step.state === 'running' ? 'pill-live' : '')),
+        el('h2', `${roleLabel(step.role)} · ${names[step.provider] ?? step.provider}`),
+        el('span', stateLabel(step.state), 'pill ' + (step.state === 'running' ? 'pill-live' : '')),
       );
       card.append(top);
       if (step.message) card.append(el('p', step.message, 'help'));
       const streamKey = `step-${index}`;
+      if (index === run.index) {
+        markDecision(card, run, step, streamKey);
+        const stepActions = buildItemActions(run, step, { key: streamKey, index });
+        if (stepActions) card.append(stepActions);
+      }
       if (step.state === 'running') {
         card.append(buildLiveStreamBox(streamKey, step.startedAt, live[streamKey]));
       } else if (step.candidate) {
@@ -836,13 +1431,17 @@ function buildClarifyTranscript(clarify, summaryText) {
   const wrap = el('div', null, 'clarify-turns');
   let agent = 0;
   let user = 0;
-  for (const turn of clarify.transcript ?? []) {
+  for (const [index, turn] of (clarify.transcript ?? []).entries()) {
     const isUser = turn.role === 'user';
     const msg = el('div', null, 'chat-msg ' + (isUser ? 'user' : 'agent'));
-    msg.append(el('span', isUser ? `You · answer ${++user}` : `${names[turn.source] ?? 'Lead Author'} · turn ${++agent}`, 'chat-role'));
-    const md = el('div', null, 'md-view');
-    md.innerHTML = renderMarkdownSafe(turn.text);
-    msg.append(md);
+    msg.append(el('span', isUser ? t('clarify.you', { n: ++user }) : t('clarify.agentTurn', { who: names[turn.source] ?? t('role.leadAuthor'), n: ++agent }), 'chat-role'));
+    if (isUser) {
+      const md = el('div', null, 'md-view');
+      md.innerHTML = renderMarkdownSafe(turn.text);
+      msg.append(md);
+    } else {
+      msg.append(buildTranslatableMd({ key: `${currentRun?.id}:clarify:${index}:my`, kind: 'clarify', text: turn.text }));
+    }
     wrap.append(msg);
   }
   if (!summaryText) return wrap;
@@ -858,16 +1457,18 @@ function renderClarifyPanel(run) {
   panel.hidden = !clarify;
   if (!clarify) {
     delete panel.dataset.sig;
+    delete panel.dataset.needsDecision;
     return;
   }
-  const sig = [run.id, run.state, clarify.state, clarify.awaiting, clarify.transcript.length].join('|');
+  const sig = [run.id, run.state, clarify.state, clarify.awaiting, clarify.transcript.length, getLanguage(),
+    JSON.stringify(run.pendingApprovals ?? []), JSON.stringify(clarify.denials ?? []), JSON.stringify(clarify.approvals ?? [])].join('|');
   if (panel.dataset.sig === sig) return;
   panel.dataset.sig = sig;
 
   const head = el('div', null, 'aside-title');
   head.append(
-    el('h2', `Discuss requirements · agent turn ${clarify.agentTurns} of ${clarify.maxTurns}`),
-    el('span', clarify.ready ? 'ready' : clarify.state, 'pill ' + (clarify.ready ? 'pill-lime' : clarify.state === 'running' ? 'pill-live' : '')),
+    el('h2', t('clarify.title', { turn: clarify.agentTurns, max: clarify.maxTurns })),
+    el('span', clarify.ready ? t('state.ready') : stateLabel(clarify.state), 'pill ' + (clarify.ready ? 'pill-lime' : clarify.state === 'running' ? 'pill-live' : '')),
   );
   panel.replaceChildren(head);
 
@@ -879,9 +1480,21 @@ function renderClarifyPanel(run) {
   } else if (clarify.awaiting === 'agent' && clarify.message) {
     panel.append(el('p', clarify.message, 'help'));
   }
+  delete panel.dataset.needsDecision;
+  markDecision(panel, run, clarify, 'clarify');
+  const clarifyActions = clarify.awaiting === 'agent' ? buildItemActions(run, clarify, { key: 'clarify' }) : null;
+  if (clarifyActions) panel.append(clarifyActions);
+  // After each re-render keep the newest content in view: the transcript list scrolls to its last
+  // message, and the page brings the live answer (or the latest agent turn) into view.
+  requestAnimationFrame(() => {
+    const turns = panel.querySelector('.clarify-turns');
+    if (turns) turns.scrollTop = turns.scrollHeight;
+    const focus = panel.querySelector('.live-box') ?? turns?.lastElementChild;
+    focus?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
 
   const buttons = el('div', null, 'buttons');
-  const skip = el('button', 'Skip & draft plan now');
+  const skip = el('button', t('clarify.skip'));
   skip.type = 'button';
   skip.onclick = () => void mutate('/clarify', { action: 'draft' });
 
@@ -892,8 +1505,8 @@ function renderClarifyPanel(run) {
       answer.rows = 4;
       answer.required = true;
       answer.maxLength = 16000;
-      answer.placeholder = 'Answer the questions above (free text; you can pick suggested options or add your own)…';
-      const send = el('button', 'Send answer', 'primary');
+      answer.placeholder = t('clarify.answerPlaceholder');
+      const send = el('button', t('clarify.send'), 'primary');
       send.type = 'submit';
       buttons.append(send);
       form.append(answer);
@@ -907,11 +1520,11 @@ function renderClarifyPanel(run) {
     const brief = el('textarea');
     brief.rows = 12;
     brief.value = clarify.briefDraft || '';
-    brief.placeholder = 'Requirements brief (Markdown). Edit before confirming…';
-    const confirmBtn = el('button', 'Confirm brief & draft plan', clarify.ready || clarify.limitReached ? 'primary' : '');
+    brief.placeholder = t('clarify.briefPlaceholder');
+    const confirmBtn = el('button', t('clarify.confirm'), clarify.ready || clarify.limitReached ? 'primary' : '');
     confirmBtn.type = 'button';
     confirmBtn.onclick = async () => {
-      if (!brief.value.trim()) return report(new Error('Enter a requirements brief, or skip.'));
+      if (!brief.value.trim()) return report(new Error(t('err.briefRequired')));
       confirmBtn.disabled = true;
       const ok = await mutate('/clarify', { action: 'draft', brief: brief.value });
       if (!ok) confirmBtn.disabled = false;
@@ -921,10 +1534,10 @@ function renderClarifyPanel(run) {
     briefBox.open = showBrief;
     briefBox.append(
       el('summary', clarify.ready
-        ? 'The agent has enough information: review and confirm the brief'
+        ? t('clarify.briefReady')
         : clarify.limitReached
-          ? 'Discussion limit reached: confirm the brief'
-          : 'Requirements brief (edit, then confirm early if you like)'),
+          ? t('clarify.briefLimit')
+          : t('clarify.briefEdit')),
       brief,
       confirmBtn,
     );
@@ -937,23 +1550,277 @@ function renderClarifyPanel(run) {
   }
 }
 
+
+// ---- Decisions inside the item's own card -------------------------------------------------------
+const pasteDrafts = new Map(); // `${runId}:${itemKey}` -> { text, open }
+const openState = new Map(); // `${runId}:...` -> user's manual open/close choice for <details>
+const decisionStates = ['waiting', 'held', 'failed', 'interrupted', 'cancelled'];
+
+// <details> whose open state survives live re-renders: only a deviation from the default is remembered.
+function keepOpen(det, key, defaultOpen) {
+  const stored = openState.get(key);
+  det.open = stored ?? defaultOpen;
+  det.dataset.defaultOpen = String(defaultOpen);
+  det.addEventListener('toggle', () => {
+    if (String(det.open) === det.dataset.defaultOpen) openState.delete(key);
+    else openState.set(key, det.open);
+  });
+  return det;
+}
+
+function classBadge(cls) {
+  return el('span', classLabel(cls), 'pill ' + (cls === 'write' ? 'pill-warn' : cls === 'network' ? 'pill-amber' : ''));
+}
+
+function toolWarnings(classes) {
+  const out = [];
+  if (classes.includes('write')) out.push(el('p', t('tools.warn.write'), 'help tool-warn'));
+  if (classes.includes('network')) out.push(el('p', t('tools.warn.network'), 'help'));
+  return out;
+}
+
+// Does this run give providers live repo access (so write/exec tools would force a scratch re-run)?
+function runUsesLive(run) {
+  const projects = run.projects?.length ? run.projects : run.project ? [run.project] : [];
+  return run.overrides?.liveRepo !== false && projects.some(project => project.accessMode === 'live-readonly');
+}
+
+function buildItemActions(run, item, { key, slotId = '', index } = {}) {
+  const box = el('div', null, 'item-actions');
+  const classic = index !== undefined;
+  const consensus = !classic;
+  const isDecision = decisionStates.includes(item.state) && !(item.awaiting === 'user');
+  const provider = item.provider;
+
+  // Live approval prompts (Claude "ask me" mode).
+  for (const prompt of (run.pendingApprovals ?? []).filter(entry => entry.itemKey === key)) {
+    const card = el('div', null, 'approval-card');
+    const top = el('div', null, 'aside-title');
+    top.append(el('strong', t('approval.title')), classBadge(prompt.class));
+    card.append(top, el('p', `${prompt.tool}${prompt.target ? ' · ' + prompt.target : ''}`, 'approval-target'));
+    for (const warning of toolWarnings([prompt.class])) card.append(warning);
+    card.append(el('p', t('approval.waiting', { who: names[provider] ?? provider }), 'help'));
+    const row = el('div', null, 'buttons');
+    const decide = decision => async () => {
+      try {
+        await api(`/approvals/${prompt.id}`, { decision });
+      } catch (error) {
+        report(error);
+      }
+      await refresh().catch(report);
+    };
+    const allow = el('button', t('approval.allow'), 'primary small-btn');
+    allow.type = 'button';
+    allow.onclick = decide('allow');
+    const allowCall = el('button', t('approval.allowCall'), 'small-btn');
+    allowCall.type = 'button';
+    allowCall.onclick = decide('allow-call');
+    const deny = el('button', t('approval.deny'), 'small-btn');
+    deny.type = 'button';
+    deny.onclick = decide('deny');
+    row.append(allow, allowCall, deny);
+    card.append(row);
+    box.append(card);
+  }
+
+  if (item.allowed?.tools?.length) {
+    box.append(el('p', t('tools.allowedForCall', { tools: item.allowed.tools.join(', ') }) + (item.allowed.scratch ? ` · ${t('tools.scratchRan')}` : ''), 'help'));
+  }
+  for (const record of item.approvals ?? []) {
+    box.append(el('p', t('approval.asked', { tool: record.tool, target: record.target || '—', decision: decisionLabel(record.decision) }), 'help approval-log'));
+  }
+
+  if (!isDecision) return box.childNodes.length ? box : null;
+
+  // Blocked tool calls + retry with allowed tools.
+  if (item.denials?.length) {
+    box.append(el('strong', t('tools.blocked')));
+    const list = el('ul', null, 'denials');
+    for (const denial of item.denials) {
+      const li = el('li');
+      li.append(el('strong', denial.tool), ' ');
+      if (denial.target) li.append(el('code', denial.target), ' ');
+      if (denial.reason) li.append(el('span', `(${denial.reason})`, 'help'), ' ');
+      li.append(classBadge(denial.class ?? toolClasses[denial.tool] ?? 'write'));
+      list.append(li);
+    }
+    box.append(list);
+    const allowable = [...new Set(item.denials.map(denial => denial.allow).filter(Boolean))];
+    if (provider === 'codex') {
+      box.append(el('p', t('tools.codexNote'), 'help'));
+    } else if (['claude', 'agy'].includes(provider) && item.state === 'held') {
+      if (!allowable.length) {
+        box.append(el('p', t('tools.noneAllowable'), 'help'));
+      } else {
+        const det = el('details', null, 'retry-allow');
+        det.append(el('summary', t('tools.retryAllow')), el('p', t('tools.pick'), 'help'));
+        const checks = allowable.map(tool => {
+          const label = el('label', null, 'inline-check');
+          const input = document.createElement('input');
+          input.type = 'checkbox';
+          input.checked = true;
+          input.value = tool;
+          label.append(input, ' ', el('strong', tool), ' ', classBadge(toolClasses[tool] ?? 'write'));
+          det.append(label);
+          return input;
+        });
+        const go = el('button', t('tools.confirmBtn'), 'small-btn');
+        go.type = 'button';
+        go.onclick = () => {
+          const chosen = checks.filter(input => input.checked).map(input => input.value);
+          if (!chosen.length) return;
+          const classes = chosen.map(tool => toolClasses[tool] ?? 'write');
+          const lines = chosen.map((tool, i) => `• ${tool} (${classLabel(classes[i])})`);
+          const extra = [];
+          if (classes.includes('write')) extra.push(t('tools.warn.write'));
+          if (classes.includes('network')) extra.push(t('tools.warn.network'));
+          if (classes.includes('write') && runUsesLive(run)) extra.push(t('tools.scratchNote'));
+          if (!confirm(t('tools.confirmText', { list: lines.join('\n') }) + (extra.length ? '\n\n' + extra.join('\n') : ''))) return;
+          if (classic) void mutate('/retry', { index, provider: item.provider, model: item.model, allowTools: chosen }, true);
+          else void mutate('/resume', { slotId: slotId || undefined, allowTools: chosen });
+        };
+        det.append(go);
+        box.append(det);
+      }
+    }
+  }
+
+  const buttons = el('div', null, 'buttons');
+  if (item.state === 'held' && (item.candidate || classic)) {
+    const approve = el('button', t('actions.approve'), 'primary');
+    approve.type = 'button';
+    approve.onclick = () => void mutate('/approve', { slotId: slotId || undefined });
+    buttons.append(approve);
+  }
+  const retryable = ['failed', 'cancelled', 'interrupted'].includes(item.state) && !item.lock;
+  if (retryable && (consensus ? ['failed', 'cancelled', 'interrupted'].includes(run.state) : true)) {
+    const retry = el('button', t('actions.resume'));
+    retry.type = 'button';
+    retry.onclick = () => {
+      if (classic) void mutate('/retry', { index, provider: item.provider, model: item.model }, true);
+      else void mutate('/resume', { slotId: slotId || undefined });
+    };
+    buttons.append(retry);
+  }
+  if (buttons.childNodes.length) box.append(buttons);
+
+  // Paste / import Markdown right here.
+  if (['waiting', 'held', 'failed'].includes(item.state) && !(consensus && ['cancelled', 'interrupted'].includes(run.state))) {
+    const draftKey = `${run.id}:${key}`;
+    const saved = pasteDrafts.get(draftKey) ?? { text: '', open: false };
+    const det = el('details', null, 'paste-box');
+    det.open = saved.open || item.state === 'waiting';
+    det.addEventListener('toggle', () => { saved.open = det.open; pasteDrafts.set(draftKey, saved); });
+    det.append(el('summary', t('actions.replaceSummary')));
+    const form = el('form');
+    const area = el('textarea');
+    area.rows = 6;
+    area.required = true;
+    area.placeholder = t('actions.importPlaceholder');
+    area.value = saved.text;
+    area.setAttribute('aria-label', t('actions.importLabel'));
+    area.oninput = () => { saved.text = area.value; pasteDrafts.set(draftKey, saved); };
+    const row = el('div', null, 'buttons');
+    const picker = el('label', null, 'file-button file-picker');
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.md,.markdown,.txt,text/plain,text/markdown';
+    fileInput.onchange = async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      if (file.size > 1024 * 1024) return notice(t('err.fileTooLarge'));
+      area.value = await file.text();
+      area.oninput();
+    };
+    picker.append(el('span', t('actions.loadMd')), ' ', fileInput);
+    const save = el('button', t('actions.saveContinue'), 'primary');
+    save.type = 'submit';
+    row.append(picker, save);
+    form.append(area, row);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const ok = await mutate('/import', { text: area.value, slotId: slotId || undefined });
+      if (ok) pasteDrafts.delete(draftKey);
+    };
+    det.append(form);
+    box.append(det);
+  }
+  return box;
+}
+
+// Marks a card as the place where the user has to decide something.
+function markDecision(card, run, item, key) {
+  const pending = (run.pendingApprovals ?? []).some(entry => entry.itemKey === key);
+  if ((decisionStates.includes(item.state) && item.awaiting !== 'user') || pending) {
+    card.dataset.needsDecision = '1';
+    card.dataset.itemKey = key;
+  }
+}
+
+function decisionCount(run) {
+  let items = [];
+  if (run.mode === 'consensus' && run.consensus) items = findPausedConsensusItems(run);
+  else {
+    const step = run.steps?.[run.index];
+    if (step && decisionStates.includes(run.state)) items = [{ item: step }];
+  }
+  return items.length + (run.pendingApprovals?.length ?? 0);
+}
+
+function renderDecisionNotice(run) {
+  const notice = $('decision-notice');
+  const count = decisionCount(run);
+  const needsRunRetry = run.mode === 'consensus' && ['failed', 'cancelled', 'interrupted'].includes(run.state) &&
+    !findPausedConsensusItems(run).length;
+  const stateOnly = !count && ['failed', 'cancelled', 'interrupted'].includes(run.state);
+  notice.hidden = !count && !needsRunRetry && !stateOnly;
+  if (notice.hidden) return;
+  const text = count ? tn('decide.items', count) : (run.consensus?.errorMessage || t('decide.runPaused', { state: stateLabel(run.state) }));
+  $('decision-text').textContent = text;
+  $('decision-go').hidden = !count;
+  $('decision-retry').hidden = !needsRunRetry;
+  $('decision-retry').onclick = () => void mutate('/resume');
+  $('decision-go').onclick = () => void goToDecision();
+}
+
+function flash(target) {
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('flash');
+  void target.offsetWidth;
+  target.classList.add('flash');
+  setTimeout(() => target.classList.remove('flash'), 2200);
+}
+
+async function goToDecision() {
+  const run = currentRun;
+  if (!run) return;
+  const wantedTab = run.mode === 'consensus' ? 'timeline' : 'steps';
+  if (activeTab !== wantedTab) {
+    activeTab = wantedTab;
+    userPickedTab = true;
+    renderRun(run);
+  }
+  const target = document.querySelector('[data-needs-decision]');
+  if (target) flash(target);
+}
+
 function findPausedConsensusItems(run) {
   const c = run.consensus;
   if (!c) return [];
   if (c.stage === 'clarifying' && c.clarify && c.clarify.awaiting === 'agent' && ['waiting', 'held', 'failed', 'interrupted', 'cancelled'].includes(c.clarify.state)) {
-    return [{ slotId: '', label: `Requirements discussion (${names[c.clarify.provider]})`, item: c.clarify }];
+    return [{ slotId: '', key: 'clarify', label: t('paused.clarify', { provider: names[c.clarify.provider] }), item: c.clarify }];
   }
   if (c.stage === 'drafting' && c.initialDraft && ['waiting', 'held', 'failed', 'interrupted', 'cancelled'].includes(c.initialDraft.state)) {
-    return [{ slotId: '', label: `Initial Plan Draft (${names[c.initialDraft.provider]})`, item: c.initialDraft }];
+    return [{ slotId: '', key: 'draft', label: t('paused.draft', { provider: names[c.initialDraft.provider] }), item: c.initialDraft }];
   }
   const roundObj = c.rounds?.find(r => r.round === c.currentRound);
   if (c.stage === 'revising' && roundObj?.revision && ['waiting', 'held', 'failed', 'interrupted', 'cancelled'].includes(roundObj.revision.state)) {
-    return [{ slotId: '', label: `Round ${roundObj.round} Revision (${names[roundObj.revision.provider]})`, item: roundObj.revision }];
+    return [{ slotId: '', key: `round-${roundObj.round}-revise`, label: t('paused.revision', { round: roundObj.round, provider: names[roundObj.revision.provider] }), item: roundObj.revision }];
   }
   if (c.stage === 'reviewing' && roundObj) {
     return roundObj.reviews
       .filter(r => ['waiting', 'held', 'failed', 'interrupted', 'cancelled'].includes(r.state))
-      .map(r => ({ slotId: r.slotId, label: `Round ${roundObj.round} · ${r.label}`, item: r }));
+      .map(r => ({ slotId: r.slotId, key: `round-${roundObj.round}-${r.slotId}`, label: t('paused.review', { round: roundObj.round, label: r.label }), item: r }));
   }
   return [];
 }
@@ -974,32 +1841,39 @@ function renderRun(run) {
   const [badgeText, badgeClass] = runBadgeInfo(run);
   $('run-badge').textContent = badgeText;
   $('run-badge').className = 'pill ' + badgeClass;
+  $('run-unrestricted-badge').hidden = run.toolRestrictions !== false;
 
   if (run.mode === 'consensus' && run.consensus) {
     const c = run.consensus;
-    $('detail-eyebrow').textContent = 'Multi-Model Consensus Loop';
+    $('detail-eyebrow').textContent = t('run.eyebrow.consensus');
     const roundSummary = c.currentRound
-      ? `Round ${c.currentRound} of ${c.maxRounds} · ${c.plans.length} plan version(s)`
+      ? t('run.roundSummary', { round: c.currentRound, max: c.maxRounds, versions: tn('run.versions', c.plans.length) })
       : c.stage === 'clarifying'
-        ? `Requirements discussion · agent turn ${c.clarify?.agentTurns ?? 0} of ${c.clarify?.maxTurns ?? 5}`
-        : 'Drafting initial Plan v1';
-    $('run-status').textContent = roundSummary + (run.workspaceDrift ? ' · workspace changed during run' : '');
+        ? t('run.clarifying', { turn: c.clarify?.agentTurns ?? 0, max: c.clarify?.maxTurns ?? 5 })
+        : t('run.drafting');
+    const callsText = t('run.calls', { used: run.callsUsed ?? 0, budget: run.maxModelCalls ? run.maxModelCalls : t('run.noBudget') });
+    $('run-status').textContent = roundSummary + ' · ' + callsText + (run.workspaceDrift ? ` · ${t('run.drift')}` : '');
   } else {
     $('detail-eyebrow').textContent = run.mode === 'review-revise'
-      ? 'Review & Revise Pipeline'
+      ? t('run.eyebrow.reviewRevise')
       : run.mode === 'review'
-        ? 'Single Review'
-        : '3-Step Pipeline';
-    $('run-status').textContent = (run.retryOf ? 'Retry branch' : '') + (run.workspaceDrift ? ' · workspace changed' : '');
+        ? t('run.eyebrow.review')
+        : t('run.eyebrow.pipeline');
+    $('run-status').textContent = (run.retryOf ? t('run.retryBranch') : '') + (run.workspaceDrift ? ` · ${t('run.driftShort')}` : '');
   }
 
-  $('linked-folder').hidden = !run.project;
-  if (run.project) {
-    const modeLabel = run.project.accessMode === 'live-readonly'
-      ? 'Live Read-Only Repo'
-      : `${run.project.refs?.length ?? 0} ref file(s)`;
-    const gitPart = run.project.git ? ` · git:${run.project.git.branch}@${run.project.git.commit}` : '';
-    $('linked-folder').textContent = `${run.project.root} (${modeLabel}${gitPart})`;
+  const linkedProjects = run.projects?.length ? run.projects : run.project ? [run.project] : [];
+  $('linked-folder').hidden = linkedProjects.length === 0;
+  if (linkedProjects.length) {
+    $('linked-folder').textContent = linkedProjects.map(project => {
+      const modeLabel = project.accessMode === 'live-readonly'
+        ? t('folder.liveLabel')
+        : tn('folder.refFiles', project.refs?.length ?? 0);
+      const gitPart = project.git ? ` · git:${project.git.branch}@${project.git.commit}` : '';
+      return linkedProjects.length > 1
+        ? `${folderName(project.root)}: ${project.root} (${modeLabel}${gitPart})`
+        : `${project.root} (${modeLabel}${gitPart})`;
+    }).join(' | ');
   }
 
   const hasOwnedInterrupted = run.mode === 'consensus'
@@ -1014,35 +1888,23 @@ function renderRun(run) {
   if (run.mode === 'consensus' && run.state === 'unsettled') {
     const lastRound = run.consensus.rounds.at(-1);
     const holdouts = (lastRound?.reviews ?? []).filter(r => !r.settled).map(r => r.label);
-    $('unsettled-title').textContent = `Completed ${run.consensus.maxRounds} rounds — ${holdouts.join(', ') || 'reviewers'} still requested revisions`;
+    $('unsettled-title').textContent = t('unsettled.title', { rounds: run.consensus.maxRounds, who: holdouts.join(', ') || t('unsettled.whoFallback') });
   }
+  const budgetPaused = run.mode === 'consensus' && run.state === 'budget-reached';
+  $('budget-banner').hidden = !budgetPaused;
+  if (budgetPaused) {
+    const pause = run.consensus.budgetPause ?? {};
+    $('budget-title').textContent = t('budget.title', { used: run.callsUsed ?? 0, max: run.maxModelCalls });
+    $('budget-desc').textContent = t('budget.desc', {
+      needs: tn('budget.calls', pause.needed ?? 1),
+      extra: run.consensus.plans?.length ? '' : t('budget.noPlan'),
+    });
+    $('budget-accept-btn').disabled = !run.consensus.plans?.length;
+  }
+  renderUnresolved(run);
+  renderWorkingBar(run);
 
-  // Paused / waiting / held / failed action panel
-  const showActions = ['waiting', 'held', 'failed', 'cancelled', 'interrupted'].includes(run.state) &&
-    !(run.consensus?.stage === 'clarifying' && run.consensus.clarify?.awaiting === 'user' && run.state === 'waiting');
-  $('actions').hidden = !showActions;
-  if (showActions) {
-    if (run.mode === 'consensus') {
-      const paused = findPausedConsensusItems(run);
-      const target = paused[0];
-      $('import-slot-id').value = target?.slotId ?? '';
-      $('action-title').textContent = target ? target.label : `Consensus paused (${run.state})`;
-      $('step-message').textContent = target?.item?.message || run.consensus.errorMessage || '';
-      $('step-message').hidden = !$('step-message').textContent;
-      $('approve').hidden = target?.item?.state !== 'held';
-      $('resume-step').hidden = !['failed', 'cancelled', 'interrupted'].includes(run.state) || Boolean(target?.item?.lock);
-      $('replace-output').hidden = ['cancelled', 'interrupted'].includes(run.state);
-    } else {
-      const activeStep = run.steps?.[run.index];
-      $('import-slot-id').value = '';
-      $('action-title').textContent = activeStep ? `${activeStep.role} (${run.state})` : run.state;
-      $('step-message').textContent = activeStep?.message || '';
-      $('step-message').hidden = !$('step-message').textContent;
-      $('approve').hidden = run.state !== 'held';
-      $('resume-step').hidden = true;
-      $('replace-output').hidden = !['waiting', 'held', 'failed'].includes(run.state);
-    }
-  }
+  renderDecisionNotice(run);
 
   renderClarifyPanel(run);
 
@@ -1055,13 +1917,21 @@ function renderRun(run) {
     const c = run.consensus;
     const hasPlans = c.plans.length > 0;
     const tabDefs = [
-      ...(hasPlans ? [{ id: 'plan', label: c.settledPlan ? `Settled Plan (v${c.settledPlan.version}) ✓` : `Current Plan (v${c.plans.at(-1).version})` }] : []),
-      ...(c.brief ? [{ id: 'brief', label: 'Requirements Brief' }] : []),
-      { id: 'report', label: 'Findings & Settlement Report' },
-      { id: 'timeline', label: `Round Timeline (${c.rounds.length || 0})` },
-      ...(docs.length >= 2 ? [{ id: 'diff', label: 'Plan Diff' }] : []),
+      ...(hasPlans ? [{ id: 'plan', label: c.settledPlan ? t('tab.settledPlan', { version: c.settledPlan.version }) : t('tab.currentPlan', { version: c.plans.at(-1).version }) }] : []),
+      ...(c.brief ? [{ id: 'brief', label: t('tab.brief') }] : []),
+      { id: 'report', label: t('tab.report') },
+      { id: 'timeline', label: t('tab.timeline', { count: c.rounds.length || 0 }) },
+      ...(docs.length >= 2 ? [{ id: 'diff', label: t('tab.planDiff') }] : []),
     ];
 
+    const unfinished = !['completed', 'settled'].includes(run.state) && c.stage !== 'settled';
+    const roundChanged = lastRoundSeen.id === run.id && lastRoundSeen.round !== c.currentRound;
+    if (unfinished && (prevId !== run.id || roundChanged)) {
+      // Opening a run, or a new active round: go to the Round Timeline.
+      activeTab = 'timeline';
+      userPickedTab = false;
+    }
+    lastRoundSeen = { id: run.id, round: c.currentRound };
     if (!userPickedTab || !tabDefs.some(t => t.id === activeTab)) {
       if (['running', 'queued', 'waiting', 'held', 'failed'].includes(run.state)) {
         activeTab = 'timeline';
@@ -1099,7 +1969,7 @@ function renderRun(run) {
         verSelect.style.width = 'auto';
         verSelect.style.padding = '0.25rem 0.55rem';
         for (const p of c.plans) {
-          const opt = el('option', `v${p.version}${c.settledPlan?.version === p.version ? ' (Settled)' : ''} · ${p.source}`);
+          const opt = el('option', `v${p.version}${c.settledPlan?.version === p.version ? ` (${t('plan.settled')})` : ''} · ${p.source}`);
           opt.value = String(p.version);
           verSelect.append(opt);
         }
@@ -1113,9 +1983,10 @@ function renderRun(run) {
       contentEl.append(
         buildDocumentViewer({
           key: `${run.id}:plan:${chosenPlan.version}`,
+          kind: 'plan',
           title: c.settledPlan?.version === chosenPlan.version
-            ? `Final Settled Plan (v${chosenPlan.version})`
-            : `Plan Draft v${chosenPlan.version}`,
+            ? t('plan.finalTitle', { version: chosenPlan.version })
+            : t('plan.draftTitle', { version: chosenPlan.version }),
           subtitle: `sha256:${chosenPlan.hash.slice(0, 10)}`,
           text: chosenPlan.text,
           filename: `settled-plan-v${chosenPlan.version}.md`,
@@ -1124,7 +1995,7 @@ function renderRun(run) {
             kind: 'plan-version',
             version: chosenPlan.version,
             defaultFile: 'settled-plan.md',
-            heading: `Save Plan v${chosenPlan.version} to project folder`,
+            heading: t('plan.saveHeading', { version: chosenPlan.version }),
           },
         }),
       );
@@ -1132,25 +2003,28 @@ function renderRun(run) {
       contentEl.append(
         buildDocumentViewer({
           key: `${run.id}:brief`,
-          title: 'Confirmed Requirements Brief',
+          kind: 'brief',
+          title: t('brief.title'),
           subtitle: `sha256:${c.brief.hash.slice(0, 10)}`,
           text: c.brief.text,
           filename: 'requirements-brief.md',
         }),
       );
-      if (c.clarify?.transcript?.length) contentEl.append(buildClarifyTranscript(c.clarify, 'Clarification transcript'));
+      if (c.clarify?.transcript?.length) contentEl.append(buildClarifyTranscript(c.clarify, t('clarify.transcript')));
     } else if (activeTab === 'report') {
       contentEl.append(
         buildDocumentViewer({
           key: `${run.id}:report`,
-          title: 'Consolidated Peer Findings & Settlement Report',
-          subtitle: `${c.reviewers.length} peer model(s)`,
-          text: c.report || '# Report pending\n\nWaiting for first review round to complete.',
+          kind: 'report',
+          translatable: Boolean(c.report),
+          title: t('report.title'),
+          subtitle: tn('report.peers', c.reviewers.length),
+          text: c.report || t('report.pending'),
           filename: 'consensus-findings-report.md',
           exportSpec: {
             kind: 'consensus-report',
             defaultFile: 'consensus-findings-report.md',
-            heading: 'Save Consensus Findings Report to project folder',
+            heading: t('report.saveHeading'),
           },
         }),
       );
@@ -1161,8 +2035,8 @@ function renderRun(run) {
     }
   } else {
     const tabDefs = [
-      { id: 'steps', label: `Workflow Steps (${run.steps?.length ?? 0})` },
-      ...(docs.length >= 2 ? [{ id: 'diff', label: 'Compare Diff' }] : []),
+      { id: 'steps', label: t('tab.steps', { count: run.steps?.length ?? 0 }) },
+      ...(docs.length >= 2 ? [{ id: 'diff', label: t('tab.compareDiff') }] : []),
     ];
     if (!tabDefs.some(t => t.id === activeTab)) activeTab = 'steps';
     tabsEl.replaceChildren(
@@ -1180,6 +2054,18 @@ function renderRun(run) {
     );
     contentEl.replaceChildren(activeTab === 'diff' ? buildDiffPanel(run) : buildClassicStepsView(run));
   }
+  scrollToFocus(run);
+}
+
+// When a run is opened, its active round changes or a new decision appears, bring that card into view once.
+function scrollToFocus(run) {
+  const decision = document.querySelector('#tab-content [data-needs-decision]');
+  const sig = `${run.consensus?.currentRound ?? run.index ?? 0}|${decision?.dataset.itemKey ?? ''}|${run.state === 'completed' ? 'done' : ''}`;
+  if (lastFocus.get(run.id) === sig) return;
+  lastFocus.set(run.id, sig);
+  const target = decision ?? document.querySelector('#tab-content [data-active-round]');
+  if (!target || run.state === 'completed') return;
+  requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'center' }));
 }
 
 async function refresh() {
@@ -1187,6 +2073,7 @@ async function refresh() {
   const next = ++generation;
   const [history, run] = await Promise.all([api('/runs'), id ? api('/runs/' + id) : null]);
   if (next !== generation || currentId !== id) return;
+  updateBusyIndicator(history);
 
   $('history').replaceChildren(
     ...history.map(entry => {
@@ -1195,12 +2082,12 @@ async function refresh() {
       btn.setAttribute('aria-current', String(entry.id === id));
       btn.append(el('span', entry.title, 'history-title'));
       const meta = el('span', null, 'history-meta');
-      const stateLabel = entry.mode === 'consensus'
+      const metaText = entry.mode === 'consensus'
         ? (entry.consensus?.outcome === 'settled'
             ? `SETTLED · R${entry.consensus.round}`
-            : `Consensus · ${entry.state}`)
-        : entry.state;
-      meta.textContent = stateLabel;
+            : t('history.consensus', { state: stateLabel(entry.state) }))
+        : stateLabel(entry.state);
+      meta.textContent = metaText;
       btn.append(meta);
       btn.onclick = () => show(entry.id);
       return btn;
@@ -1211,10 +2098,7 @@ async function refresh() {
 }
 
 function show(id) {
-  if (currentId !== id) {
-    $('import-text').value = '';
-    $('file').value = '';
-  }
+  $('settings-view').hidden = true;
   currentId = id;
   if (!id) currentRun = null;
   $('composer').hidden = Boolean(id);
@@ -1244,21 +2128,95 @@ $('brand-home').onclick = event => {
 $('new-run').onclick = () => show(null);
 $('refresh-providers').onclick = async () => {
   try {
-    capabilities = await api('/providers');
-    renderProviders();
-    applyComposerMode();
+    await refreshCapabilities();
   } catch (error) {
     report(error);
   }
 };
 
+// ---- Interface language (English / Burmese) ----
+let uiReady = false;
+
+let languageChosenThisPage = false;
+
+async function changeLanguage(lang, { persist = true } = {}) {
+  languageChosenThisPage = true;
+  setLanguage(lang); // repaints through refreshLanguageUi and caches the choice for first paint
+  if (!persist) return;
+  try {
+    // Fold only this one value into the saved settings (unsaved edits in the Settings page are untouched).
+    const fresh = (await api('/settings')).settings;
+    if (fresh.defaults.uiLanguage === lang) return;
+    fresh.defaults.uiLanguage = lang;
+    const saved = await api('/settings', fresh, 'PUT');
+    appSettings = saved.settings;
+    appDefaults = saved.settings.defaults;
+  } catch (error) {
+    report(error);
+  }
+}
+
+function refreshLanguageUi() {
+  applyStaticTranslations(document);
+  for (const button of document.querySelectorAll('.lang-btn')) {
+    button.setAttribute('aria-pressed', String(button.dataset.lang === getLanguage()));
+  }
+  if (!uiReady) return;
+  // The clarify answer/brief boxes are rebuilt below; keep whatever the user was typing.
+  const drafts = [...$('clarify-panel').querySelectorAll('textarea')].map(box => box.value);
+  relabelProviders();
+  applyDefaultLabels();
+  applyComposerMode(); // start button, estimate and summaries
+  updateRefsSummary();
+  updateFolderSummary();
+  paintFolderMeta();
+  folderRows.relabel();
+  if (!$('settings-view').hidden) settingsView.render();
+  $('working-bar').dataset.key = '';
+  $('unresolved-panel').dataset.key = '';
+  delete $('clarify-panel').dataset.sig;
+  void refresh().then(() => {
+    [...$('clarify-panel').querySelectorAll('textarea')].forEach((box, index) => {
+      if (drafts[index]) box.value = drafts[index];
+    });
+  }).catch(report);
+}
+onLanguageChange(refreshLanguageUi);
+for (const button of document.querySelectorAll('.lang-btn')) {
+  button.onclick = () => void changeLanguage(button.dataset.lang);
+}
+
+const settingsView = createSettingsView({
+  api,
+  root: $('settings-view'),
+  notice,
+  onChange: () => refreshCapabilities().catch(report),
+  onLanguage: lang => changeLanguage(lang),
+});
+$('open-settings').onclick = async () => {
+  currentId = null;
+  currentRun = null;
+  $('composer').hidden = true;
+  $('detail').hidden = true;
+  $('settings-view').hidden = false;
+  notice();
+  try {
+    await settingsView.load();
+  } catch (error) {
+    report(error);
+  }
+};
+$('clarify-first').addEventListener('change', () => applyComposerMode());
+$('create').addEventListener('input', () => updateEstimate());
+$('create').addEventListener('change', () => updateEstimate());
+
 $('stop').onclick = () => void mutate('/stop');
-$('approve').onclick = () => void mutate('/approve', { slotId: $('import-slot-id').value || undefined });
-$('resume-step').onclick = () => void mutate('/resume', { slotId: $('import-slot-id').value || undefined });
 $('add-round-btn').onclick = () => void mutate('/resume', { extraRounds: 1 });
 $('finalize-btn').onclick = () => void mutate('/finalize');
+$('budget-accept-btn').onclick = () => void mutate('/finalize');
+$('budget-continue-btn').onclick = () => void mutate('/resume', { extraCalls: Number($('budget-raise').value) || 0 });
 $('delete-run').onclick = async () => {
-  if (!currentId || !confirm('Delete this run from local history?')) return;
+  if (!currentId || !confirm(t('confirm.deleteRun'))) return;
   const deletingId = currentId;
   try {
     await api(`/runs/${deletingId}/delete`, {});
@@ -1268,26 +2226,16 @@ $('delete-run').onclick = async () => {
   }
 };
 
-$('file').onchange = async event => {
-  const file = event.target.files[0];
-  if (!file) return;
-  if (file.size > 1024 * 1024) return notice('Choose a Markdown file up to 1 MiB.');
-  $('import-text').value = await file.text();
-};
-
-$('import-form').onsubmit = async event => {
-  event.preventDefault();
-  const ok = await mutate('/import', {
-    text: $('import-text').value,
-    slotId: $('import-slot-id').value || undefined,
-  });
-  if (ok) {
-    $('import-text').value = '';
-    $('file').value = '';
-  }
-};
-
 $('export-cancel').onclick = () => { $('export-modal').hidden = true; };
+$('output-subfolder').onclick = () => {
+  if (!localFolder) { notice(t('output.needFolder')); return; }
+  const name = prompt(t('output.subfolderPrompt'), 'new-project-plan');
+  if (!name || !name.trim()) return;
+  const clean = name.trim().replace(/^\/+|\/+$/g, '');
+  if (clean.split('/').some(part => !part || part === '..')) { notice(t('output.badSubfolder')); return; }
+  $('output-root').value = `${localFolder.replace(/\/+$/, '')}/${clean}`;
+  if (!$('output-file').value.trim()) $('output-file').value = 'plan.md';
+};
 $('export-form').onsubmit = async event => {
   event.preventDefault();
   if (!exportContext || !currentId) return;
@@ -1302,14 +2250,24 @@ $('export-form').onsubmit = async event => {
     try {
       saved = await api(`/runs/${currentId}/export`, payload);
     } catch (err) {
-      if (err.status === 409 && err.payload?.exists) {
-        if (!confirm(`${err.message} Overwrite it?`)) return;
+      if (err.status === 409 && err.payload?.missingRoot) {
+        if (!confirm(t('confirm.createFolder', { message: err.message }))) return;
+        payload.createRoot = true;
+        try {
+          saved = await api(`/runs/${currentId}/export`, payload);
+        } catch (retryErr) {
+          if (!(retryErr.status === 409 && retryErr.payload?.exists)) throw retryErr;
+          if (!confirm(t('confirm.overwrite', { message: retryErr.message }))) return;
+          saved = await api(`/runs/${currentId}/export`, { ...payload, overwrite: true });
+        }
+      } else if (err.status === 409 && err.payload?.exists) {
+        if (!confirm(t('confirm.overwrite', { message: err.message }))) return;
         saved = await api(`/runs/${currentId}/export`, { ...payload, overwrite: true });
       } else {
         throw err;
       }
     }
-    $('export-feedback').textContent = `Saved to ${saved.path} (${saved.bytes} bytes) ✓`;
+    $('export-feedback').textContent = t('export.saved', { path: saved.path, bytes: saved.bytes });
     $('export-feedback').hidden = false;
   } catch (err) {
     $('export-feedback').textContent = err.message;
@@ -1317,16 +2275,85 @@ $('export-form').onsubmit = async event => {
   }
 };
 
+// Text the app put in a box from folder suggestions; anything else in the box is the user's and is never replaced silently.
+const autoFilled = { request: '', context: '' };
+
+function fillBox(id, text) {
+  const box = $(id);
+  const current = box.value.trim();
+  if (current && current !== autoFilled[id]) return false;
+  box.value = text;
+  autoFilled[id] = text.trim();
+  box.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+
+function applyPromptSuggestions(prompts) {
+  const wrap = $('prompt-suggestions');
+  const chips = $('prompt-chips');
+  chips.replaceChildren();
+  if (!prompts?.suggestions?.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const filledTask = fillBox('request', prompts.suggestions[0].task);
+  const filledContext = prompts.context ? fillBox('context', prompts.context) : false;
+  if (filledContext) $('context').closest('details')?.setAttribute('open', '');
+  prompts.suggestions.forEach((suggestion, index) => {
+    const chip = el('button', suggestion.label, 'small-btn prompt-chip');
+    chip.type = 'button';
+    chip.title = suggestion.task;
+    if (index === 0 && filledTask) chip.classList.add('active');
+    chip.onclick = () => {
+      const current = $('request').value.trim();
+      if (current && current !== autoFilled.request && !confirm(t('suggest.replaceConfirm'))) return;
+      autoFilled.request = '';
+      fillBox('request', suggestion.task);
+      for (const other of chips.children) other.classList.toggle('active', other === chip);
+      $('request').focus();
+    };
+    chips.append(chip);
+  });
+  if (filledTask || filledContext) {
+    notice(t('suggest.filled', { what: [filledTask && t('suggest.task'), filledContext && t('suggest.notes')].filter(Boolean).join(t('suggest.join')) }));
+  }
+}
+
+function paintFolderMeta() {
+  const result = localFolderMeta;
+  if (!result) return;
+  $('folder-status').textContent = folderStatusText(result);
+  $('folder-git').hidden = !result.git;
+  if (result.git) $('folder-git').textContent = gitText(result.git);
+}
+
 function clearInspectedFolder() {
   folderRequest += 1;
   localFolder = undefined;
   localFolderMeta = undefined;
+  $('prompt-suggestions').hidden = true;
   $('folder-meta').hidden = true;
   $('workspace-access-box').hidden = true;
   $('folder-files').hidden = true;
   $('clear-folder').hidden = true;
   $('reference-files').replaceChildren();
   applyComposerMode();
+  updateFolderSummary();
+}
+
+folderRows = createFolderRows({
+  container: $('extra-folders'),
+  addButton: $('add-folder'),
+  api,
+  notice,
+  report,
+  onChange: () => updateFolderSummary(),
+});
+
+function updateFolderSummary() {
+  const count = (localFolder ? 1 : 0) + folderRows.inspected().length;
+  $('folder-summary').textContent = count > 1 ? t('folders.summary.linked', { count }) : t('folders.summary.optional');
 }
 
 $('folder-path').oninput = clearInspectedFolder;
@@ -1337,11 +2364,26 @@ $('clear-folder').onclick = () => {
 
 $('browse-folder').onclick = async () => {
   const pathVal = $('folder-path').value.trim();
-  if (!pathVal) return notice('Enter an absolute local folder path first.');
+  if (!pathVal) return notice(t('err.folderPathRequired'));
   const reqId = ++folderRequest;
   notice();
+  const button = $('browse-folder');
+  const startedAt = Date.now();
+  button.disabled = true;
+  button.classList.add('is-busy');
+  button.textContent = t('folders.inspecting');
+  $('folder-status').textContent = t('folders.reading');
+  $('folder-meta').hidden = false;
+  const ticker = setInterval(() => {
+    $('folder-status').textContent = t('folders.readingSeconds', { seconds: Math.round((Date.now() - startedAt) / 1000) });
+  }, 1000);
   try {
-    const result = await api('/local-files', { root: pathVal });
+    const result = await api('/local-files', { root: pathVal }).finally(() => {
+      clearInterval(ticker);
+      button.disabled = false;
+      button.classList.remove('is-busy');
+      button.textContent = t('folders.inspect');
+    });
     if (reqId !== folderRequest) return;
     localFolder = result.root;
     localFolderMeta = result;
@@ -1349,13 +2391,7 @@ $('browse-folder').onclick = async () => {
     $('clear-folder').hidden = false;
 
     $('folder-meta').hidden = false;
-    $('folder-status').textContent = `${result.files.length} project files indexed${result.truncated ? ' (listing capped)' : ''}`;
-    if (result.git) {
-      $('folder-git').hidden = false;
-      $('folder-git').textContent = `git:${result.git.branch}@${result.git.commit} · ${result.git.clean ? 'clean' : `${result.git.dirtyCount} uncommitted`}`;
-    } else {
-      $('folder-git').hidden = true;
-    }
+    paintFolderMeta();
 
     const warnings = result.customizations?.warnings ?? [];
     $('folder-warnings').hidden = warnings.length === 0;
@@ -1365,6 +2401,7 @@ $('browse-folder').onclick = async () => {
 
     $('workspace-access-box').hidden = false;
     $('folder-files').hidden = result.files.length === 0;
+    applyPromptSuggestions(result.prompts);
 
     const refs = result.files.map(file => {
       const lbl = el('label');
@@ -1379,7 +2416,8 @@ $('browse-folder').onclick = async () => {
     $('reference-files').replaceChildren(...refs);
     updateRefsSummary();
 
-    const placeholder = el('option', 'Choose a Markdown file…');
+    const placeholder = el('option', t('localsrc.choose'));
+    placeholder.dataset.i18n = 'localsrc.choose';
     placeholder.value = '';
     const mdOptions = result.files
       .filter(f => /\.(?:md|markdown|txt)$/i.test(f))
@@ -1390,6 +2428,7 @@ $('browse-folder').onclick = async () => {
       });
     $('local-source').replaceChildren(placeholder, ...mdOptions);
     applyComposerMode();
+    updateFolderSummary();
   } catch (error) {
     if (reqId === folderRequest) report(error);
   }
@@ -1443,18 +2482,20 @@ $('create').onsubmit = async event => {
           files: [...$('reference-files').querySelectorAll('input:checked')].map(i => i.value),
         }
       : undefined;
+    const projectFields = projectsPayload(project, folderRows.projects());
+    const overrides = validatedRunSettings();
 
-    if (useLink && !project) throw new Error('Enter a folder path and click Inspect folder first.');
+    if (useLink && !project) throw new Error(t('err.inspectFirst'));
     const localSource = useLink ? $('local-source').value : undefined;
-    if (useLink && !localSource) throw new Error('Choose a Markdown file from the inspected folder.');
+    if (useLink && !localSource) throw new Error(t('err.chooseMarkdown'));
 
     let payload;
     if (strategy === 'consensus') {
       const authorProv = $('consensus-author-provider').value;
-      if (!authorProv) throw new Error('Select a Lead Author provider.');
+      if (!authorProv) throw new Error(t('err.selectAuthor'));
       const authorChoice = authorPicker ? authorPicker.getValue() : {};
       const checkedBoxes = [...$('reviewer-slots').querySelectorAll('input[type="checkbox"]:checked')];
-      if (!checkedBoxes.length) throw new Error('Select at least one Peer Reviewer model.');
+      if (!checkedBoxes.length) throw new Error(t('err.selectReviewer'));
       const reviewers = checkedBoxes.map(cb => {
         const provider = cb.dataset.provider;
         const choice = reviewerPickers.get(provider)?.getValue() ?? {};
@@ -1462,7 +2503,7 @@ $('create').onsubmit = async event => {
       });
       payload = {
         mode: 'consensus',
-        project,
+        ...projectFields,
         localSource,
         source: existing && !localSource ? $('source').value : undefined,
         prompt: existing ? $('instructions').value : $('request').value,
@@ -1470,12 +2511,13 @@ $('create').onsubmit = async event => {
         author: { provider: authorProv, ...authorChoice },
         reviewers,
         maxRounds: Number($('max-rounds').value) || 3,
-        ...(!existing && $('clarify-first').checked ? { clarify: true } : {}),
+        ...(!existing && $('clarify-first').checked ? { clarify: true, clarifyTurns: Number($('clarify-turns').value) || appLimits.clarifyMaxTurns } : {}),
+        ...($('model-call-budget').value.trim() !== '' ? { maxModelCalls: runBudgetValue() } : {}),
       };
     } else {
       const classicStep = idx => {
         const provider = $('provider-' + idx).value;
-        if (!provider) throw new Error('Select a ready provider for each step.');
+        if (!provider) throw new Error(t('err.selectStepProvider'));
         const choice = classicPickers[idx]?.getValue() ?? {};
         return { provider, ...choice };
       };
@@ -1483,7 +2525,7 @@ $('create').onsubmit = async event => {
       payload = existing
         ? {
             mode,
-            project,
+            ...projectFields,
             localSource,
             source: localSource ? undefined : $('source').value,
             prompt: $('instructions').value,
@@ -1492,12 +2534,27 @@ $('create').onsubmit = async event => {
           }
         : {
             mode: 'workflow',
-            project,
+            ...projectFields,
             prompt: $('request').value,
             context: $('context').value,
             steps: classicRoles.map((_, i) => classicStep(i)),
           };
     }
+
+    if (overrides) payload.overrides = overrides;
+    const outputRoot = $('output-root').value.trim();
+    if (outputRoot) payload.output = { root: outputRoot, file: $('output-file').value.trim() || 'plan.md' };
+
+    // Unverified custom agents / API providers must be confirmed (exact command or destination host) before first use.
+    const chosen = strategy === 'consensus' ? [payload.author, ...payload.reviewers] : payload.steps;
+    const chosenIds = new Set(chosen.map(item => item.provider));
+    const unconfirmed = capabilities.filter(c => chosenIds.has(c.provider) && ['custom', 'api'].includes(c.kind) && c.confirmed === false);
+    if (unconfirmed.length) {
+      if (!(await confirmUnverified(api, unconfirmed))) return;
+      await refreshCapabilities();
+    }
+    const estimate = updateEstimate();
+    if (estimate.perToken && !confirm(t('confirm.startRun', { estimate: describeEstimate(estimate, id => names[id] ?? id) }))) return;
 
     const run = await api('/runs', payload);
     show(run.id);
@@ -1518,7 +2575,14 @@ setInterval(() => {
   }
 }, 1000);
 
+initLanguage(); // cached choice (localStorage) applies before the settings load
+applyStaticTranslations(document);
+for (const button of document.querySelectorAll('.lang-btn')) {
+  button.setAttribute('aria-pressed', String(button.dataset.lang === getLanguage()));
+}
+
 async function init() {
+  window.__commandCenterBooted = true;
   const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
   if (ticket) {
     history.replaceState(null, '', '/');
@@ -1526,15 +2590,26 @@ async function init() {
   } else {
     ({ csrf } = await api('/session'));
   }
-  capabilities = await api('/providers');
+  const [providersList, settings] = await Promise.all([api('/providers'), api('/settings')]);
+  capabilities = providersList;
+  appSettings = settings.settings;
+  appDefaults = settings.settings.defaults;
+  appLimits = settings.settings.limits ?? appLimits;
+  // Saved settings are the source of truth for the language; the cache only covers the first paint.
+  // A switch the user pressed while the page was still loading wins over the value fetched above.
+  if (!languageChosenThisPage && appDefaults.uiLanguage && appDefaults.uiLanguage !== getLanguage()) setLanguage(appDefaults.uiLanguage);
   renderProviders();
+  applyDefaults();
   applyComposerMode();
+  updateRefsSummary();
+  updateFolderSummary();
   await refresh();
+  uiReady = true;
   $('start').disabled = false;
 
   const stream = new EventSource('/api/events');
-  stream.onopen = () => { $('connection').textContent = 'Connected · 127.0.0.1'; };
-  stream.onerror = () => { $('connection').textContent = 'Reconnecting…'; };
+  stream.onopen = () => setConnection('conn.connected');
+  stream.onerror = () => setConnection('conn.reconnecting');
   stream.onmessage = () => {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => void refresh().catch(report), 140);
@@ -1545,8 +2620,15 @@ async function init() {
       if (!currentRun || data.id !== currentRun.id) return;
       currentRun.live = currentRun.live || {};
       currentRun.live[data.target] = data.stream;
-      const actEl = document.querySelector(`[data-stream-activity="${data.target}"]`);
-      if (actEl && data.stream.activity) actEl.textContent = data.stream.activity;
+      if (data.stream.activity) {
+        for (const actEl of document.querySelectorAll(`[data-stream-activity="${data.target}"]`)) actEl.textContent = data.stream.activity;
+      }
+      if (data.stream.liveText) {
+        for (const peek of document.querySelectorAll(`[data-stream-peek="${data.target}"]`)) {
+          peek.textContent = tail(data.stream.liveText);
+          peek.hidden = false;
+        }
+      }
       const txtEl = document.querySelector(`[data-stream-text="${data.target}"]`);
       if (txtEl && data.stream.liveText) {
         const nearBottom = txtEl.scrollHeight - txtEl.scrollTop - txtEl.clientHeight < 48;
@@ -1557,4 +2639,11 @@ async function init() {
   });
 }
 
-void init().catch(report);
+void init().catch(error => {
+  setConnection('conn.notConnected');
+  if (error?.status === 401) {
+    report(new Error(t('err.notSignedIn')));
+    return;
+  }
+  report(error);
+});
