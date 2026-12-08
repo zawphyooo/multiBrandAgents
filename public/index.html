@@ -255,6 +255,15 @@
       </section>
 
       <section id="detail" hidden>
+        <div id="flow-titlebar" class="flow-titlebar">
+          <strong id="flow-titlebar-title" class="flow-titlebar-title"></strong>
+          <span id="flow-titlebar-badge" class="pill"></span>
+          <span class="flow-titlebar-actions">
+            <button id="flow-stop" type="button" class="danger small-btn" data-i18n="run.stop" hidden>Stop run</button>
+            <button id="flow-list" type="button" class="small-btn" data-i18n="flow.view.list" data-i18n-title="flow.titlebar.listHint" title="Leave full screen and show the list view">List</button>
+            <button id="flow-exit-fullscreen" type="button" class="small-btn" data-i18n="flow.fullscreen.exit" data-i18n-title="flow.fullscreen.exitHint" title="Exit full screen (Esc)">Exit</button>
+          </span>
+        </div>
         <div class="detail-top">
           <div>
             <p id="detail-eyebrow" class="eyebrow">Workflow run</p>
@@ -270,6 +279,11 @@
             <button id="stop" class="danger" type="button" data-i18n="run.stop" hidden>Stop run</button>
             <button id="delete-run" class="ghost-danger" type="button" data-i18n="run.delete" hidden>Delete</button>
           </div>
+        </div>
+
+        <div id="view-toggle" class="view-toggle" role="group" data-i18n-aria-label="flow.toggle.label" aria-label="Run view">
+          <button id="view-list" type="button" class="seg-btn" data-i18n="flow.view.list" aria-pressed="false">List</button>
+          <button id="view-flow" type="button" class="seg-btn" data-i18n="flow.view.flow" aria-pressed="true">Flow</button>
         </div>
 
         <section id="unsettled-banner" class="banner-warn" hidden>
@@ -312,6 +326,8 @@
 
         <div id="detail-tabs" class="tabs" role="tablist"></div>
 
+        <section id="flow-root" class="flow-root" hidden></section>
+
         <section id="export-modal" class="export-bar" hidden>
           <form id="export-form" class="export-form">
             <strong id="export-heading" data-i18n="export.heading">Save to project folder</strong>
@@ -321,7 +337,7 @@
               <button type="submit" class="primary small-btn" data-i18n="export.save">Save file</button>
               <button type="button" id="export-cancel" class="small-btn" data-i18n="common.cancel">Cancel</button>
             </div>
-            <p id="export-feedback" class="help" hidden></p>
+            <p id="export-feedback" class="help" role="status" hidden></p>
           </form>
         </section>
 

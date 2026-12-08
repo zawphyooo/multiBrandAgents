@@ -4,6 +4,10 @@ import { applyStaticTranslations, getLanguage, i18nText, initLanguage, onLanguag
 import { computeLineDiff, renderMarkdownSafe } from './markdown-diff.js';
 import { buildOverrides, defaultRunSettings, runSettingsErrors, settingsWithRunValues, classLabel, decisionLabel, toolClasses, toolOverrides } from './run-settings.js';
 import { confirmUnverified, createSettingsView } from './settings.js';
+import { createFlowView } from './flow-view.js';
+import { FLOW_NARROW_PX } from './flow-layout.js';
+import { decisionSummary, hashText, modelDisplay } from './flow-model.js';
+import { escapeTarget } from './flow-viewport.js';
 import { collectUnresolved } from './unresolved.js';
 
 const $ = id => document.getElementById(id);
@@ -51,6 +55,7 @@ let viewModes = {}; // key -> 'rendered' | 'raw'
 let selectedPlanVersion = null;
 let diffSelection = { left: 0, right: -1 };
 let exportContext = null;
+let exportOpener = null;
 let generation = 0;
 let refreshTimer;
 let localFolder;
@@ -768,6 +773,13 @@ function runningItems(run) {
   return items;
 }
 
+function clearWorkingBar() {
+  const bar = $('working-bar');
+  bar.hidden = true;
+  bar.replaceChildren();
+  bar.dataset.key = '';
+}
+
 function renderWorkingBar(run) {
   const bar = $('working-bar');
   const items = runningItems(run);
@@ -822,14 +834,20 @@ function updateBusyIndicator(list) {
 
 // Highlights the open objections that kept a consensus run from settling (shown when the run is
 // unsettled, or when the user accepted a plan that still had open objections).
-function renderUnresolved(run) {
-  const panel = $('unresolved-panel');
+function unresolvedData(run) {
   const relevant = run.mode === 'consensus' &&
     (run.state === 'unsettled' || run.consensus?.outcome === 'accepted-by-user');
-  const data = relevant ? collectUnresolved(run) : { reviewers: [] };
+  return relevant ? collectUnresolved(run) : { reviewers: [] };
+}
+
+// The List view's panel above the tabs: caches on dataset.key so open/closed state survives live refreshes.
+function renderUnresolved(run) {
+  const panel = $('unresolved-panel');
+  const data = unresolvedData(run);
   if (!data.reviewers.length) {
     panel.hidden = true;
     panel.replaceChildren();
+    delete panel.dataset.key;
     return;
   }
   const key = `${run.id}:${data.round}:${data.total}:${getLanguage()}`;
@@ -837,7 +855,13 @@ function renderUnresolved(run) {
   panel.dataset.key = key;
   panel.replaceChildren();
   panel.hidden = false;
+  renderUnresolvedInto(panel, run, data);
+}
 
+// Fills `container` with the open objections (used by the List panel and by the Flow outcome panel).
+function renderUnresolvedInto(container, run, data = unresolvedData(run)) {
+  if (!data.reviewers.length) return false;
+  const panel = container;
   const head = el('div', null, 'unresolved-head');
   const accepted = run.consensus.outcome === 'accepted-by-user';
   head.append(
@@ -905,10 +929,14 @@ function renderUnresolved(run) {
     if (burmese) card.append(burmese);
     panel.append(card);
   }
+  return true;
 }
 
 function openExportBar({ kind, version, index, defaultFile, heading }) {
   exportContext = { kind, version, index };
+  exportOpener = document.activeElement;
+  // In Flow mode the form lives at the end of the details panel (same node, so ids and handlers move with it).
+  if (flowActive && flowView?.isPanelOpen()) flowView.exportHost.append($('export-modal'));
   $('export-heading').textContent = heading || t('export.headingDefault');
   const output = currentRun?.output;
   $('export-root').value = output?.root || currentRun?.project?.root || localFolder || '';
@@ -1349,6 +1377,28 @@ function buildConsensusTimeline(run) {
   return wrap;
 }
 
+// Classic runs: "Retry from {role}" is offered on completed steps once nothing is running or locked.
+const canRetryFrom = run => !['running', 'queued'].includes(run.state) && !run.steps[run.index]?.lock;
+
+function buildClassicRetryFrom(run, step, index) {
+  const retryDet = el('details');
+  retryDet.append(el('summary', t('classic.retryFrom', { role: roleLabel(step.role) })));
+  const row = el('div', null, 'buttons');
+  row.style.marginTop = '0.5rem';
+  const sel = createProviderSelect(step.provider);
+  sel.style.width = 'auto';
+  const btn = el('button', t('classic.startRetry'), 'small-btn');
+  btn.type = 'button';
+  btn.onclick = () => void mutate('/retry', {
+    index,
+    provider: sel.value,
+    model: sel.value === step.provider ? step.model : undefined,
+  }, true);
+  row.append(sel, btn);
+  retryDet.append(row);
+  return retryDet;
+}
+
 function buildClassicStepsView(run) {
   const wrap = el('div');
   const live = run.live ?? {};
@@ -1382,24 +1432,7 @@ function buildClassicStepsView(run) {
           heading: t('classic.saveHeading', { role: roleLabel(step.role) }),
         },
       });
-      if (!['running', 'queued'].includes(run.state) && !run.steps[run.index]?.lock) {
-        const retryDet = el('details');
-        retryDet.append(el('summary', t('classic.retryFrom', { role: roleLabel(step.role) })));
-        const row = el('div', null, 'buttons');
-        row.style.marginTop = '0.5rem';
-        const sel = createProviderSelect(step.provider);
-        sel.style.width = 'auto';
-        const btn = el('button', t('classic.startRetry'), 'small-btn');
-        btn.type = 'button';
-        btn.onclick = () => void mutate('/retry', {
-          index,
-          provider: sel.value,
-          model: sel.value === step.provider ? step.model : undefined,
-        }, true);
-        row.append(sel, btn);
-        retryDet.append(row);
-        card.append(retryDet);
-      }
+      if (canRetryFrom(run)) card.append(buildClassicRetryFrom(run, step, index));
       wrap.append(card);
     } else {
       const card = el('article', null, 'step-card');
@@ -1460,7 +1493,7 @@ function renderClarifyPanel(run) {
     delete panel.dataset.needsDecision;
     return;
   }
-  const sig = [run.id, run.state, clarify.state, clarify.awaiting, clarify.transcript.length, getLanguage(),
+  const sig = [run.id, run.state, clarify.state, clarify.awaiting, clarify.transcript.length, clarify.ready, clarify.limitReached, hashText(clarify.briefDraft), getLanguage(),
     JSON.stringify(run.pendingApprovals ?? []), JSON.stringify(clarify.denials ?? []), JSON.stringify(clarify.approvals ?? [])].join('|');
   if (panel.dataset.sig === sig) return;
   panel.dataset.sig = sig;
@@ -1474,7 +1507,6 @@ function renderClarifyPanel(run) {
 
   if (clarify.transcript.length) panel.append(buildClarifyTranscript(clarify));
 
-  const waitingForUser = run.state === 'waiting' && clarify.awaiting === 'user';
   if (clarify.state === 'running') {
     panel.append(buildLiveStreamBox('clarify', clarify.startedAt, run.live?.clarify));
   } else if (clarify.awaiting === 'agent' && clarify.message) {
@@ -1484,70 +1516,134 @@ function renderClarifyPanel(run) {
   markDecision(panel, run, clarify, 'clarify');
   const clarifyActions = clarify.awaiting === 'agent' ? buildItemActions(run, clarify, { key: 'clarify' }) : null;
   if (clarifyActions) panel.append(clarifyActions);
-  // After each re-render keep the newest content in view: the transcript list scrolls to its last
-  // message, and the page brings the live answer (or the latest agent turn) into view.
-  requestAnimationFrame(() => {
-    const turns = panel.querySelector('.clarify-turns');
-    if (turns) turns.scrollTop = turns.scrollHeight;
-    const focus = panel.querySelector('.live-box') ?? turns?.lastElementChild;
-    focus?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  });
+  scrollClarifyToLatest(panel);
+  buildClarifyControls(run, { container: panel });
+}
 
+// After a re-render keep the newest content in view: the transcript list scrolls to its last message and the live
+// answer (or latest agent turn) comes into view. Does nothing for a container that is detached or hidden; inside the
+// Flow drawer it scrolls the drawer, never the page.
+function scrollClarifyToLatest(container) {
+  requestAnimationFrame(() => {
+    if (!container.isConnected || container.closest('[hidden]')) return;
+    const turns = container.querySelector('.clarify-turns');
+    if (turns) turns.scrollTop = turns.scrollHeight;
+    const focus = container.querySelector('.live-box') ?? turns?.lastElementChild;
+    if (!focus) return;
+    const drawer = container.closest('.flow-panel');
+    if (!drawer) {
+      focus.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+    const over = focus.getBoundingClientRect().bottom - drawer.getBoundingClientRect().bottom;
+    if (over > 0) drawer.scrollTop += over + 8;
+  });
+}
+
+// Drafts the user is typing survive re-renders, language switches and List <-> Flow switches.
+const clarifyDrafts = new Map(); // `${runId}:answer` -> text; `${runId}:brief` -> { text, base } (base = hash of the server's briefDraft when editing began)
+
+/**
+ * The one owner of the Discuss stage's user controls (answer form, brief editor, Confirm, Skip), used by the List panel and
+ * the Flow drawer. Renders no header, transcript, live box, message or item actions (the callers do).
+ */
+function buildClarifyControls(run, { container }) {
+  const c = run.consensus;
+  const clarify = c?.clarify;
+  if (!clarify) return;
+  const waitingForUser = run.state === 'waiting' && clarify.awaiting === 'user' && c.stage === 'clarifying';
   const buttons = el('div', null, 'buttons');
   const skip = el('button', t('clarify.skip'));
   skip.type = 'button';
-  skip.onclick = () => void mutate('/clarify', { action: 'draft' });
+  skip.onclick = () => {
+    clarifyDrafts.delete(`${run.id}:answer`);
+    clarifyDrafts.delete(`${run.id}:brief`);
+    void mutate('/clarify', { action: 'draft' });
+  };
 
-  if (waitingForUser) {
-    const form = el('form', null, 'clarify-form');
-    if (!clarify.limitReached && !clarify.ready) {
-      const answer = el('textarea');
-      answer.rows = 4;
-      answer.required = true;
-      answer.maxLength = 16000;
-      answer.placeholder = t('clarify.answerPlaceholder');
-      const send = el('button', t('clarify.send'), 'primary');
-      send.type = 'submit';
-      buttons.append(send);
-      form.append(answer);
-      form.onsubmit = async event => {
-        event.preventDefault();
-        send.disabled = true;
-        const ok = await mutate('/clarify', { answer: answer.value });
-        if (!ok) send.disabled = false;
-      };
-    }
-    const brief = el('textarea');
-    brief.rows = 12;
-    brief.value = clarify.briefDraft || '';
-    brief.placeholder = t('clarify.briefPlaceholder');
-    const confirmBtn = el('button', t('clarify.confirm'), clarify.ready || clarify.limitReached ? 'primary' : '');
-    confirmBtn.type = 'button';
-    confirmBtn.onclick = async () => {
-      if (!brief.value.trim()) return report(new Error(t('err.briefRequired')));
-      confirmBtn.disabled = true;
-      const ok = await mutate('/clarify', { action: 'draft', brief: brief.value });
-      if (!ok) confirmBtn.disabled = false;
-    };
-    const showBrief = clarify.ready || clarify.limitReached;
-    const briefBox = el('details', null, 'clarify-brief');
-    briefBox.open = showBrief;
-    briefBox.append(
-      el('summary', clarify.ready
-        ? t('clarify.briefReady')
-        : clarify.limitReached
-          ? t('clarify.briefLimit')
-          : t('clarify.briefEdit')),
-      brief,
-      confirmBtn,
-    );
-    form.append(buttons, briefBox);
-    buttons.append(skip);
-    panel.append(form);
-  } else {
+  if (!waitingForUser) {
     if (['failed', 'cancelled', 'interrupted', 'held', 'waiting'].includes(run.state)) buttons.append(skip);
-    panel.append(buttons);
+    container.append(buttons);
+    return;
   }
+
+  const answerKey = `${run.id}:answer`;
+  const briefKey = `${run.id}:brief`;
+  const form = el('form', null, 'clarify-form');
+  if (!clarify.limitReached && !clarify.ready) {
+    const answer = el('textarea');
+    answer.rows = 4;
+    answer.required = true;
+    answer.maxLength = 16000;
+    answer.placeholder = t('clarify.answerPlaceholder');
+    answer.dataset.inputKey = 'clarify-answer';
+    answer.value = clarifyDrafts.get(answerKey) ?? '';
+    answer.addEventListener('input', () => clarifyDrafts.set(answerKey, answer.value));
+    const send = el('button', t('clarify.send'), 'primary');
+    send.type = 'submit';
+    buttons.append(send);
+    form.append(answer);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const text = answer.value;
+      send.disabled = true;
+      // Cleared before the call so the re-render the server's update triggers cannot bring the old text back;
+      // put back when the call fails so nothing typed is lost.
+      clarifyDrafts.delete(answerKey);
+      const ok = await mutate('/clarify', { answer: text });
+      if (ok) return;
+      clarifyDrafts.set(answerKey, text);
+      if (answer.isConnected && !answer.value) answer.value = text;
+      send.disabled = false;
+    };
+  }
+
+  // The brief editor: a draft the user edited stays; a newer server draft is offered, never forced over it.
+  const serverBrief = clarify.briefDraft || '';
+  const serverBase = hashText(serverBrief);
+  const draft = clarifyDrafts.get(briefKey);
+  const brief = el('textarea');
+  brief.rows = 12;
+  brief.value = draft ? draft.text : serverBrief;
+  brief.placeholder = t('clarify.briefPlaceholder');
+  brief.dataset.inputKey = 'clarify-brief';
+  brief.addEventListener('input', () => clarifyDrafts.set(briefKey, { text: brief.value, base: clarifyDrafts.get(briefKey)?.base ?? serverBase }));
+  const confirmBtn = el('button', t('clarify.confirm'), clarify.ready || clarify.limitReached ? 'primary' : '');
+  confirmBtn.type = 'button';
+  confirmBtn.onclick = async () => {
+    const text = brief.value;
+    if (!text.trim()) return report(new Error(t('err.briefRequired')));
+    confirmBtn.disabled = true;
+    const ok = await mutate('/clarify', { action: 'draft', brief: text });
+    if (ok) clarifyDrafts.delete(briefKey);
+    else confirmBtn.disabled = false;
+  };
+  const showBrief = clarify.ready || clarify.limitReached;
+  const briefBox = el('details', null, 'clarify-brief');
+  keepOpen(briefBox, `${run.id}:clarify-brief`, showBrief);
+  briefBox.append(
+    el('summary', clarify.ready
+      ? t('clarify.briefReady')
+      : clarify.limitReached
+        ? t('clarify.briefLimit')
+        : t('clarify.briefEdit')),
+  );
+  if (draft && draft.base !== serverBase) {
+    const newer = el('p', t('flow.clarify.newerBrief') + ' ', 'help');
+    const useNewer = el('button', t('flow.clarify.useNewer'), 'link-btn');
+    useNewer.type = 'button';
+    useNewer.onclick = () => {
+      brief.value = serverBrief;
+      clarifyDrafts.set(briefKey, { text: serverBrief, base: serverBase });
+      newer.remove();
+    };
+    newer.append(useNewer);
+    briefBox.append(newer);
+  }
+  briefBox.append(brief, confirmBtn);
+  form.append(buttons, briefBox);
+  buttons.append(skip);
+  container.append(form);
 }
 
 
@@ -1779,7 +1875,7 @@ function renderDecisionNotice(run) {
   $('decision-text').textContent = text;
   $('decision-go').hidden = !count;
   $('decision-retry').hidden = !needsRunRetry;
-  $('decision-retry').onclick = () => void mutate('/resume');
+  $('decision-retry').onclick = () => void retryRun();
   $('decision-go').onclick = () => void goToDecision();
 }
 
@@ -1794,6 +1890,7 @@ function flash(target) {
 async function goToDecision() {
   const run = currentRun;
   if (!run) return;
+  if (flowActive && flowView?.goToDecision()) return;
   const wantedTab = run.mode === 'consensus' ? 'timeline' : 'steps';
   if (activeTab !== wantedTab) {
     activeTab = wantedTab;
@@ -1825,6 +1922,643 @@ function findPausedConsensusItems(run) {
   return [];
 }
 
+// ---- Flow view: details adapter and routing ----------------------------------------------------------
+const runViewKey = 'command-center.run-view';
+let knownRunIds = new Set();
+let flowView = null;
+let flowActive = false;
+let runView = (() => {
+  try {
+    // Flow is the default view (owner decision 2026-12-08); List stays one click away and is remembered.
+    return localStorage.getItem(runViewKey) === 'list' ? 'list' : 'flow';
+  } catch {
+    return 'flow';
+  }
+})();
+
+// Puts the export form back where the List view expects it (and hides it).
+function placeExportForm() {
+  const modal = $('export-modal');
+  if (modal.parentElement !== $('detail')) $('detail').insertBefore(modal, $('tab-content'));
+}
+
+function syncViewToggle() {
+  for (const [id, view] of [['view-list', 'list'], ['view-flow', 'flow']]) $(id).setAttribute('aria-pressed', String(runView === view));
+}
+
+function setRunView(view, { persist = true } = {}) {
+  runView = view;
+  if (persist) {
+    try {
+      localStorage.setItem(runViewKey, view);
+    } catch { /* storage unavailable: the choice lasts for this page only */ }
+  }
+  syncViewToggle();
+  if (currentRun) renderRun(currentRun);
+}
+
+const fullscreenKey = 'command-center.flow-fullscreen';
+let flowFullscreen = (() => {
+  try {
+    return localStorage.getItem(fullscreenKey) === '1';
+  } catch {
+    return false;
+  }
+})();
+
+// One media query owns the wide/narrow decision (FLOW_NARROW_PX mirrors the styles.css breakpoints).
+const narrowMq = window.matchMedia(`(max-width: ${FLOW_NARROW_PX}px)`);
+
+// Full screen is a body class (not the browser Fullscreen API); it only applies in Flow mode on wide screens.
+function applyFlowFullscreen() {
+  const effective = flowFullscreen && flowActive && !narrowMq.matches;
+  document.body.classList.toggle('flow-fullscreen', effective);
+  flowView?.setFullscreen(effective);
+}
+
+function setFlowFullscreen(on) {
+  flowFullscreen = on;
+  try {
+    localStorage.setItem(fullscreenKey, on ? '1' : '0');
+  } catch { /* storage unavailable: the choice lasts for this page only */ }
+  applyFlowFullscreen();
+}
+
+$('flow-exit-fullscreen').onclick = () => setFlowFullscreen(false);
+// Full screen is suspended while the screen is narrow and comes back (from the stored preference) when it widens.
+narrowMq.addEventListener('change', () => { if (flowActive) applyFlowFullscreen(); });
+// Title bar: Stop mirrors #stop (same handler, same visibility); List leaves full screen first. Delete is not mirrored on purpose.
+$('flow-stop').onclick = () => $('stop').click();
+$('flow-list').onclick = () => {
+  setFlowFullscreen(false);
+  setRunView('list');
+};
+
+// The single Escape coordinator: one press closes exactly one surface (see escapeTarget in flow-viewport.js).
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!flowActive) return;
+  const target = event.target;
+  const exportForm = $('export-modal');
+  const action = escapeTarget({
+    dialogOpen: Boolean(document.querySelector('dialog[open]')),
+    exportOpen: !exportForm.hidden,
+    targetInExport: Boolean(target?.closest?.('#export-modal')),
+    panelOpen: Boolean(flowView?.isPanelOpen()),
+    fullscreen: document.body.classList.contains('flow-fullscreen'),
+    targetEditable: Boolean(target?.matches?.('input, textarea, select, [contenteditable]')),
+  });
+  if (action === 'none') return;
+  event.preventDefault();
+  if (action === 'export') $('export-cancel').click();
+  else if (action === 'panel') flowView.closePanel();
+  else setFlowFullscreen(false);
+});
+
+function setFlowChrome(on) {
+  $('flow-root').hidden = !on;
+  document.querySelector('.workspace').classList.toggle('flow-active', on);
+  $('detail-tabs').hidden = on;
+  $('tab-content').hidden = on;
+  applyFlowFullscreen();
+  if (on) {
+    $('detail-tabs').replaceChildren();
+    $('tab-content').replaceChildren();
+  }
+}
+
+function leaveFlow() {
+  if (!flowActive) return;
+  flowActive = false;
+  flowView?.release();
+  placeExportForm();
+  $('export-modal').hidden = true;
+  setFlowChrome(false);
+}
+
+function renderFlow(run) {
+  try {
+    if (!flowView) {
+      flowView = createFlowView({
+        root: $('flow-root'),
+        renderDetails: renderFlowDetails,
+        providerName: id => names[id],
+        modelCatalog: id => capabilities.find(c => c.provider === id)?.models ?? [],
+        formatDuration,
+        stateLabel,
+        onFullscreenToggle: () => setFlowFullscreen(!document.body.classList.contains('flow-fullscreen')),
+        onRetryRun: () => retryRun(),
+        getContext: () => ({ totalRoundsCeiling: appLimits.totalRoundsCeiling }),
+        onPanelChange: ({ open, host }) => {
+          if (open || !host.contains($('export-modal'))) return;
+          $('export-modal').hidden = true;
+          placeExportForm();
+        },
+      });
+    }
+    if (!flowActive) {
+      flowActive = true;
+      setFlowChrome(true);
+    }
+    $('flow-titlebar-title').textContent = run.title;
+    $('flow-titlebar-badge').textContent = $('run-badge').textContent;
+    $('flow-titlebar-badge').className = $('run-badge').className;
+    applyFlowFullscreen();
+    flowView.update(run);
+    return true;
+  } catch (error) {
+    console.error(error);
+    flowActive = true; // so leaveFlow() releases whatever was drawn
+    leaveFlow();
+    runView = 'list';
+    syncViewToggle();
+    notice(t('flow.err.fallback'));
+    return false;
+  }
+}
+
+function flowStatePill(state) {
+  const cls = state === 'completed' ? 'pill-lime' : state === 'running' ? 'pill-live' : ['waiting', 'held'].includes(state) ? 'pill-amber' : ['failed', 'cancelled', 'interrupted'].includes(state) ? 'pill-warn' : '';
+  return el('span', stateLabel(state), `pill ${cls}`.trim());
+}
+
+function buildClarifyHistory(run, container) {
+  const c = run.consensus;
+  const clarify = c?.clarify;
+  if (!clarify) return;
+  if (clarify.skipped) container.append(el('p', t('flow.clarify.skipped'), 'help'));
+  if (clarify.transcript?.length) container.append(buildClarifyTranscript(clarify));
+  else if (!clarify.skipped) container.append(el('p', t('flow.clarify.empty'), 'help'));
+  if (clarify.state === 'running') container.append(buildLiveStreamBox('clarify', clarify.startedAt, run.live?.clarify));
+  if (c.brief) {
+    container.append(buildDocumentViewer({
+      key: `${run.id}:brief`,
+      kind: 'brief',
+      title: t('brief.title'),
+      subtitle: `sha256:${c.brief.hash.slice(0, 10)}`,
+      text: c.brief.text,
+      filename: 'requirements-brief.md',
+    }));
+  }
+  scrollClarifyToLatest(container);
+}
+
+function planViewer(run, plan) {
+  const c = run.consensus;
+  return buildDocumentViewer({
+    key: `${run.id}:plan:${plan.version}`,
+    kind: 'plan',
+    title: c.settledPlan?.version === plan.version ? t('plan.finalTitle', { version: plan.version }) : t('plan.draftTitle', { version: plan.version }),
+    subtitle: `sha256:${plan.hash.slice(0, 10)}`,
+    text: plan.text,
+    filename: `settled-plan-v${plan.version}.md`,
+    exportSpec: { kind: 'plan-version', version: plan.version, defaultFile: 'settled-plan.md', heading: t('plan.saveHeading', { version: plan.version }) },
+  });
+}
+
+function quickLinks(run, flow) {
+  const c = run.consensus;
+  const row = el('div', null, 'buttons flow-quick-links');
+  const add = (label, view) => {
+    const button = el('button', label, 'small-btn');
+    button.type = 'button';
+    button.onclick = () => flow.openDoc(view);
+    row.append(button);
+  };
+  if (run.mode === 'consensus' && c) {
+    if (c.plans?.length) add(t('flow.doc.plan', { version: c.settledPlan?.version ?? c.plans.at(-1).version }), `doc:plan:${c.settledPlan?.version ?? c.plans.at(-1).version}`);
+    if (c.brief) add(t('flow.doc.brief'), 'doc:brief');
+    add(t('flow.doc.report'), 'doc:report');
+  }
+  if (collectComparableDocs(run).length >= 2) add(t('flow.doc.diff'), 'doc:diff');
+  return row;
+}
+
+function renderOverview(run, section, host) {
+  if (section === 'header') {
+    const [badgeText, badgeClass] = runBadgeInfo(run);
+    const row = el('div', null, 'aside-title');
+    row.append(el('strong', run.title), el('span', badgeText, `pill ${badgeClass}`));
+    host.append(row, el('p', $('run-status').textContent, 'help'));
+    return;
+  }
+  if (section !== 'body') return;
+  host.append(el('p', t('run.calls', { used: run.callsUsed ?? 0, budget: run.maxModelCalls ? run.maxModelCalls : t('run.noBudget') }), 'help'));
+  if (run.mode === 'consensus' && run.consensus?.errorMessage) host.append(el('p', run.consensus.errorMessage, 'help translate-error'));
+  host.append(quickLinks(run, flowView));
+  host.append(el('p', t('flow.overview.hint'), 'help'));
+}
+
+function renderDocView(run, view, section, host) {
+  if (section !== 'body') return;
+  const c = run.consensus;
+  const back = el('button', t('flow.doc.back'), 'link-btn');
+  back.type = 'button';
+  back.onclick = () => flowView.openOverview();
+  host.append(back);
+  if (view.startsWith('doc:plan:') && c?.plans?.length) {
+    const version = Number(view.slice('doc:plan:'.length));
+    const plan = c.plans.find(p => p.version === version) ?? c.plans.at(-1);
+    if (c.plans.length > 1) {
+      const select = el('select');
+      select.setAttribute('aria-label', t('flow.doc.pickVersion'));
+      for (const p of c.plans) {
+        const option = el('option', `v${p.version}${c.settledPlan?.version === p.version ? ` (${t('plan.settled')})` : ''} · ${p.source}`);
+        option.value = String(p.version);
+        select.append(option);
+      }
+      select.value = String(plan.version);
+      select.onchange = () => flowView.openDoc(`doc:plan:${select.value}`);
+      host.append(select);
+    }
+    host.append(planViewer(run, plan));
+  } else if (view === 'doc:brief' && c?.brief) {
+    host.append(buildDocumentViewer({ key: `${run.id}:brief`, kind: 'brief', title: t('brief.title'), subtitle: `sha256:${c.brief.hash.slice(0, 10)}`, text: c.brief.text, filename: 'requirements-brief.md' }));
+  } else if (view === 'doc:report' && c) {
+    host.append(buildDocumentViewer({
+      key: `${run.id}:report`,
+      kind: 'report',
+      translatable: Boolean(c.report),
+      title: t('report.title'),
+      subtitle: tn('report.peers', c.reviewers.length),
+      text: c.report || t('report.pending'),
+      filename: 'consensus-findings-report.md',
+      exportSpec: { kind: 'consensus-report', defaultFile: 'consensus-findings-report.md', heading: t('report.saveHeading') },
+    }));
+  } else if (view === 'doc:diff') {
+    host.append(buildDiffPanel(run));
+  }
+}
+
+function renderTaskBody(run, host) {
+  const c = run.consensus;
+  const section = (label, value) => {
+    if (!value) return;
+    host.append(el('h3', label, 'flow-subhead'), el('pre', value, 'doc'));
+  };
+  section(t('flow.task.prompt'), run.prompt);
+  section(t('flow.task.context'), run.context);
+  const projects = run.projects?.length ? run.projects : run.project ? [run.project] : [];
+  if (projects.length) {
+    host.append(el('h3', t('flow.task.folders'), 'flow-subhead'));
+    const list = el('ul', null, 'denials');
+    for (const project of projects) {
+      const access = project.accessMode === 'live-readonly' ? t('folder.liveLabel') : tn('folder.refFiles', project.refs?.length ?? 0);
+      list.append(el('li', `${project.root} (${access})`));
+    }
+    host.append(list);
+  }
+  const facts = [];
+  if (c) {
+    facts.push(t('flow.task.author', { name: names[c.author?.provider] ?? c.author?.provider ?? '' }));
+    facts.push(t('flow.task.reviewers', { list: (c.reviewers ?? []).map(r => r.label ?? names[r.provider] ?? r.provider).join(', ') }));
+    facts.push(t('flow.task.rounds', { max: c.maxRounds ?? '' }));
+  }
+  facts.push(t('run.calls', { used: run.callsUsed ?? 0, budget: run.maxModelCalls ? run.maxModelCalls : t('run.noBudget') }));
+  if (run.toolRestrictions === false) facts.push(t('tr.badge'));
+  for (const fact of facts) host.append(el('p', fact, 'help'));
+  if (run.retryOf) {
+    const row = el('div', null, 'buttons');
+    row.append(el('span', t('flow.task.parent'), 'help'));
+    const open = el('button', t('flow.task.openParent'), 'small-btn');
+    open.type = 'button';
+    if (!knownRunIds.has(run.retryOf)) {
+      open.disabled = true;
+      row.append(open, el('span', t('flow.task.parentDeleted'), 'help'));
+    } else {
+      open.onclick = async () => {
+        try {
+          await api('/runs/' + run.retryOf);
+          show(run.retryOf);
+        } catch (error) {
+          notice(t('flow.task.parentFailed', { message: error.message }));
+        }
+      };
+      row.append(open);
+    }
+    host.append(row);
+  }
+}
+
+const outcomeSummaryKeys = {
+  pending: tk('flow.outcome.summary.pending'),
+  settled: tk('flow.outcome.summary.settled'),
+  unsettled: tk('flow.outcome.summary.unsettled'),
+  budget: tk('flow.outcome.summary.budget'),
+  accepted: tk('flow.outcome.summary.accepted'),
+  'run-failed': tk('flow.outcome.summary.runFailed'),
+};
+
+// Run-level actions shared by the List banners (by id) and the Flow outcome panel (by data-action).
+function addRound() {
+  return mutate('/resume', { extraRounds: 1 });
+}
+function acceptFinal() {
+  return mutate('/finalize');
+}
+function continueBudget(extraCalls) {
+  return mutate('/resume', { extraCalls: Number(extraCalls) || 0 });
+}
+function acceptBudget() {
+  return mutate('/finalize');
+}
+function retryRun() {
+  return mutate('/resume');
+}
+
+const outcomeDrafts = new Map(); // `${runId}:budget-extra` -> the extra-calls text being typed
+
+// A Flow outcome button: no DOM id (the List banners own the ids), disabled while its request is in flight.
+function outcomeButton(label, action, handler, { primary = false, disabled = false } = {}) {
+  const button = el('button', label, primary ? 'primary' : '');
+  button.type = 'button';
+  button.dataset.action = action;
+  button.disabled = disabled;
+  button.onclick = async () => {
+    button.disabled = true;
+    const ok = await handler();
+    if (ok === false) button.disabled = disabled;
+  };
+  return button;
+}
+
+function buildOutcomeControls(run, node, host) {
+  const c = run.consensus;
+  const box = el('div', null, 'item-actions flow-outcome-actions');
+  if (run.mode !== 'consensus' || !c) {
+    if (node.variant === 'run-failed') box.append(el('p', t('flow.outcome.stateOnly', { state: stateLabel(run.state) }), 'help'));
+  } else if (node.variant === 'unsettled') {
+    const atCeiling = (c.maxRounds ?? 0) + 1 > appLimits.totalRoundsCeiling;
+    const row = el('div', null, 'buttons');
+    row.append(
+      outcomeButton(t('unsettled.addRound'), 'add-round', addRound, { primary: true, disabled: atCeiling }),
+      outcomeButton(t('unsettled.finalize'), 'accept-final', acceptFinal),
+    );
+    box.append(row);
+    if (atCeiling) box.append(el('p', t('flow.outcome.roundsCeiling'), 'help'));
+  } else if (node.variant === 'budget') {
+    const draftKey = `${run.id}:budget-extra`;
+    const row = el('div', null, 'buttons');
+    const input = el('input', null, 'budget-raise-input');
+    input.type = 'number';
+    input.min = '1';
+    input.max = '500';
+    input.step = '1';
+    input.inputMode = 'numeric';
+    input.dataset.inputKey = 'budget-extra';
+    input.setAttribute('aria-label', t('budget.raiseBy'));
+    input.value = outcomeDrafts.get(draftKey) ?? '10';
+    input.addEventListener('input', () => outcomeDrafts.set(draftKey, input.value));
+    const hasPlan = Boolean(c.plans?.length);
+    row.append(
+      el('span', t('budget.raiseBy'), 'help'),
+      input,
+      outcomeButton(t('budget.continue'), 'budget-continue', () => continueBudget(input.value), { primary: true }),
+      outcomeButton(t('unsettled.finalize'), 'budget-accept', acceptBudget, { disabled: !hasPlan }),
+    );
+    box.append(row);
+    if (!hasPlan) box.append(el('p', t('budget.noPlan').trim(), 'help'));
+  } else if (node.variant === 'run-failed') {
+    const row = el('div', null, 'buttons');
+    row.append(outcomeButton(t('actions.resume'), 'retry-run', retryRun, { primary: true }));
+    box.append(row);
+  }
+  if (box.childNodes.length) host.append(box);
+}
+
+function renderOutcome(run, node, section, host) {
+  const c = run.consensus;
+  if (section === 'header') {
+    const row = el('div', null, 'aside-title');
+    row.append(el('strong', run.mode === 'consensus' ? t(outcomeSummaryKeys[node.variant] ?? outcomeSummaryKeys.pending) : t(node.titleKey)));
+    host.append(row);
+    return;
+  }
+  if (section === 'actions') return buildOutcomeControls(run, node, host);
+  if (section !== 'body') return;
+  if (node.variant === 'run-failed') host.append(el('p', c?.errorMessage || t('decide.runPaused', { state: stateLabel(run.state) }), 'help translate-error'));
+  if (node.variant === 'budget') {
+    const pause = c?.budgetPause ?? {};
+    host.append(el('p', t('budget.title', { used: run.callsUsed ?? 0, max: run.maxModelCalls }), 'help'));
+    host.append(el('p', t('budget.desc', { needs: tn('budget.calls', pause.needed ?? 1), extra: c?.plans?.length ? '' : t('budget.noPlan') }), 'help'));
+  }
+  if (node.variant === 'unsettled') host.append(el('p', t('unsettled.desc'), 'help'));
+  if (run.mode === 'consensus' && c) {
+    const unresolved = el('section', null, 'unresolved-panel flow-unresolved');
+    if (renderUnresolvedInto(unresolved, run)) host.append(unresolved);
+  }
+  if (c?.settledPlan) host.append(planViewer(run, c.settledPlan));
+  const links = quickLinks(run, flowView);
+  if (links.childNodes.length) host.append(links);
+}
+
+// The adapter the flow view calls once per panel section: it reuses the existing builders unchanged.
+function renderFlowDetails(view, run, host) {
+  const { node, section } = view;
+  const id = view.id;
+  if (id === 'overview') return renderOverview(run, section, host);
+  if (id.startsWith('doc:')) return renderDocView(run, id, section, host);
+  if (!node) return;
+  const c = run.consensus;
+  const kind = node.kind;
+
+  if (kind === 'task') {
+    if (section === 'header') {
+      const row = el('div', null, 'aside-title');
+      row.append(el('strong', run.mode === 'consensus' ? t('run.eyebrow.consensus') : $('detail-eyebrow').textContent));
+      if (run.toolRestrictions === false) row.append(el('span', t('tr.badge'), 'pill pill-warn'));
+      host.append(row);
+    } else if (section === 'body') renderTaskBody(run, host);
+    return;
+  }
+  if (kind === 'brief') {
+    if (section === 'body' && c?.brief) {
+      host.append(buildDocumentViewer({ key: `${run.id}:brief`, kind: 'brief', title: t('brief.title'), subtitle: `sha256:${c.brief.hash.slice(0, 10)}`, text: c.brief.text, filename: 'requirements-brief.md' }));
+    }
+    return;
+  }
+  if (kind === 'source') {
+    if (section !== 'body') return;
+    const src = id === 'input' ? c?.plans?.[0] : run.source;
+    const text = id === 'input' ? src?.text : (src?.text ?? src?.snapshotText);
+    if (text) {
+      host.append(buildDocumentViewer({
+        key: `${run.id}:${id === 'input' ? 'input' : 'source'}`,
+        kind: 'source',
+        title: id === 'input' ? t('tl.input', { source: src.source }) : t('classic.source', { name: src.name || src.file || t('classic.input') }),
+        subtitle: `sha256:${String(src.hash ?? '').slice(0, 10)}`,
+        text,
+        filename: ((id === 'input' ? 'input-plan' : (src.name || 'source.md')).replace(/\.(?:md|markdown|txt)$/i, '')) + '.md',
+      }));
+    }
+    return;
+  }
+  if (kind === 'outcome') return renderOutcome(run, node, section, host);
+
+  // Items below: clarify, draft, review, revision, classic step.
+  const item = flowItemOf(run, node);
+  if (!item) return;
+  const roundMatch = /^round-(\d+)-(.+)$/.exec(node.id);
+  const round = roundMatch ? Number(roundMatch[1]) : null;
+  const classicIndex = kind === 'step' ? Number(node.id.slice('step-'.length)) : undefined;
+
+  if (section === 'header') {
+    const row = el('div', null, 'aside-title');
+    const clarifyReady = kind === 'clarify' && item.ready === true;
+    row.append(buildModelHeading(item, run.live?.[node.itemKey], node.state === 'running' ? node.itemKey : null), clarifyReady ? el('span', t('state.ready'), 'pill pill-lime') : flowStatePill(node.state));
+    if (node.badge && kind === 'review') row.append(el('span', t(node.badge.key, node.badge.params ?? undefined), `pill ${node.tone === 'ok' ? 'pill-lime' : 'pill-amber'}`));
+    host.append(row);
+    if (kind === 'clarify') host.append(el('p', t('clarify.title', { turn: item.agentTurns ?? 0, max: item.maxTurns ?? 0 }), 'help'));
+    if (item.message) host.append(el('p', item.message, 'help'));
+    const telem = formatTelemetry(item.telemetry);
+    if (telem) host.append(el('p', telem, 'telemetry-line'));
+    return;
+  }
+
+  if (section === 'actions') {
+    if (kind === 'clarify') {
+      const actions = item.awaiting === 'agent' ? buildItemActions(run, item, { key: 'clarify' }) : null;
+      if (actions) host.append(actions);
+      buildClarifyControls(run, { container: host });
+      return;
+    }
+    if (kind === 'step') {
+      if (classicIndex === run.index) {
+        const actions = buildItemActions(run, item, { key: node.itemKey, index: classicIndex });
+        if (actions) host.append(actions);
+      }
+      if (item.artifact?.text && canRetryFrom(run)) host.append(buildClassicRetryFrom(run, item, classicIndex));
+      return;
+    }
+    const actions = buildItemActions(run, item, { key: node.itemKey, slotId: kind === 'review' ? item.slotId : '' });
+    if (actions) host.append(actions);
+    return;
+  }
+
+  // body
+  if (kind === 'clarify') return buildClarifyHistory(run, host);
+  const live = run.live?.[node.itemKey];
+  if (item.state === 'running') {
+    host.append(buildLiveStreamBox(node.itemKey, item.startedAt, live));
+    return;
+  }
+  if (kind === 'step') {
+    if (item.artifact?.text) {
+      host.append(buildDocumentViewer({
+        key: `${run.id}:step:${classicIndex}`,
+        kind: 'step',
+        title: `${roleLabel(item.role)} · ${names[item.provider] ?? item.provider}`,
+        subtitle: formatTelemetry(item.telemetry) || stateLabel(item.state),
+        text: item.artifact.text,
+        filename: `${String(item.role ?? 'step').toLowerCase()}.md`,
+        exportSpec: { kind: 'step', index: classicIndex, defaultFile: `${String(item.role ?? 'step').toLowerCase()}.md`, heading: t('classic.saveHeading', { role: roleLabel(item.role) }) },
+      }));
+    } else if (item.candidate) host.append(el('pre', item.candidate, 'doc'));
+    else host.append(el('p', t('flow.item.noOutput'), 'help'));
+    return;
+  }
+  if (kind === 'plan') {
+    if (item.artifact?.text) host.append(planViewer(run, c.plans?.[0] ?? { version: 1, text: item.artifact.text, hash: item.artifact.hash }));
+    else if (item.candidate) host.append(buildTranslatableMd({ key: `${run.id}:draft:candidate:my`, kind: 'plan', text: item.candidate }));
+    else host.append(el('p', t('flow.item.noOutput'), 'help'));
+    return;
+  }
+  if (kind === 'review') {
+    if (item.summary) host.append(el('p', item.summary, 'help'));
+    const text = item.artifact?.text ?? item.candidate;
+    if (text) {
+      if (item.candidate && !item.artifact) host.append(el('p', t('tl.inspectHeld'), 'help'));
+      host.append(buildTranslatableMd({ key: `${run.id}:r${round}:${item.slotId}:my`, kind: 'review', text }));
+    } else host.append(el('p', t('flow.item.noOutput'), 'help'));
+    return;
+  }
+  if (kind === 'revision') {
+    const target = c.plans?.find(p => p.version === item.targetVersion);
+    if (target) host.append(planViewer(run, target));
+    else if (item.candidate) host.append(buildTranslatableMd({ key: `${run.id}:r${round}:candidate:my`, kind: 'plan', text: item.candidate }));
+    if (item.resolutionNotes) {
+      host.append(el('h3', t('flow.item.notes'), 'flow-subhead'));
+      host.append(buildTranslatableMd({ key: `${run.id}:r${round}:notes:my`, kind: 'notes', text: item.resolutionNotes }));
+    }
+    if (!target && !item.candidate && !item.resolutionNotes) host.append(el('p', t('flow.item.noOutput'), 'help'));
+  }
+}
+
+// "Provider · Model" for a node or panel header: the chosen model, else the one the provider served (telemetry, then the
+// live stream), else "CLI default". `provider` and `model` are the two display parts; `text` is the full line.
+function itemModelParts(item, live) {
+  const provider = names[item.provider] ?? item.provider ?? '';
+  if (!item.provider || item.provider === 'manual') return { provider, model: '', text: provider, info: null };
+  const info = modelDisplay({
+    chosen: item.model, served: item.telemetry?.model, live: live?.model, models: capabilities.find(c => c.provider === item.provider)?.models,
+  });
+  const model = info.label || t('flow.model.cliDefault');
+  return { provider, model, text: `${provider} · ${model}`, info };
+}
+
+// Details panel header title: provider and model on one line, the full text in the tooltip.
+function buildModelHeading(item, live, streamKey) {
+  const parts = itemModelParts(item, live);
+  const heading = el('strong', parts.provider);
+  heading.title = parts.text;
+  if (parts.model) {
+    const model = el('span', parts.model, 'flow-model');
+    if (streamKey && parts.info && parts.info.source !== 'chosen') {
+      model.dataset.streamModel = streamKey;
+      model.dataset.provider = item.provider;
+    }
+    heading.append(' · ', model);
+  }
+  return heading;
+}
+
+function flowItemOf(run, node) {
+  let value = run;
+  for (const part of node.ref?.path ?? []) value = value?.[part];
+  return value;
+}
+
+// The List view's banners and panels above the tabs. They are rebuilt on every render while the List view is shown.
+function renderListContainers(run) {
+  // Unsettled max-rounds banner
+  $('unsettled-banner').hidden = !(run.mode === 'consensus' && run.state === 'unsettled');
+  if (run.mode === 'consensus' && run.state === 'unsettled') {
+    const lastRound = run.consensus.rounds.at(-1);
+    const holdouts = (lastRound?.reviews ?? []).filter(r => !r.settled).map(r => r.label);
+    $('unsettled-title').textContent = t('unsettled.title', { rounds: run.consensus.maxRounds, who: holdouts.join(', ') || t('unsettled.whoFallback') });
+  }
+  const budgetPaused = run.mode === 'consensus' && run.state === 'budget-reached';
+  $('budget-banner').hidden = !budgetPaused;
+  if (budgetPaused) {
+    const pause = run.consensus.budgetPause ?? {};
+    $('budget-title').textContent = t('budget.title', { used: run.callsUsed ?? 0, max: run.maxModelCalls });
+    $('budget-desc').textContent = t('budget.desc', {
+      needs: tn('budget.calls', pause.needed ?? 1),
+      extra: run.consensus.plans?.length ? '' : t('budget.noPlan'),
+    });
+    $('budget-accept-btn').disabled = !run.consensus.plans?.length;
+  }
+  renderUnresolved(run);
+  renderWorkingBar(run);
+  renderDecisionNotice(run);
+  renderClarifyPanel(run);
+}
+
+// Flow mode: hide and empty the List containers and clear their render caches so returning to List rebuilds them.
+function retireListContainers() {
+  for (const id of ['unsettled-banner', 'budget-banner', 'decision-notice']) $(id).hidden = true;
+  const clarify = $('clarify-panel');
+  clarify.hidden = true;
+  clarify.replaceChildren();
+  delete clarify.dataset.sig;
+  delete clarify.dataset.needsDecision;
+  const unresolved = $('unresolved-panel');
+  unresolved.hidden = true;
+  unresolved.replaceChildren();
+  delete unresolved.dataset.key;
+  clearWorkingBar();
+}
+
 function renderRun(run) {
   const prevId = currentRun?.id;
   const prevState = currentRun?.state;
@@ -1835,6 +2569,8 @@ function renderRun(run) {
     selectedPlanVersion = null;
     diffSelection = { left: 0, right: -1 };
     $('export-modal').hidden = true;
+    placeExportForm();
+    streamBuffer.clear();
   }
 
   $('run-title').textContent = run.title;
@@ -1882,31 +2618,15 @@ function renderRun(run) {
   const activeRunning = ['running', 'waiting', 'held', 'queued'].includes(run.state);
   $('stop').hidden = !activeRunning && !hasOwnedInterrupted;
   $('delete-run').hidden = ['running', 'queued'].includes(run.state) || hasOwnedInterrupted;
+  $('flow-stop').hidden = $('stop').hidden;
 
-  // Unsettled max-rounds banner
-  $('unsettled-banner').hidden = !(run.mode === 'consensus' && run.state === 'unsettled');
-  if (run.mode === 'consensus' && run.state === 'unsettled') {
-    const lastRound = run.consensus.rounds.at(-1);
-    const holdouts = (lastRound?.reviews ?? []).filter(r => !r.settled).map(r => r.label);
-    $('unsettled-title').textContent = t('unsettled.title', { rounds: run.consensus.maxRounds, who: holdouts.join(', ') || t('unsettled.whoFallback') });
+  if (runView === 'flow') {
+    // Flow shows all of this inside the map (status row, clarify and outcome panels); the List containers are retired.
+    retireListContainers();
+    if (renderFlow(run)) return;
   }
-  const budgetPaused = run.mode === 'consensus' && run.state === 'budget-reached';
-  $('budget-banner').hidden = !budgetPaused;
-  if (budgetPaused) {
-    const pause = run.consensus.budgetPause ?? {};
-    $('budget-title').textContent = t('budget.title', { used: run.callsUsed ?? 0, max: run.maxModelCalls });
-    $('budget-desc').textContent = t('budget.desc', {
-      needs: tn('budget.calls', pause.needed ?? 1),
-      extra: run.consensus.plans?.length ? '' : t('budget.noPlan'),
-    });
-    $('budget-accept-btn').disabled = !run.consensus.plans?.length;
-  }
-  renderUnresolved(run);
-  renderWorkingBar(run);
-
-  renderDecisionNotice(run);
-
-  renderClarifyPanel(run);
+  renderListContainers(run);
+  leaveFlow();
 
   // Tabs
   const tabsEl = $('detail-tabs');
@@ -2074,6 +2794,7 @@ async function refresh() {
   const [history, run] = await Promise.all([api('/runs'), id ? api('/runs/' + id) : null]);
   if (next !== generation || currentId !== id) return;
   updateBusyIndicator(history);
+  knownRunIds = new Set(history.map(entry => entry.id));
 
   $('history').replaceChildren(
     ...history.map(entry => {
@@ -2100,7 +2821,10 @@ async function refresh() {
 function show(id) {
   $('settings-view').hidden = true;
   currentId = id;
-  if (!id) currentRun = null;
+  if (!id) {
+    currentRun = null;
+    leaveFlow(); // New Run, the brand link and Delete must not leave .flow-active or full screen behind
+  }
   $('composer').hidden = Boolean(id);
   $('detail').hidden = !id;
   notice();
@@ -2162,8 +2886,7 @@ function refreshLanguageUi() {
     button.setAttribute('aria-pressed', String(button.dataset.lang === getLanguage()));
   }
   if (!uiReady) return;
-  // The clarify answer/brief boxes are rebuilt below; keep whatever the user was typing.
-  const drafts = [...$('clarify-panel').querySelectorAll('textarea')].map(box => box.value);
+  // Typed clarify answers and briefs live in clarifyDrafts, so the re-render below restores them.
   relabelProviders();
   applyDefaultLabels();
   applyComposerMode(); // start button, estimate and summaries
@@ -2175,11 +2898,7 @@ function refreshLanguageUi() {
   $('working-bar').dataset.key = '';
   $('unresolved-panel').dataset.key = '';
   delete $('clarify-panel').dataset.sig;
-  void refresh().then(() => {
-    [...$('clarify-panel').querySelectorAll('textarea')].forEach((box, index) => {
-      if (drafts[index]) box.value = drafts[index];
-    });
-  }).catch(report);
+  void refresh().catch(report);
 }
 onLanguageChange(refreshLanguageUi);
 for (const button of document.querySelectorAll('.lang-btn')) {
@@ -2196,6 +2915,7 @@ const settingsView = createSettingsView({
 $('open-settings').onclick = async () => {
   currentId = null;
   currentRun = null;
+  leaveFlow();
   $('composer').hidden = true;
   $('detail').hidden = true;
   $('settings-view').hidden = false;
@@ -2211,10 +2931,10 @@ $('create').addEventListener('input', () => updateEstimate());
 $('create').addEventListener('change', () => updateEstimate());
 
 $('stop').onclick = () => void mutate('/stop');
-$('add-round-btn').onclick = () => void mutate('/resume', { extraRounds: 1 });
-$('finalize-btn').onclick = () => void mutate('/finalize');
-$('budget-accept-btn').onclick = () => void mutate('/finalize');
-$('budget-continue-btn').onclick = () => void mutate('/resume', { extraCalls: Number($('budget-raise').value) || 0 });
+$('add-round-btn').onclick = () => void addRound();
+$('finalize-btn').onclick = () => void acceptFinal();
+$('budget-accept-btn').onclick = () => void acceptBudget();
+$('budget-continue-btn').onclick = () => void continueBudget($('budget-raise').value);
 $('delete-run').onclick = async () => {
   if (!currentId || !confirm(t('confirm.deleteRun'))) return;
   const deletingId = currentId;
@@ -2226,7 +2946,16 @@ $('delete-run').onclick = async () => {
   }
 };
 
-$('export-cancel').onclick = () => { $('export-modal').hidden = true; };
+$('view-list').onclick = () => setRunView('list');
+$('view-flow').onclick = () => setRunView('flow');
+syncViewToggle();
+
+$('export-cancel').onclick = () => {
+  $('export-modal').hidden = true;
+  if (!flowActive) return;
+  placeExportForm();
+  if (exportOpener?.isConnected) exportOpener.focus();
+};
 $('output-subfolder').onclick = () => {
   if (!localFolder) { notice(t('output.needFolder')); return; }
   const name = prompt(t('output.subfolderPrompt'), 'new-project-plan');
@@ -2565,6 +3294,41 @@ $('create').onsubmit = async event => {
   }
 };
 
+// ---- Live stream patching (shared by the List and Flow views) ----
+const streamBuffer = new Map(); // `${runId}|${target}` -> { runId, target, stream }
+let streamFrame = 0;
+
+function flushStreams() {
+  streamFrame = 0;
+  const pending = [...streamBuffer.values()];
+  streamBuffer.clear();
+  for (const { runId, target, stream } of pending) {
+    if (runId !== currentRun?.id) continue;
+    const escaped = CSS.escape(target);
+    if (stream.activity) {
+      for (const actEl of document.querySelectorAll(`[data-stream-activity="${escaped}"]`)) actEl.textContent = stream.activity;
+    }
+    if (stream.model) {
+      // Nodes that were not given a model show the one the provider reports serving.
+      for (const modelEl of document.querySelectorAll(`[data-stream-model="${escaped}"]`)) {
+        const catalog = capabilities.find(c => c.provider === modelEl.dataset.provider)?.models;
+        const label = modelDisplay({ live: stream.model, models: catalog }).label || t('flow.model.cliDefault');
+        if (modelEl.textContent !== label) modelEl.textContent = label;
+      }
+    }
+    if (!stream.liveText) continue;
+    for (const peek of document.querySelectorAll(`[data-stream-peek="${escaped}"]`)) {
+      peek.textContent = tail(stream.liveText);
+      peek.hidden = false;
+    }
+    for (const txtEl of document.querySelectorAll(`[data-stream-text="${escaped}"]`)) {
+      const nearBottom = txtEl.scrollHeight - txtEl.scrollTop - txtEl.clientHeight < 48;
+      txtEl.textContent = stream.liveText;
+      if (nearBottom) txtEl.scrollTop = txtEl.scrollHeight;
+    }
+  }
+}
+
 // Live elapsed-time ticker
 setInterval(() => {
   for (const node of document.querySelectorAll('[data-elapsed-since]')) {
@@ -2620,21 +3384,9 @@ async function init() {
       if (!currentRun || data.id !== currentRun.id) return;
       currentRun.live = currentRun.live || {};
       currentRun.live[data.target] = data.stream;
-      if (data.stream.activity) {
-        for (const actEl of document.querySelectorAll(`[data-stream-activity="${data.target}"]`)) actEl.textContent = data.stream.activity;
-      }
-      if (data.stream.liveText) {
-        for (const peek of document.querySelectorAll(`[data-stream-peek="${data.target}"]`)) {
-          peek.textContent = tail(data.stream.liveText);
-          peek.hidden = false;
-        }
-      }
-      const txtEl = document.querySelector(`[data-stream-text="${data.target}"]`);
-      if (txtEl && data.stream.liveText) {
-        const nearBottom = txtEl.scrollHeight - txtEl.scrollTop - txtEl.clientHeight < 48;
-        txtEl.textContent = data.stream.liveText;
-        if (nearBottom) txtEl.scrollTop = txtEl.scrollHeight;
-      }
+      // DOM writes are coalesced per (run, target) into one animation frame.
+      streamBuffer.set(`${data.id}|${data.target}`, { runId: data.id, target: data.target, stream: data.stream });
+      if (!streamFrame) streamFrame = requestAnimationFrame(flushStreams);
     } catch {}
   });
 }
