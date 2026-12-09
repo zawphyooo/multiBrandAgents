@@ -134,6 +134,10 @@ Run limits are adjustable in **Settings → Limits** (stored in `settings.json`;
 npm test
 ```
 
+## Acknowledgements
+
+MBA was planned, built and reviewed with the AI agents it runs: **Claude Code** (Anthropic), **Codex** (OpenAI) and **Antigravity** (Google Gemini). Commits carry `Co-authored-by` / `Assisted-by` trailers for them.
+
 ## Security
 
 Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
