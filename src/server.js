@@ -20,6 +20,7 @@ import { assertValue, createSecretStore, last4Of, newRef } from './secrets.js';
 import { envKeyStatuses, buildPrerequisites } from './prerequisites.js';
 import { builtinEnvDefaults, missingEnvMessage, presetEnvDefaults, readEnvKey } from './env-keys.js';
 import { configureLauncher } from './win-launcher.js';
+import { openBrowser, wantsBrowser } from './open-browser.js';
 import {
   API_PRESETS,
   builtinProviders,
@@ -693,6 +694,10 @@ if (isMain) {
     console.log('Command Center is running at ' + app.origin);
     console.log('  Browser already signed in: just open or refresh ' + app.origin);
     console.log('  First time in a new browser, open this one-time sign-in link: ' + app.launchUrl);
+    if (wantsBrowser()) {
+      console.log('  Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...');
+      openBrowser(app.launchUrl);
+    }
     process.on('SIGINT', () => void app.shutdown());
     process.on('SIGTERM', () => void app.shutdown());
   } catch (error) {

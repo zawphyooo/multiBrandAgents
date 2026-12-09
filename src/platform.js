@@ -23,7 +23,9 @@ export const CAPABILITIES = [
 export const capabilityIds = CAPABILITIES.map(c => c.id);
 
 // Native Windows: on only what §2 unlocked. Turning a row on needs the CI evidence the plan names for it.
-const windowsAllowed = new Set(['ui', 'manual-planning']);
+// api-planning: native end-to-end API run on Windows 11 (Node 24.14, 2026-12-09): env-var key, Anthropic
+// claude-haiku-5-5 draft + review completed through the real server; DPAPI storage tests passed on the same machine.
+const windowsAllowed = new Set(['ui', 'manual-planning', 'api-planning']);
 // Built-in CLIs that passed the §3 gate on a real Windows machine under the Job Object launcher (version/discovery,
 // launch through the job, cancel/timeout, crash during launch and run, nested job). Grow per provider only with
 // that evidence. claude: Claude Code 2.1.310 on Windows 11, 2026-12-09 (fake-provider gate in

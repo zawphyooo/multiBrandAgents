@@ -1,2 +1,9 @@
 node_modules/
 .DS_Store
+
+# Generated media (video guide work) stays out of git
+*.mp4
+*.mov
+
+# Video guide working files (kept locally by the video session)
+docs/video/

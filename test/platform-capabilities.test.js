@@ -26,10 +26,10 @@ test('macOS keeps every capability on and verified', () => {
   assert.ok(matrix.capabilities.every(c => c.allowed && c.verified && !c.code));
 });
 
-test('native Windows: only the localhost UI and manual planning are on; the rest is unverified-platform with a reason', () => {
+test('native Windows: UI, manual planning and API planning are on; the rest is unverified-platform with a reason', () => {
   const matrix = capabilityMatrix({ platform: 'win32' });
   const on = matrix.capabilities.filter(c => c.allowed).map(c => c.id);
-  assert.deepEqual(on, ['ui', 'manual-planning']);
+  assert.deepEqual(on, ['ui', 'manual-planning', 'api-planning']);
   for (const cap of matrix.capabilities.filter(c => !c.allowed)) {
     assert.equal(cap.code, DENIAL_CODE, cap.id);
     assert.match(cap.reason, /plan §[234]/, cap.id);
@@ -46,7 +46,7 @@ test('native Windows: only the localhost UI and manual planning are on; the rest
   }
   assert.equal(checkCapability('custom-cli', { platform: 'win32', provider: 'custom:x' }).allowed, false);
   assert.deepEqual(matrix.capabilities.find(c => c.id === 'cli-planning').providers, ['claude']);
-  assert.match(checkCapability('api-planning', { platform: 'win32' }).reason, /end-to-end API run/);
+  assert.equal(checkCapability('api-planning', { platform: 'win32' }).allowed, true, 'verified by a native end-to-end API run');
 });
 
 test('Linux and WSL are detected and report unverified-platform for every provider feature', () => {
@@ -115,11 +115,9 @@ test('agent registry: check() and the adapter refuse gated providers on Windows;
   const api = settings.get().apiProviders.find(item => item.id === 'local');
   assert.ok(api, 'fixture API provider saved');
   {
-    assert.throws(() => registry.check('api:local'), error => error.payload.capability === 'api-planning');
+    assert.doesNotThrow(() => registry.check('api:local'), 'API planning passed the native end-to-end run on Windows');
     const listed = (await registry.list()).find(item => item.provider === 'api:local');
-    assert.equal(listed.status, DENIAL_CODE);
-    assert.equal(listed.code, DENIAL_CODE);
-    assert.match(listed.reason, /end-to-end API run/);
+    assert.notEqual(listed.status, DENIAL_CODE);
   }
   const out = await registry.adapter('codex', {});
   assert.equal(out.state, 'failed');

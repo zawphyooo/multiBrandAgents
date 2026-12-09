@@ -1,10 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { closeSync, openSync, writeSync } from 'node:fs';
-import { access, lstat, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { closeSync, openSync, realpathSync, writeSync } from 'node:fs';
+import { access, copyFile, lstat, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, win32 } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, win32 } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -513,7 +513,18 @@ const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 export const codexEnclosedArgs = ['--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'shell_snapshot', '--disable', 'code_mode_host',
   '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use', '--disable', 'in_app_browser', '--disable', 'apps',
   '--disable', 'image_generation', '--disable', 'view_image', '-c', 'web_search="disabled"'];
-const agyEnclosedDeny = ['list_dir(*)', 'grep_search(*)', 'find_by_name(*)', 'view_file(*)', 'view_file_outline(*)', 'codebase_search(*)', 'search_web(*)'];
+// agy CLI 1.5.x tool names (plus legacy/IDE names). permissions.deny blocks execution; agy has no flag that removes the
+// tool declarations, so the model may still *say* it has tools (the canary checks that none ran).
+const agyFileReadTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search'];
+const agyFileWriteTools = ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'];
+// Never allowed in any implement profile: shell/tasks, web/URL, MCP, subagents and workflows.
+const agyHostTools = ['command', 'run_command', 'manage_task', 'schedule',
+  'search_web', 'read_url', 'read_url_content', 'execute_url', 'download_url', 'open_browser_url', 'mcp',
+  'invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'run_workflow', 'swarm'];
+const rules = names => names.map(name => `${name}(*)`);
+export const agyEnclosedDeny = rules([...agyFileReadTools, ...agyFileWriteTools, ...agyHostTools]);
+/** One line added to enclosed (diff-review) prompts: defence in depth, not a boundary. */
+export const enclosedNote = 'All context you need is inline in this message. Do not invoke any tools (no file, shell, web or subagent tools); answer from the text below only.';
 
 // Implement-run profiles (plan §5.3). `write`: the confined implementer (cwd = the workspace copy; never the
 // approval MCP, --dangerously-skip-permissions, danger-full-access, --add-dir or network). `folder-review`: a
@@ -526,33 +537,57 @@ export const codexWriteConfig = ['-c', 'sandbox_workspace_write.network_access=f
   '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use', '--disable', 'in_app_browser', '--disable', 'apps',
   '--disable', 'image_generation'];
 export const codexFolderArgs = ['-c', 'web_search="disabled"', '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use',
-  '--disable', 'in_app_browser', '--disable', 'apps', '--disable', 'image_generation', '--disable', 'view_image', '--disable', 'code_mode_host'];
-const agyBase = { modelProvider: '', toolPermission: 'request-review', artifactReviewPolicy: 'always-proceed', allowNonWorkspaceAccess: false, enableTerminalSandbox: true, disableSlashCommands: true };
-export const agyWriteSettings = { ...agyBase, agentMode: 'accept-edits', permissions: { deny: ['command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)', 'search_web(*)'] } };
-export const agyFolderSettings = { ...agyBase, agentMode: '', permissions: { deny: ['write_file(*)', 'command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)', 'search_web(*)'] } };
+  '--disable', 'in_app_browser', '--disable', 'apps', '--disable', 'image_generation', '--disable', 'view_image'];
+// No empty-string settings (agy treats "" as a value, not as unset). The write profile has no toolPermission:
+// `--mode accept-edits` on the command line governs edit approval (request-review stalls headless edits).
+const agyBase = { artifactReviewPolicy: 'always-proceed', allowNonWorkspaceAccess: false, enableTerminalSandbox: true, disableSlashCommands: true };
+export const agyWriteSettings = { ...agyBase, toolPermission: 'always-proceed', permissions: { deny: rules(agyHostTools) } };
+export const agyFolderSettings = { ...agyBase, toolPermission: 'request-review', permissions: { deny: rules([...agyFileWriteTools, ...agyHostTools]) } };
+export const agyEnclosedSettings = { ...agyBase, toolPermission: 'request-review', permissions: { deny: agyEnclosedDeny } };
 
-function profileArgs(provider, profile, finalPath, { timeoutMinutes, reviewExport }) {
+const agyLogArgs = logFile => (typeof logFile === 'string' && logFile.startsWith('/') ? ['--log-file', logFile] : []);
+
+const tomlString = value => JSON.stringify(String(value));
+/** Codex named permission profile for a folder reviewer (Codex 0.173+): `-c` overrides, so no config file is needed. */
+export function codexReviewProfile(exportDir, binaryDir) {
+  if (typeof exportDir !== 'string' || !exportDir.startsWith('/')) throw new Error('The Codex review profile needs the absolute export path.');
+  const fs = [`":root"="deny"`, `":minimal"="read"`, `${tomlString(exportDir)}="read"`];
+  if (typeof binaryDir === 'string' && binaryDir.startsWith('/')) fs.push(`${tomlString(binaryDir)}="read"`);
+  return ['-c', 'approval_policy="never"', '-c', 'default_permissions="review"',
+    '-c', `permissions.review.filesystem={${fs.join(', ')}}`, '-c', 'permissions.review.network={enabled=false}',
+    '-c', 'shell_environment_policy.inherit="core"'];
+}
+
+function profileArgs(provider, profile, finalPath, { timeoutMinutes, reviewExport, workspaceDir, logFile, codexBinaryDir }) {
   const stream = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--restricted', '--strict-mcp-config'];
   if (profile === 'write') {
+    // agy: the workspace (realpath; cwd is the same realpath) is bound explicitly so allowNonWorkspaceAccess:false
+    // cannot mismatch /var vs /private/var. Only the workspace itself, never any other folder.
+    const agyWorkspace = typeof workspaceDir === 'string' && workspaceDir.startsWith('/') ? ['--add-dir', workspaceDir] : [];
     return {
       claude: [...stream, '--tools', claudeWriteTools.join(','), '--allowedTools', claudeWriteTools.join(','), '--permission-prompts', 'none', '--disable-slash-commands', '--no-session-persistence'],
       codex: ['exec', '--json', '--sandbox', 'workspace-write', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--color', 'never', ...codexWriteConfig, '--output-last-message', finalPath],
-      agy: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--sandbox', '--print-timeout', `${timeoutMinutes}m`, '--settings', JSON.stringify(agyWriteSettings)],
+      agy: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--sandbox', '--mode', 'accept-edits', '--print-timeout', `${timeoutMinutes}m`,
+        ...agyWorkspace, ...agyLogArgs(logFile), '--settings', JSON.stringify(agyWriteSettings)],
     }[provider];
   }
   if (typeof reviewExport !== 'string' || !reviewExport.startsWith('/')) throw new Error('The folder-review profile needs the absolute path of the review export.');
   return {
     claude: [...stream, '--tools', claudeFolderTools.join(','), '--allowedTools', claudeFolderTools.join(','), '--add-dir', reviewExport, '--permission-prompts', 'none', '--disable-slash-commands', '--no-session-persistence'],
-    // Codex reads only through its shell; the app jail around it is what confines those reads (canary decides).
-    codex: ['exec', '--json', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--color', 'never', ...codexFolderArgs, '--output-last-message', finalPath],
-    agy: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--sandbox', '--print-timeout', `${timeoutMinutes}m`, '--add-dir', reviewExport, '--settings', JSON.stringify(agyFolderSettings)],
+    // macOS refuses a nested Seatbelt, so Codex is not wrapped in the app jail here. Its own named permission profile
+    // confines every shell command instead: reads only the export, the OS runtime (":minimal") and its own binary
+    // (its file helper re-executes it), no writes, no network. Verified by the folder-review canary.
+    codex: ['exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--color', 'never',
+      ...codexFolderArgs, ...codexReviewProfile(reviewExport, codexBinaryDir), '-C', reviewExport, '--output-last-message', finalPath],
+    agy: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--sandbox', '--print-timeout', `${timeoutMinutes}m`, '--add-dir', reviewExport,
+      ...agyLogArgs(logFile), '--settings', JSON.stringify(agyFolderSettings)],
   }[provider];
 }
 
-export function invocation(provider, prompt, finalPath, { model, effort, defaultModel, defaultEffort, liveReadOnly = false, timeoutMinutes = 15, addDirs = [], allowTools = [], askTools = [], mcpConfigPath, unrestricted = false, persistSession = false, resumeSessionId, profile, reviewExport } = {}) {
+export function invocation(provider, prompt, finalPath, { model, effort, defaultModel, defaultEffort, liveReadOnly = false, timeoutMinutes = 15, addDirs = [], allowTools = [], askTools = [], mcpConfigPath, unrestricted = false, persistSession = false, resumeSessionId, profile, reviewExport, workspaceDir, logFile, codexBinaryDir, enclosedNote: addEnclosedNote = true } = {}) {
   if (profile === 'write' || profile === 'folder-review') {
     if (resumeSessionId !== undefined) throw new Error('Implement-run profiles never resume a session.');
-    const args = profileArgs(provider, profile, finalPath, { timeoutMinutes, reviewExport });
+    const args = profileArgs(provider, profile, finalPath, { timeoutMinutes, reviewExport, workspaceDir, logFile, codexBinaryDir });
     if (!args) throw new Error(`Unsupported CLI provider: ${provider}`);
     return finishInvocation(provider, prompt, args, { model, effort, defaultModel, defaultEffort });
   }
@@ -560,6 +595,7 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
     // Enclosed reviewer / translator profile (implement runs): scratch cwd, no tools, never unrestricted, no sessions.
     liveReadOnly = false; unrestricted = false; allowTools = []; askTools = []; mcpConfigPath = undefined; addDirs = [];
     persistSession = false; resumeSessionId = undefined;
+    if (addEnclosedNote) prompt = `${enclosedNote}\n\n${prompt}`;
   }
   if (resumeSessionId !== undefined && (typeof resumeSessionId !== 'string' || !sessionIdPattern.test(resumeSessionId))) {
     throw new Error('Invalid session id to resume.');
@@ -587,8 +623,7 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
     'read_url',
     'execute_url',
     'download_url',
-  ].filter(name => !agyAllowed.has(name)).map(name => `${name}(*)`).concat('mcp(*)') // mcp is never allowable
-    .concat(profile === 'diff-review' ? agyEnclosedDeny : []);
+  ].filter(name => !agyAllowed.has(name)).map(name => `${name}(*)`).concat('mcp(*)'); // mcp is never allowable
   // Extra live folders: claude/agy get --add-dir. codex is deliberately excluded (--add-dir makes dirs writable);
   // its read-only sandbox can already read them and the prompt lists their absolute paths.
   const extraDirArgs = addDirs.flatMap(dir => ['--add-dir', dir]);
@@ -676,7 +711,8 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
       ...(unrestricted ? ['--dangerously-skip-permissions'] : ['--sandbox']),
       '--print-timeout', `${timeoutMinutes}m`,
       ...(liveReadOnly || unrestricted ? extraDirArgs : []),
-      '--settings', JSON.stringify(agySettings),
+      ...(profile === 'diff-review' ? agyLogArgs(logFile) : []),
+      '--settings', JSON.stringify(profile === 'diff-review' ? { ...agyEnclosedSettings, permissions: { deny: [...new Set([...agyDeny, ...agyEnclosedDeny])] } } : agySettings),
       ...(resumeSessionId ? ['--conversation', resumeSessionId] : []),
     ],
   }[provider];
@@ -837,10 +873,15 @@ export function parseStreamEvent(provider, event, state) {
         }
       } else if (step.step_type === 'tool') {
         const stepId = step.step_id ?? step.id;
-        if (typeof stepId === 'string' || typeof stepId === 'number') state.toolIds.add(`agy:${stepId}`);
         const name = step.tool_name ?? step.tool_info?.name ?? 'tool';
+        // Every tool step counts as a tool call. Updates of one step (ACTIVE, DONE) share its id; a step without an id
+        // is keyed by name and parameters, so an unknown shape over-counts (fails closed) rather than reading 0.
+        const key = typeof stepId === 'string' || typeof stepId === 'number'
+          ? `agy:${stepId}`
+          : `agy:anon:${name}:${JSON.stringify(step.tool_info?.parameters ?? null).slice(0, 512)}`;
+        state.toolIds.add(key);
         const target = summarizeToolTarget(step.tool_info?.parameters);
-        if (!state.toolEvents?.some(e => e.id === `agy:${stepId}`)) noteToolEvent(state, name, step.tool_info?.parameters, `agy:${stepId}`);
+        if (!state.toolEvents?.some(e => e.id === key)) noteToolEvent(state, name, step.tool_info?.parameters, key);
         state.activity = target ? `${name} · ${target}` : `Running ${name}`;
         if (step.tool_info?.error && /denied|permission/i.test(JSON.stringify(step.tool_info.error))) {
           addDenial('agy', state, { tool: name, target, reason: step.tool_info.error });
@@ -944,6 +985,12 @@ export function parseStreamEvent(provider, event, state) {
 const defined = obj => Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
 const sumKnown = (a, b) => (a !== undefined && b !== undefined ? a + b : undefined);
 
+/** True for agy's final `result` event with a status (the only event that proves the stream was read to its end). */
+export function agyFinalResult(terminal) {
+  const type = terminal?.type ?? terminal?.event;
+  return type === 'result' && typeof terminal?.result?.status === 'string' && terminal.result.status.length > 0;
+}
+
 export function extractTelemetry(provider, state, requestedModel, startedAtMs, requestedEffort) {
   const terminal = state.terminal;
   const elapsedMs = Math.max(0, Date.now() - startedAtMs);
@@ -1008,8 +1055,8 @@ export function extractTelemetry(provider, state, requestedModel, startedAtMs, r
     durationMs,
     usage,
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-    // agy stays unknown until a trace confirms its step id field.
-    toolCalls: provider === 'agy' && tools === 0 ? null : tools,
+    // agy: 0 only when the stream ended with a recognised final result (so no tool step was missed); else unknown.
+    toolCalls: provider === 'agy' && tools === 0 && !agyFinalResult(terminal) ? null : tools,
     peakContextTokens: state.peakContext ?? null,
   };
 }
@@ -1127,6 +1174,8 @@ export async function runProvider(provider, {
   holdOnDenial = true,
   containment = {},
   discoverImpl = discover,
+  enclosedNote: addEnclosedNote = true,
+  keepLogTo,
 }) {
   if (profile === 'write' || profile === 'folder-review') {
     // Implement-run profiles: toolRestrictions has no effect, no approval MCP, no sessions, no extra folders.
@@ -1156,12 +1205,16 @@ export async function runProvider(provider, {
   let effectiveEffort = effort;
   const partial = () => extractTelemetry(provider, streamState, effectiveModel, startedAtMs, effectiveEffort);
   const trace = createTraceSink(provider);
+  let agyLogFile;
   try {
     const ready = await discoverImpl(provider, scratchDir, { cliPath });
     if (signal.aborted) return { state: 'cancelled', telemetry: partial() };
     if (ready.status !== 'ready') return { state: 'failed', telemetry: partial(), message: ready.message ?? ready.status };
 
-    let runCwd = profile === 'write' ? workspaceRoot : scratchDir;
+    // agy write: cwd is the workspace realpath (the same path given to --add-dir).
+    let runCwd = profile === 'write' ? (provider === 'agy' ? await realpath(workspaceRoot) : workspaceRoot) : scratchDir;
+    // agy implement profiles keep an independent execution log inside this call's scratch dir (writable in the jail).
+    if (provider === 'agy' && ['write', 'folder-review', 'diff-review'].includes(profile)) agyLogFile = join(await realpath(scratchDir), 'agy.log');
     // Write/exec tools (allowed or askable) are only ever granted in scratch mode.
     const writeTools = !unrestricted && [...allowTools, ...(approval?.askTools ?? [])].some(name => isWriteTool(provider, name));
     if (liveReadOnly && workspaceRoot && !writeTools) {
@@ -1203,6 +1256,12 @@ export async function runProvider(provider, {
         },
       }), { mode: 0o600 });
     }
+    // Codex folder review runs Codex's own sandbox (no app jail); its file helper re-executes the binary, so the real
+    // path is spawned and granted (a symlinked launcher would be outside the read grant).
+    let codexRealBinary = null;
+    if (provider === 'codex' && profile === 'folder-review' && process.platform === 'darwin') {
+      try { codexRealBinary = realpathSync(ready.binary); } catch { codexRealBinary = ready.binary; }
+    }
     const invoked = invocation(provider, prompt, finalPath, {
       model,
       effort,
@@ -1219,6 +1278,10 @@ export async function runProvider(provider, {
       resumeSessionId,
       profile,
       reviewExport,
+      workspaceDir: profile === 'write' ? runCwd : undefined,
+      logFile: agyLogFile,
+      codexBinaryDir: codexRealBinary ? dirname(dirname(codexRealBinary)) : undefined,
+      enclosedNote: addEnclosedNote,
     });
     const { args, input } = invoked;
     effectiveModel = invoked.effectiveModel;
@@ -1232,7 +1295,7 @@ export async function runProvider(provider, {
       childEnv = { ...childEnv, TMPDIR: scratchDir + '/' };
     }
     // ready.launch is only set by a Windows discovery (an npm shim becomes `node <entrypoint>`); Darwin spawns the binary.
-    const launch = ready.launch?.ok ? ready.launch : { command: ready.binary, args: [] };
+    const launch = ready.launch?.ok ? ready.launch : { command: codexRealBinary ?? ready.binary, args: [] };
     // Native Windows (plan §3): the provider starts suspended inside a kill-on-close Job Object owned by the compiled
     // helper; cancel/timeout terminate the job. Fails closed when the helper cannot be built (csc.exe missing).
     const contained = process.platform === 'win32' && !jailText;
@@ -1444,6 +1507,8 @@ export async function runProvider(provider, {
     return { state: 'completed', text: text.trim(), telemetry, toolEvents: streamState.toolEvents };
   } finally {
     trace?.close();
+    // Scripts (canary/spike) may keep the agy log: copied out before the scratch dir is removed.
+    if (agyLogFile && typeof keepLogTo === 'string' && keepLogTo.startsWith('/')) await copyFile(agyLogFile, keepLogTo).catch(() => {});
     await rm(scratchDir, { recursive: true, force: true });
   }
 }

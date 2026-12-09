@@ -586,25 +586,25 @@ export function buildStartForm(planRun, ctx) {
       maxRounds: Number(rounds.value), maxGateFixes: Number(fixes.value), baseline: baseline.checked, autoDeliver: autoSel.value,
     };
   };
-  const paint = pre => {
-    last = pre;
+  const paint = preflight => {
+    last = preflight;
     const implChoice = ctx.drafts.get(`${key}:impl`) ?? 'manual';
     implSel.replaceChildren();
-    for (const option of pre.implementers) {
+    for (const option of preflight.implementers) {
       const o = el('option', option.id === 'manual' ? ctx.t('impl.manual') : `${ctx.t(option.id === 'confined' ? 'impl.confined' : 'impl.agent')} (${ctx.providerName(option.provider) ?? option.provider ?? ''})`);
       o.value = option.id;
       o.disabled = !option.available;
       implSel.append(o);
     }
-    implSel.value = pre.implementers.find(i => i.id === implChoice && i.available) ? implChoice : 'manual';
-    const agent = pre.implementers.find(i => i.id === 'agent');
-    const confinedOpt = pre.implementers.find(i => i.id === 'confined');
+    implSel.value = preflight.implementers.find(i => i.id === implChoice && i.available) ? implChoice : 'manual';
+    const agent = preflight.implementers.find(i => i.id === 'agent');
+    const confinedOpt = preflight.implementers.find(i => i.id === 'confined');
     implNote.textContent = implSel.value === 'confined' ? ctx.t('impl.confined.note')
       : agent?.available ? ctx.t('impl.agent.unconfinedNote')
         : ctx.t('impl.agent.unavailable', { reason: confinedOpt?.available ? '' : (confinedOpt?.reason ?? agent?.reason ?? '') });
     reviewersBox.replaceChildren();
     const seen = new Set();
-    for (const choice of [...pre.reviewerChoices, { provider: 'manual', ok: true }]) {
+    for (const choice of [...preflight.reviewerChoices, { provider: 'manual', ok: true }]) {
       const revId = choice.provider + (choice.model ?? '');
       if (seen.has(revId)) continue;
       seen.add(revId);
@@ -618,7 +618,7 @@ export function buildStartForm(planRun, ctx) {
       if (choice.model) box.dataset.model = choice.model;
       box.disabled = !choice.ok;
       const savedChecked = ctx.drafts.get(revDraftKey);
-      box.checked = choice.ok && (savedChecked !== undefined ? Boolean(savedChecked) : (choice.provider !== 'manual' || !pre.reviewerChoices.some(c => c.ok)));
+      box.checked = choice.ok && (savedChecked !== undefined ? Boolean(savedChecked) : (choice.provider !== 'manual' || !preflight.reviewerChoices.some(c => c.ok)));
       box.onchange = () => ctx.drafts.set(revDraftKey, box.checked);
       revLabel.append(box, el('span', choice.provider === 'manual' ? ctx.t('impl.manualPaste') : (choice.label ?? ctx.providerName(choice.provider))));
       rowWrap.append(revLabel);
@@ -639,9 +639,9 @@ export function buildStartForm(planRun, ctx) {
       reviewersBox.append(rowWrap);
     }
     result.replaceChildren();
-    for (const r of pre.refusals ?? []) result.append(el('p', r.message, 'help impl-warn'));
+    for (const r of preflight.refusals ?? []) result.append(el('p', r.message, 'help impl-warn'));
     // "Set up git here": only for the plan's primary folder, when it has no repository or no commits yet.
-    const initable = (pre.refusals ?? []).find(r => r.id === 'not-git' || r.id === 'no-commits');
+    const initable = (preflight.refusals ?? []).find(r => r.id === 'not-git' || r.id === 'no-commits');
     const primary = planRun.project?.root;
     if (initable && primary && (folder.value.trim() || primary) === primary) {
       result.append(el('p', ctx.t(initable.id === 'not-git' ? 'impl.init.helpNotGit' : 'impl.init.helpNoCommits'), 'help'));
@@ -656,18 +656,18 @@ export function buildStartForm(planRun, ctx) {
         await check();
       }, { primary: true, action: 'impl-init-repo' }));
     }
-    if (pre.target) {
+    if (preflight.target) {
       const dl = el('dl', null, 'impl-facts');
-      dl.append(el('dt', ctx.t('impl.fact.repo')), el('dd', pre.target.toplevel), el('dt', ctx.t('impl.fact.base')), el('dd', `${pre.target.baseSha.slice(0, 12)} (${pre.target.baseRef ?? ctx.t('impl.detached')})`),
-        el('dt', ctx.t('impl.start.dirty')), el('dd', String(pre.target.dirty)));
+      dl.append(el('dt', ctx.t('impl.fact.repo')), el('dd', preflight.target.toplevel), el('dt', ctx.t('impl.fact.base')), el('dd', `${preflight.target.baseSha.slice(0, 12)} (${preflight.target.baseRef ?? ctx.t('impl.detached')})`),
+        el('dt', ctx.t('impl.start.dirty')), el('dd', String(preflight.target.dirty)));
       result.append(dl);
     }
-    for (const w of pre.warnings ?? []) result.append(el('p', w.message, 'help'));
-    if (pre.suggestions?.length) {
+    for (const w of preflight.warnings ?? []) result.append(el('p', w.message, 'help'));
+    if (preflight.suggestions?.length) {
       const suggWrap = el('div', null, 'impl-suggestions');
       suggWrap.append(el('span', ctx.t('impl.start.addSuggestion'), 'help'));
       const chips = el('div', null, 'prompt-chips');
-      for (const s of pre.suggestions) {
+      for (const s of preflight.suggestions) {
         const line = `${s.name}: ${s.command}`;
         const chip = el('button', `+ ${line}`, 'small-btn prompt-chip');
         chip.type = 'button';
@@ -685,17 +685,17 @@ export function buildStartForm(planRun, ctx) {
       suggWrap.append(chips);
       result.append(suggWrap);
     }
-    if (!pre.jail?.available) result.append(el('p', ctx.t('impl.start.noJail'), 'help impl-warn'));
-    if (pre.policyError) result.append(el('p', pre.policyError, 'help impl-warn'));
-    if (pre.disclosure) {
+    if (!preflight.jail?.available) result.append(el('p', ctx.t('impl.start.noJail'), 'help impl-warn'));
+    if (preflight.policyError) result.append(el('p', preflight.policyError, 'help impl-warn'));
+    if (preflight.disclosure) {
       const det = el('details', null, 'impl-brief');
       det.open = true;
       det.append(el('summary', ctx.t('impl.start.disclosure')));
-      if (!pre.disclosure.recipients.length) det.append(el('p', ctx.t('impl.start.noRecipients'), 'help'));
-      for (const r of pre.disclosure.recipients) det.append(el('p', `${r.role} · ${r.provider} · ${r.data.join(', ')}`), pre(r.fingerprint, 'impl-code'));
+      if (!preflight.disclosure.recipients.length) det.append(el('p', ctx.t('impl.start.noRecipients'), 'help'));
+      for (const r of preflight.disclosure.recipients) det.append(el('p', `${r.role} · ${r.provider} · ${r.data.join(', ')}`), pre(r.fingerprint, 'impl-code'));
       result.append(det);
     }
-    if (pre.estimate) result.append(el('p', ctx.t('impl.start.estimate', { expected: pre.estimate.expected, upper: pre.estimate.upper }), 'help'));
+    if (preflight.estimate) result.append(el('p', ctx.t('impl.start.estimate', { expected: preflight.estimate.expected, upper: preflight.estimate.upper }), 'help'));
   };
   const check = async () => {
     try {

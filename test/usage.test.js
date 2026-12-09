@@ -81,7 +81,7 @@ test('measurePrompt: parts sum to bytes, foreign BEGIN lines stay inside their p
 
 // ---- parsers ------------------------------------------------------------------------------------------------------
 
-test('stream counters: codex reasoning is not a tool, claude tools count once across frames, agy needs a step id', () => {
+test('stream counters: codex reasoning is not a tool, claude tools count once across frames, agy tool steps count with or without a step id', () => {
   const codex = createStreamState();
   parseStreamEvent('codex', { type: 'item.completed', item: { id: 'a', type: 'reasoning', text: 'x' } }, codex);
   parseStreamEvent('codex', { type: 'item.completed', item: { id: 'b', type: 'command_execution', command: 'ls' } }, codex);
@@ -99,11 +99,12 @@ test('stream counters: codex reasoning is not a tool, claude tools count once ac
   assert.equal(telem.peakContextTokens, 105, 'main-thread peak sums all input components; sub-agent frames are ignored');
 
   const agy = createStreamState();
+  assert.equal(extractTelemetry('agy', agy, 'm', Date.now()).toolCalls, null, 'no final result yet: unknown, not 0');
   parseStreamEvent('agy', { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'view' } }, agy);
-  assert.equal(extractTelemetry('agy', agy, 'm', Date.now()).toolCalls, null);
+  assert.equal(extractTelemetry('agy', agy, 'm', Date.now()).toolCalls, 1, 'a tool step without an id still counts');
   parseStreamEvent('agy', { type: 'step_update', step_update: { step_type: 'tool', step_id: 7, usage: { input_tokens: 500, cache_read_tokens: 300 } } }, agy);
   const agyTelem = extractTelemetry('agy', agy, 'm', Date.now());
-  assert.equal(agyTelem.toolCalls, 1);
+  assert.equal(agyTelem.toolCalls, 2);
   assert.equal(agyTelem.peakContextTokens, 800);
 });
 

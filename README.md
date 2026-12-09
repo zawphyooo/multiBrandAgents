@@ -2,23 +2,30 @@
 
 A localhost AI agent command center for **Claude Code**, **Codex**, and **Antigravity (`agy`)**. Run multi-model peer reviews in parallel, arbitrate disagreements, and loop automatically until every model marks **SETTLED** — producing a **Final Settled Plan** and a **Consolidated Per-Model Findings Report**.
 
+**Usage guide with screenshots:** [English](docs/guide.md) | [မြန်မာ](docs/guide.my.md)
+
+> **Safety first:** with **Tool restrictions** turned off, agents can edit or delete files in the folders you link and run any command, including network commands. Use it only with folders that are backed up or under git. Prompts, plans and the files agents read are sent to each agent's model provider (Anthropic, OpenAI, Google, or the API host you confirm).
+
+**Prerequisites:** Node.js 24+, and at least one of: Claude Code, Codex or Antigravity installed and signed in, or an API key (set it in **⚙ Settings → API providers**, stored in the OS keychain or read from an environment variable). git 2.40+ is needed for implementation runs and the git history panel. The in-app **Setup & sign-in** panel checks all of this.
+
 ## Quick Start
 
-Requires Node.js 24+.
+Requires Node.js 24+ (no `npm install` needed: MBA has no dependencies).
 
 ```sh
-npm start
+./start.sh        # macOS / Linux; on Windows double-click start.cmd
+# or: npm start   (same server, never opens a browser)
 ```
 
 The first time in a browser, open the one-time sign-in link printed in your terminal (`http://127.0.0.1:4310/#ticket=...`). After that, `http://127.0.0.1:4310` is enough, also after restarts.
 
 The sign-in step keeps other programs on your computer (scripts, other apps, other user accounts) from using the app, and with it your logged-in Claude/Codex/Antigravity accounts and your plans. Cross-site requests from web pages are blocked separately by Host/Origin/CSRF checks. To sign out every browser, stop the server and delete `~/.multi-brand-agents/session.json`.
 
-**Launchers:** `./start.sh` (macOS) or double-click `start.cmd` (Windows) check for Node.js 24+ and start the server (same as `npm start`). On Windows, built-in and custom agent CLIs stay unavailable until the Windows process-containment stage is finished; manual planning works, and API planning stays off until its native end-to-end and credential-storage checks pass. Settings → Platform shows the capability matrix with the reason for each feature that is off.
+**Launchers:** `./start.sh` (macOS) or double-click `start.cmd` (Windows) check for Node.js 24+, warn if git is missing (only implementation runs and the git history panel need it), start the server, and open the one-time sign-in link in your default browser. Set `MBA_NO_BROWSER=1` to skip the browser. The launchers pass `MBA_OPEN_BROWSER=1` to the server, which hands the link straight to `open` / `start` / `xdg-open` and never writes it to a file. On Windows, manual planning and the Claude Code CLI (scratch mode, inside a Job Object) work; Codex, Antigravity and custom agent CLIs stay off until each passes the Windows containment gate, and API providers work with a DPAPI-stored key or an environment variable (for example `ANTHROPIC_API_KEY` set with `scripts\set-api-key.cmd`). Settings → Platform shows the capability matrix with the reason for each feature that is off.
 
 ## Platform support
 
-macOS is the verified platform for local CLI workflows. Native Windows support is in development. On Windows, MBA marks detected built-in CLIs as `unverified-platform`. Live repository access, implementation, checks, and delivery still depend on macOS-specific safeguards.
+macOS is the fully verified platform. On native Windows (10 22H2+ / 11, x64, Node 24): the UI, manual planning, API providers and the Claude Code CLI work (Claude runs inside a Windows Job Object); Codex, Antigravity and custom CLIs, live repository access, implementation, checks and delivery stay off until each passes its Windows check. Linux and WSL run the UI and manual planning only. See **⚙ Settings → Platform** and the guide's *Known limitations* section.
 
 The startup and sign-in smoke test passed on a native Windows homeserver with Node 24.14.1. This test uses a temporary data directory and exercises provider discovery without running a model.
 
@@ -28,7 +35,7 @@ The macOS CI job runs the full suite on Node 24. The Windows CI job runs the sam
 node --test test/platform-startup.test.js
 ```
 
-The [Windows support plan](plans/native-windows-support-plan.md) lists the remaining requirements for each feature.
+**⚙ Settings → Platform** lists the reason for each feature that is still off on Windows.
 
 ## Workflow Modes
 
@@ -107,4 +114,14 @@ Run limits are adjustable in **Settings → Limits** (stored in `settings.json`;
 npm test
 ```
 
-See [codex-plan.md](codex-plan.md) and [agent-handoff.md](agent-handoff.md) for architecture and CLI handoff details.
+## Security
+
+Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
+## Trademarks
+
+MultiBrand Agents is an independent project. It is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI or Google. Claude, Claude Code, Codex, ChatGPT, Gemini and Antigravity are trademarks of their respective owners; they are named here only to describe which tools MBA can run.

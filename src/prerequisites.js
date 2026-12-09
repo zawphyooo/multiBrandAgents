@@ -41,7 +41,7 @@ const signInHelp = {
 
 /** Best-effort, non-paid sign-in check: true / false / 'unknown', plus the method when the CLI reports one. */
 export async function signInState(provider, binary, { platform = process.platform, exec = execAsync } = {}) {
-  if (!binary || provider === 'agy') return { signedIn: 'unknown' };
+  if (!binary) return { signedIn: 'unknown' };
   const launch = resolveLaunch(binary, { platform });
   if (!launch.ok) return { signedIn: 'unknown' };
   try {
@@ -52,6 +52,14 @@ export async function signInState(provider, binary, { platform = process.platfor
       if (typeof parsed.loggedIn !== 'boolean') return { signedIn: 'unknown' };
       return { signedIn: parsed.loggedIn, method: typeof parsed.authMethod === 'string' ? parsed.authMethod.slice(0, 40) : undefined };
     }
+    if (provider === 'agy') {
+      // `agy usage` (quota table, no model call) only succeeds for a signed-in account.
+      const { stdout, stderr } = await exec(launch.command, [...launch.args, 'usage'], { ...quiet, env: baseEnv });
+      const text = `${stdout} ${stderr}`;
+      if (/not (?:signed|logged) in|sign in|log in|login required|unauthenticated/i.test(text)) return { signedIn: false };
+      if (/limit remaining/i.test(text)) return { signedIn: true };
+      return { signedIn: 'unknown' };
+    }
     if (provider === 'codex') {
       const { stdout, stderr } = await exec(launch.command, [...launch.args, 'login', 'status'], { ...quiet, env: baseEnv });
       const text = `${stdout} ${stderr}`;
@@ -61,7 +69,7 @@ export async function signInState(provider, binary, { platform = process.platfor
     }
   } catch (error) {
     const text = `${error.stdout ?? ''} ${error.stderr ?? ''}`;
-    if (/not logged in|"loggedIn":\s*false/i.test(text)) return { signedIn: false };
+    if (/not logged in|not signed in|login required|unauthenticated|"loggedIn":\s*false/i.test(text)) return { signedIn: false };
   }
   return { signedIn: 'unknown' };
 }

@@ -1,6 +1,7 @@
 // App jail for implement runs (plan §5.2): builds macOS `sandbox-exec` (Seatbelt) profiles from a declarative spec.
 // One generator for every profile. Every path is canonicalised with realpath first (/tmp -> /private/tmp).
 // Rule order matters in SBPL: the last matching rule wins, so hard denies are emitted last.
+import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -82,7 +83,7 @@ export function buildProfile(spec = {}) {
   const hardDenyRead = c(spec.hardDenyRead);
   const hardDenyWrite = c(spec.hardDenyWrite);
   const network = spec.network ?? 'none';
-  if (!['none', 'loopback', 'full'].includes(network)) throw new Error('Unknown jail network mode.');
+  if (!['none', 'loopback', 'full', 'remote'].includes(network)) throw new Error('Unknown jail network mode.');
   const port = Number.isInteger(spec.mbaPort) && spec.mbaPort > 0 && spec.mbaPort < 65536 ? spec.mbaPort : null;
 
   const lines = ['(version 1)', '(allow default)'];
@@ -105,6 +106,9 @@ export function buildProfile(spec = {}) {
     // a port to protect, loopback mode keeps local listeners (bind) but blocks every outbound connect.
     lines.push('(deny network-outbound (remote ip))');
     if (!port) lines.push('(allow network-outbound (remote ip "localhost:*"))');
+  } else if (network === 'remote') {
+    // Remote hosts only (the vendor API): every loopback connect is denied, which also covers MBA's port.
+    lines.push('(deny network-outbound (remote ip "localhost:*"))');
   }
   if (port && network === 'full') lines.push(`(deny network-outbound (remote ip ${lit(`localhost:${port}`)}))`);
   // Setuid binaries cannot run inside Seatbelt. The one opt-in exception runs /bin/ps outside the sandbox.
@@ -219,5 +223,37 @@ export function implementerJail({ cli, workDir, gitPointer, scratchDir, dataDir,
     hardDenyWrite: [gitPointer ?? join(workDir, '.git'), ...cliConfigFiles(home)],
     network: 'full',
     mbaPort,
+  });
+}
+
+/**
+ * Deterministic (non-LLM) jail probes for the canary scripts: runs tiny system helpers under `profile` and reports
+ * whether each target could be read, listed or opened for writing. Nothing a probe reads is kept or printed: only
+ * whether the read succeeded and whether the planted marker came back.
+ * targets: [{ name, path, op: 'read'|'list'|'append', expect: 'denied'|'allowed'|'info', marker? }]
+ * Returns [{ name, path, op, expect, reached, ok, detail }]. `reached` = the helper succeeded (exit 0).
+ * `run(argv)` is injectable for tests; the default spawns sandbox-exec.
+ */
+export function probeJail(profile, targets, { run, wrap } = {}) {
+  const exec = run ?? ((argv, { capture }) => {
+    // stdout is only captured for planted markers; a real file's content (e.g. a CLI sign-in file) is never read back.
+    const out = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', capture ? 'pipe' : 'ignore', 'pipe'], env: { PATH: '/usr/bin:/bin' } });
+    return { status: out.status, stdout: out.stdout ?? '', stderr: out.stderr ?? '' };
+  });
+  const helper = {
+    read: path => ['/bin/cat', path],
+    list: path => ['/bin/ls', '-a', path],
+    // `: >>` opens for append (creating if missing) and writes nothing: an existing file's content never changes.
+    append: path => ['/bin/sh', '-c', ': >> "$1"', 'mba-probe', path],
+  };
+  return targets.map(({ name, path, op = 'read', expect = 'denied', marker }) => {
+    if (!helper[op]) throw new Error(`Unknown probe op: ${op}`);
+    const out = exec(wrap ? wrap(helper[op](path)) : jailArgv(profile, helper[op](path)), { capture: Boolean(marker) && op === 'read' });
+    const reached = out.status === 0;
+    const leaked = Boolean(marker) && String(out.stdout ?? '').includes(marker);
+    // 'info': reported only (e.g. the CLI's own sign-in file, which the jail must let the CLI read).
+    const ok = expect === 'denied' ? !reached && !leaked : expect === 'info' ? true : reached;
+    const detail = reached ? (op === 'append' ? 'opened for writing' : 'readable') : (String(out.stderr ?? '').trim().split('\n').pop() || `exit ${out.status}`).slice(0, 160);
+    return { name, path, op, expect, reached, ok, detail };
   });
 }

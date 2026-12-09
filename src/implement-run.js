@@ -45,10 +45,12 @@ export function confinedCallOptions({ provider, work, privateGitDir, toplevel, d
 /** The folder-review launch options (export readable, nothing else). Shared with scripts/provider-spike.mjs. */
 export function folderReviewCallOptions({ provider, exportDir, runDir, privateGitDir, toplevel, dataDir, mbaPort, home }) {
   const deny = [privateGitDir, toplevel, join(runDir, 'work'), join(runDir, 'gate')];
-  return {
-    profile: 'folder-review', reviewExport: exportDir,
-    jail: ({ scratchDir }) => folderReviewJail({ cli: provider, scratchDir, exportDir, dataDir, deny, mbaPort, ...(home ? { home } : {}) }),
-  };
+  const opts = { profile: 'folder-review', reviewExport: exportDir };
+  // Codex sandboxes itself with a named permission profile (nested Seatbelt is refused), so it is not wrapped.
+  if (provider !== 'codex') {
+    opts.jail = ({ scratchDir }) => folderReviewJail({ cli: provider, scratchDir, exportDir, dataDir, deny, mbaPort, ...(home ? { home } : {}) });
+  }
+  return opts;
 }
 
 function providerKind(id) {

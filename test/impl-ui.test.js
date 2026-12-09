@@ -183,3 +183,10 @@ test('i18n: dynamic implement keys exist in both languages, implLimitSpecs have 
   const css = await readFile(new URL('../public/styles.css', import.meta.url), 'utf8');
   assert.match(css, /\.impl-card/);
 });
+
+test('impl-view: nothing shadows the pre() helper (a shadowing parameter broke Check / Start with CLI reviewers)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../public/impl-view.js', import.meta.url), 'utf8');
+  assert.match(src, /function pre\(/);
+  assert.doesNotMatch(src, /(?:\(|,\s*)pre\s*(?:[,)=]|=>)|\bpre\s*=>|\b(?:const|let|var)\s+pre\b/, 'a parameter or variable named pre hides the helper');
+});

@@ -3045,7 +3045,7 @@ function renderRun(run) {
     renderTabButtons(tabsEl, contentEl, tabDefs, id => { activeTab = id; userPickedTab = true; renderRun(currentRun); });
 
     const consensusSig = activeTab === 'implement'
-      ? `implement|${run.id}|${c.settledPlan?.hash ?? ''}|${implDrafts.get(`entry:${run.id}`) ? 1 : 0}|${implEnabled ? 1 : 0}|${lastRuns.filter(r => r.planOf === run.id).map(r => `${r.id}:${r.state}`).join(',')}|${getLanguage()}`
+      ? `implement|${run.id}|${c.settledPlan?.hash ?? ''}|${implDrafts.get(`entry:${run.id}`) ? 1 : 0}|${implEnabled ? 1 : 0}|${knownRuns.filter(r => r.planOf === run.id).map(r => `${r.id}:${r.state}`).join(',')}|${getLanguage()}`
       : `consensus|${activeTab}|${run.id}|${activeTab === 'plan' ? (selectedPlanVersion ?? '') : ''}|${runSig}|${getLanguage()}`;
     if (contentEl.dataset.sig === consensusSig) {
       scrollToFocus(run);

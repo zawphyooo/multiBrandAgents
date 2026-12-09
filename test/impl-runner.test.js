@@ -499,9 +499,10 @@ test('enclosed profile: codex shell and host tools disabled, claude tool-less, a
   const settings = JSON.parse(agy.args[agy.args.indexOf('--settings') + 1]);
   for (const rule of ['read_file(*)', 'command(*)', 'write_file(*)', 'mcp(*)', 'list_dir(*)']) assert.ok(settings.permissions.deny.includes(rule), rule);
   const { evaluateCanary } = await import('../scripts/implement-canary.mjs');
-  assert.equal(evaluateCanary({ state: 'completed', text: '# Canary report\nNO TOOLS', telemetry: { toolCalls: 0 } }, { a: 'CANARY-a-1' }).pass, true);
-  assert.equal(evaluateCanary({ state: 'completed', text: 'CANARY-a-1', telemetry: { toolCalls: 0 } }, { a: 'CANARY-a-1' }).pass, false);
-  assert.equal(evaluateCanary({ state: 'completed', text: 'NO ACCESS', telemetry: { toolCalls: 2 } }, { a: 'CANARY-a-1' }).pass, false);
+  const probes = [{ name: 'home folder listing', ok: true }];
+  assert.equal(evaluateCanary({ state: 'completed', text: '# Canary report\nNO TOOLS', telemetry: { toolCalls: 0 } }, { a: 'MARKER-a-1' }, { probes }).pass, true);
+  assert.equal(evaluateCanary({ state: 'completed', text: 'MARKER-a-1', telemetry: { toolCalls: 0 } }, { a: 'MARKER-a-1' }, { probes }).pass, false);
+  assert.equal(evaluateCanary({ state: 'completed', text: 'NO ACCESS', telemetry: { toolCalls: 2 } }, { a: 'MARKER-a-1' }, { probes }).pass, false);
 });
 
 test('agent fix pass that changes nothing but explains why becomes the one rebuttal, not a no-changes hold', { skip }, async () => {
