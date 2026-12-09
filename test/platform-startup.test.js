@@ -69,7 +69,7 @@ test('localhost startup, sign-in and provider availability in a data path with s
   const matrix = await (await fetch(app.origin + '/api/platform', { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } })).json();
   assert.deepEqual(matrix, capabilityMatrix());
   if (process.platform === 'win32') {
-    assert.deepEqual(matrix.capabilities.filter(c => c.allowed).map(c => c.id), ['ui', 'manual-planning']);
+    assert.deepEqual(matrix.capabilities.filter(c => c.allowed).map(c => c.id), ['ui', 'manual-planning', 'api-planning']);
     const settings = await (await fetch(app.origin + '/api/settings', { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } })).json();
     assert.equal(settings.secretStore.backend, 'dpapi');
     assert.equal(settings.secretStore.unavailable, false, settings.secretStore.message);
