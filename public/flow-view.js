@@ -842,8 +842,10 @@ export function createFlowView({
     lastAnnounceAt = now();
     // While the modal sheet is open the page behind it is inert, so announcements go to the live region inside it.
     const target = sheetOpen ? panelAnnouncer : announcer;
+    const msg = announceQueue.splice(0).join('. ');
     target.textContent = '';
-    target.textContent = announceQueue.splice(0).join('. ');
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { target.textContent = msg; });
+    else target.textContent = msg;
   }
 
   function announce(events) {

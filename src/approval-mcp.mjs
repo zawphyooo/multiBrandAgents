@@ -43,8 +43,13 @@ const tool = {
 };
 
 async function handle(message) {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return;
   const { id, method, params } = message;
   const isRequest = id !== undefined && id !== null;
+  if (typeof method !== 'string') {
+    if (isRequest) send({ id, error: { code: -32600, message: 'Invalid Request' } });
+    return;
+  }
   if (method === 'initialize') {
     return send({ id, result: {
       protocolVersion: params?.protocolVersion ?? '2024-11-05',
@@ -66,6 +71,6 @@ lines.on('line', line => {
   if (!line.trim()) return;
   let message;
   try { message = JSON.parse(line); } catch { return; }
-  void handle(message);
+  void handle(message).catch(() => {});
 });
 lines.on('close', () => process.exit(0));

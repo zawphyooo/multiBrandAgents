@@ -174,6 +174,8 @@ export function createSecretStore({ dataDir, backend, fallback, platform = proce
           return { backend: primary.name };
         } catch {
           keychainFailed = true;
+          // Avoid leaving a stale rotated-out secret in Keychain that could later shadow the fallback file.
+          await primary.delete(ref).catch(() => {});
         }
       }
       try {
@@ -185,6 +187,9 @@ export function createSecretStore({ dataDir, backend, fallback, platform = proce
     },
     async get(ref) {
       assertRef(ref);
+      // If a fallback file entry exists (only happens when Keychain failed on set), prefer it over a potentially stale Keychain item.
+      const fallbackVal = await file.get(ref).catch(() => null);
+      if (fallbackVal) return fallbackVal;
       if (primary) {
         try {
           const value = await primary.get(ref);
@@ -193,7 +198,7 @@ export function createSecretStore({ dataDir, backend, fallback, platform = proce
           keychainFailed = true;
         }
       }
-      return file.get(ref).catch(() => null);
+      return null;
     },
     async delete(ref) {
       assertRef(ref);

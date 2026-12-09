@@ -59,11 +59,17 @@ export class ApprovalBroker extends EventEmitter {
   /** Called by the MCP callback route. Resolves to a Claude permission-prompt decision. */
   request(token, { tool, input, toolUseId } = {}) {
     let call;
-    for (const [known, value] of this.calls) if (safeEqual(known, token ?? '')) call = value;
+    let matchedToken;
+    if (typeof token === 'string') {
+      for (const [known, value] of this.calls) if (safeEqual(known, token)) { call = value; matchedToken = known; }
+    }
     if (!call) {
       const error = new Error('Invalid approval token.');
       error.status = 401;
       throw error;
+    }
+    if (this.pending.size >= 32) {
+      return Promise.resolve({ behavior: 'deny', message: 'Too many pending approval requests.' });
     }
     const name = clip(tool, 80) || 'tool';
     const cls = classifyTool('claude', name);
@@ -81,7 +87,7 @@ export class ApprovalBroker extends EventEmitter {
       const id = randomUUID();
       const createdAt = Date.now();
       const prompt = {
-        id, token, runId: call.runId, itemKey: call.itemKey, tool: name, target, class: cls, live: call.live,
+        id, token: matchedToken, runId: call.runId, itemKey: call.itemKey, tool: name, target, class: cls, live: call.live,
         input: input ?? {}, toolUseId, createdAt, expiresAt: createdAt + call.timeoutMs, resolve, call,
       };
       prompt.timer = setTimeout(

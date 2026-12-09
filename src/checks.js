@@ -194,22 +194,50 @@ export function redactText(value) {
 }
 
 /** Streaming redactor: holds back a short tail between chunks so a token split across chunks is still caught. */
-export function createRedactor({ holdBack = 256 } = {}) {
+export function createRedactor({ holdBack = 256, maxPending = 8192 } = {}) {
   let pending = '';
+  let suppressing = false;
   return {
     push(chunk) {
-      pending += String(chunk);
-      if (pending.length <= holdBack) return '';
+      let text = String(chunk);
+      let out = '';
+      if (suppressing) {
+        const ws = text.search(/[\s]/);
+        if (ws < 0) return '';
+        suppressing = false;
+        text = text.slice(ws);
+      }
+      pending += text;
+      if (pending.length <= holdBack) return out;
       // Cut at the last newline/space before the hold-back window, so no token straddles the cut.
       let cut = pending.length - holdBack;
       const ws = Math.max(pending.lastIndexOf('\n', cut), pending.lastIndexOf(' ', cut));
-      if (ws > 0) cut = ws + 1;
-      else return '';
-      const ready = pending.slice(0, cut);
-      pending = pending.slice(cut);
-      return redactText(ready);
+      if (ws > 0) {
+        cut = ws + 1;
+        const ready = pending.slice(0, cut);
+        pending = pending.slice(cut);
+        return out + redactText(ready);
+      }
+      if (pending.length > maxPending) {
+        // Long unbroken token with no whitespace boundary: emit overflow marker and suppress until next whitespace.
+        const nextWs = pending.search(/[\s]/);
+        if (nextWs > 0) {
+          const tail = pending.slice(nextWs);
+          pending = '';
+          return out + '[REDACTED-OVERFLOW]' + this.push(tail);
+        }
+        pending = '';
+        suppressing = true;
+        return out + '[REDACTED-OVERFLOW]';
+      }
+      return out;
     },
     flush() {
+      if (suppressing) {
+        suppressing = false;
+        pending = '';
+        return '';
+      }
       const rest = redactText(pending);
       pending = '';
       return rest;
@@ -320,7 +348,7 @@ export function runCommand({ argv, cwd, env, profile = null, timeoutMs = 15 * 60
       const identity = child.pid ? await identify(child.pid) : null;
       const info = { kind: 'process', pid: child.pid, identity, boot: bootId() };
       await onStart?.(info);
-      if (signal?.aborted) { child.stdin.end(); return; }
+      if (signal?.aborted) { aborted = true; child.stdin.end(); return; }
       signal?.addEventListener('abort', onAbort, { once: true });
       timer = setTimeout(() => { timedOut = true; void stopGroup(); }, timeoutMs);
       child.stdin.end('go\n');
@@ -376,10 +404,10 @@ function jailFor(ctx, { writeRoots, readAllow = [], hardDenyRead = [], hardDenyW
   });
 }
 
-/** Containment check for ./relative executables, against the checkout the row runs in. */
-function resolveRowArgv(row, checkout) {
+/** Containment check for ./relative executables, resolved against cwd and contained inside the checkout. */
+function resolveRowArgv(row, checkout, cwd = checkout) {
   if (row.exeKind !== 'relative') return [row.executable ?? row.argv[0], ...row.argv.slice(1)];
-  const abs = join(checkout, row.argv[0]);
+  const abs = join(cwd, row.argv[0]);
   let real;
   try { real = realpathSync(abs); } catch { throw new Error(`"${row.argv[0]}" does not exist in the checkout.`); }
   const realCheckout = realpathSync(checkout);
@@ -433,19 +461,23 @@ export async function ensureSetup(ctx, { sha, tree, existing = [], signal, onSte
       await onStep?.(record);
       const tmp = freshTmp(ctx, 'setup');
       const cwd = ctx.target.prefix ? join(buildPath, ctx.target.prefix) : buildPath;
-      const profile = row.mode === 'unjailed' ? null : jailFor(ctx, {
-        writeRoots: [nonceDir, paths.cache], readAllow: [paths.cache], tmp,
-        hardDenyRead: gateDenies(ctx, [paths.setupRoot, join(ctx.runDir, 'work'), join(ctx.runDir, 'review')]),
-        hardDenyWrite: [join(buildPath, '.git')], network: 'full', allowPs: row.allowPs,
-      });
-      const result = await runCommand({
-        argv: resolveRowArgv(row, buildPath), cwd, profile, signal, timeoutMs: row.timeoutMinutes * 60_000,
-        env: commandEnv({ tmp, pathDirs: ctx.pathDirs, cache: paths.cache, lifecycleDisabled: lifecycleScripts === 'disabled' && npmFamily.has(row.argv[0]) }),
-        logBytes: ctx.logBytes, identify: ctx.identify,
-        onStart: async info => { step.process = info; await onStep?.(record); },
-        onOutput: chunk => ctx.onOutput?.(`setup:${row.name}`, chunk),
-      });
-      rmSync(tmp, { recursive: true, force: true });
+      let result;
+      try {
+        const profile = row.mode === 'unjailed' ? null : jailFor(ctx, {
+          writeRoots: [nonceDir, paths.cache], readAllow: [paths.cache], tmp,
+          hardDenyRead: gateDenies(ctx, [paths.setupRoot, join(ctx.runDir, 'work'), join(ctx.runDir, 'review')]),
+          hardDenyWrite: [join(buildPath, '.git')], network: 'full', allowPs: row.allowPs,
+        });
+        result = await runCommand({
+          argv: resolveRowArgv(row, buildPath, cwd), cwd, profile, signal, timeoutMs: row.timeoutMinutes * 60_000,
+          env: commandEnv({ tmp, pathDirs: ctx.pathDirs, cache: paths.cache, lifecycleDisabled: lifecycleScripts === 'disabled' && npmFamily.has(row.argv[0]) }),
+          logBytes: ctx.logBytes, identify: ctx.identify,
+          onStart: async info => { step.process = info; await onStep?.(record); },
+          onOutput: chunk => ctx.onOutput?.(`setup:${row.name}`, chunk),
+        });
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
       const blob = ctx.blobs ? ctx.blobs.put(result.log, 'log') : null;
       Object.assign(step, {
         state: result.exitCode === 0 && !result.signal && !result.timedOut ? 'passed' : 'failed',
@@ -543,17 +575,21 @@ export async function runAttempt(ctx, { row, sha, setup, n, signal, onStart }) {
     }
     const tmp = freshTmp(ctx, 'check');
     const cwd = ctx.target.prefix ? join(attempt.checkout, ctx.target.prefix) : attempt.checkout;
-    const profile = row.mode === 'unjailed' ? null : jailFor(ctx, {
-      writeRoots: [attempt.dir], readAllow: [paths.cache], tmp,
-      hardDenyRead: gateDenies(ctx, [paths.setupRoot, paths.buildRoot, join(ctx.runDir, 'work'), join(ctx.runDir, 'review')]),
-      hardDenyWrite: [join(attempt.checkout, '.git'), paths.cache], network: row.network ?? ctx.policy.checkNetwork, allowPs: row.allowPs,
-    });
-    const result = await runCommand({
-      argv: resolveRowArgv(row, attempt.checkout), cwd, profile, signal, timeoutMs: row.timeoutMinutes * 60_000,
-      env: commandEnv({ tmp, pathDirs: ctx.pathDirs, cache: join(tmp, 'npm-cache') }), logBytes: ctx.logBytes, identify: ctx.identify,
-      onStart, onOutput: chunk => ctx.onOutput?.(`check:${row.name}`, chunk),
-    });
-    rmSync(tmp, { recursive: true, force: true });
+    let result;
+    try {
+      const profile = row.mode === 'unjailed' ? null : jailFor(ctx, {
+        writeRoots: [attempt.dir], readAllow: [paths.cache], tmp,
+        hardDenyRead: gateDenies(ctx, [paths.setupRoot, paths.buildRoot, join(ctx.runDir, 'work'), join(ctx.runDir, 'review')]),
+        hardDenyWrite: [join(attempt.checkout, '.git'), paths.cache], network: row.network ?? ctx.policy.checkNetwork, allowPs: row.allowPs,
+      });
+      result = await runCommand({
+        argv: resolveRowArgv(row, attempt.checkout, cwd), cwd, profile, signal, timeoutMs: row.timeoutMinutes * 60_000,
+        env: commandEnv({ tmp, pathDirs: ctx.pathDirs, cache: join(tmp, 'npm-cache') }), logBytes: ctx.logBytes, identify: ctx.identify,
+        onStart, onOutput: chunk => ctx.onOutput?.(`check:${row.name}`, chunk),
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
     const status = await ctx.git.treeStatus(attempt.gitDir, attempt.checkout);
     const artifacts = new Set((setup?.artifacts ?? []).map(p => p.replace(/\/$/, '')));
     const newFiles = status.untracked.filter(p => !artifacts.has(p.replace(/\/$/, '')) && ![...artifacts].some(a => p.startsWith(a + '/')));

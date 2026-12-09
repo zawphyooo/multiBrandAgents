@@ -209,18 +209,28 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
   root.addEventListener('input', syncDirty);
   root.addEventListener('change', syncDirty);
 
-  // Re-renders replace the whole view; the focused control (by position) and its caret survive them.
+  // Re-renders replace the whole view; the focused control (by stable label/position) and scroll survive them.
+  let rowObserver = null;
   const controlsOf = () => [...root.querySelectorAll('input, select, textarea, button, summary')];
+  const controlKey = node => {
+    const section = node.closest('.settings-section')?.id ?? '';
+    const card = node.closest('.settings-card')?.querySelector('h3')?.textContent?.trim() ?? '';
+    const label = node.closest('label')?.querySelector('.field-label')?.textContent?.trim() || node.getAttribute('aria-label') || node.textContent?.trim() || '';
+    return label ? `${section}|${card}|${node.tagName}|${label}` : '';
+  };
   function captureControl() {
     const active = document.activeElement;
-    if (!active || !root.contains(active)) return null;
+    const scroll = root.parentElement?.scrollTop ?? 0;
+    if (!active || !root.contains(active)) return { index: -1, key: '', start: null, end: null, scroll };
     const index = controlsOf().indexOf(active);
-    if (index < 0) return null;
-    return { index, start: active.selectionStart ?? null, end: active.selectionEnd ?? null, scroll: root.parentElement?.scrollTop ?? 0 };
+    return { index, key: controlKey(active), start: active.selectionStart ?? null, end: active.selectionEnd ?? null, scroll };
   }
   function restoreControl(saved) {
     if (!saved) return;
-    const target = controlsOf()[saved.index];
+    if (root.parentElement && typeof saved.scroll === 'number') root.parentElement.scrollTop = saved.scroll;
+    if (saved.index < 0 && !saved.key) return;
+    const all = controlsOf();
+    const target = (saved.key ? all.find(c => controlKey(c) === saved.key) : null) ?? all[saved.index];
     if (!target) return;
     target.focus({ preventScroll: true });
     if (saved.start !== null) {
@@ -597,7 +607,12 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       root.style.setProperty('--settings-row-h', `${height}px`);
       scroller?.style.setProperty('--settings-row-h', `${height}px`);
     };
-    if (typeof globalThis.ResizeObserver === 'function') new globalThis.ResizeObserver(syncRowHeight).observe(top);
+    rowObserver?.disconnect();
+    rowObserver = null;
+    if (typeof globalThis.ResizeObserver === 'function') {
+      rowObserver = new globalThis.ResizeObserver(syncRowHeight);
+      rowObserver.observe(top);
+    }
     requestAnimationFrame(syncRowHeight);
     if (state.warning) root.append(el('p', state.warning, 'warn-box'));
     if (state.secretStore?.fallbackInUse) root.append(el('p', state.secretStore.message, 'warn-box'));

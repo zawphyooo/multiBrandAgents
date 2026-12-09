@@ -1198,9 +1198,9 @@ export async function runProvider(provider, {
     function stop() {
       if (stopping || !child.pid) return;
       stopping = true;
-      groupSignal(child.pid, 'SIGINT');
-      timers.push(setTimeout(() => groupSignal(child.pid, 'SIGTERM'), 2500));
-      timers.push(setTimeout(() => groupSignal(child.pid, 'SIGKILL'), 5000));
+      try { groupSignal(child.pid, 'SIGINT'); } catch {}
+      timers.push(setTimeout(() => { try { groupSignal(child.pid, 'SIGTERM'); } catch {} }, 2500));
+      timers.push(setTimeout(() => { try { groupSignal(child.pid, 'SIGKILL'); } catch {} }, 5000));
     }
 
     function accept(line) {
@@ -1250,7 +1250,7 @@ export async function runProvider(provider, {
       if (child.pid) {
         const identity = await processIdentity(child.pid);
         onStart?.({ pid: child.pid, identity, cwd: runCwd });
-        if (!identity) {
+        if (!identity && child.exitCode === null && child.signalCode === null) {
           failure = 'Process identity could not be verified.';
           stop();
         }
@@ -1293,7 +1293,18 @@ export async function runProvider(provider, {
       const errorText = stderr + ' ' + JSON.stringify(terminal ?? {});
       const auth = /authentication|unauthori[sz]ed|invalid api key|not logged in|login required/i.test(errorText);
       const detail = terminal?.result?.error || terminal?.error?.message || terminal?.result || stderr.trim().split('\n').slice(-2).join(' ');
-      const shortDetail = typeof detail === 'string' && detail.trim() ? ` (${detail.trim().slice(0, 220)})` : '';
+      let cleanDetail = typeof detail === 'string' ? detail : '';
+      if (extraEnv) {
+        for (const val of Object.values(extraEnv)) {
+          if (typeof val === 'string' && val.length >= 6) cleanDetail = cleanDetail.split(val).join('[redacted]');
+        }
+      }
+      cleanDetail = cleanDetail
+        .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
+        .replace(/\b(?:sk|key|xai|gsk|pk|rk)-[A-Za-z0-9_-]{12,}/g, '[redacted]')
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .trim();
+      const shortDetail = cleanDetail ? ` (${cleanDetail.slice(0, 220)})` : '';
       return {
         state: 'failed',
         telemetry,

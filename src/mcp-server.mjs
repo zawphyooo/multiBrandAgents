@@ -85,9 +85,13 @@ export function createHandler(client = createClient()) {
   }
 
   return async function handle(message) {
+    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
     const { id, method, params } = message;
     const reply = result => (id === undefined ? null : { jsonrpc: '2.0', id, result });
     const fail = (code, msg) => (id === undefined ? null : { jsonrpc: '2.0', id, error: { code, message: msg } });
+    if (typeof method !== 'string') return fail(-32600, 'Invalid Request');
     if (method === 'initialize') {
       return reply({
         protocolVersion: params?.protocolVersion ?? '2025-06-18',
@@ -106,7 +110,7 @@ export function createHandler(client = createClient()) {
         return reply(text(error.message, true));
       }
     }
-    if (method?.startsWith('notifications/')) return null;
+    if (method.startsWith('notifications/')) return null;
     return fail(-32601, `Method not found: ${method}`);
   };
 }
@@ -123,7 +127,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) + '\n');
       return;
     }
-    const response = await handle(message);
-    if (response) process.stdout.write(JSON.stringify(response) + '\n');
+    try {
+      const response = await handle(message);
+      if (response) process.stdout.write(JSON.stringify(response) + '\n');
+    } catch (error) {
+      const id = message && typeof message === 'object' && !Array.isArray(message) ? message.id ?? null : null;
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: error?.message ?? 'Internal error' } }) + '\n');
+    }
   });
 }

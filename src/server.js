@@ -228,20 +228,19 @@ export async function startServer({
     }
     if (method === 'POST' && path === '/api/settings/confirm') {
       const input = await readBody(request);
-      const current = settingsStore.get();
       if (input.kind === 'custom') {
-        const agent = current.customAgents.find(item => item.id === input.id);
-        if (!agent) throw new Error('Unknown custom agent.');
-        if (input.hash !== commandHash(agent)) throw new Error('The command changed since it was shown. Review it again.');
         await settingsStore.mutate(draft => {
-          draft.settings.customAgents.find(item => item.id === input.id).confirmedCommandHash = input.hash;
+          const agent = draft.settings.customAgents.find(item => item.id === input.id);
+          if (!agent) throw new Error('Unknown custom agent.');
+          if (input.hash !== commandHash(agent)) throw new Error('The command changed since it was shown. Review it again.');
+          agent.confirmedCommandHash = input.hash;
         });
       } else if (input.kind === 'api') {
-        const entry = current.apiProviders.find(item => item.id === input.id);
-        if (!entry) throw new Error('Unknown API provider.');
-        if (input.host !== hostOf(entry.baseUrl)) throw new Error('The host changed since it was shown. Review it again.');
         await settingsStore.mutate(draft => {
-          draft.settings.apiProviders.find(item => item.id === input.id).confirmedHost = input.host;
+          const entry = draft.settings.apiProviders.find(item => item.id === input.id);
+          if (!entry) throw new Error('Unknown API provider.');
+          if (input.host !== hostOf(entry.baseUrl)) throw new Error('The host changed since it was shown. Review it again.');
+          entry.confirmedHost = input.host;
         });
       } else {
         throw new Error('Unknown confirmation kind.');
@@ -289,7 +288,8 @@ export async function startServer({
       const result = await listApiModels(entry, { apiKey, fetchImpl });
       if (result.ok) {
         await settingsStore.mutate(draft => {
-          draft.settings.apiProviders.find(item => item.id === entry.id).models = result.models;
+          const target = draft.settings.apiProviders.find(item => item.id === entry.id);
+          if (target) target.models = result.models;
         });
       }
       return json(response, 200, result);

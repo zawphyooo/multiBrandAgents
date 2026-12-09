@@ -122,15 +122,12 @@ function setConnection(key) {
 // After a disconnect the page keeps its last view but says so; the marker clears only after a refresh succeeds.
 function syncStale() {
   $('connection').classList.toggle('is-stale', connectionStale);
-  if (connectionStale) i18nText($('connection'), 'conn.stale');
+  if (connectionStale && connectionKey === 'conn.connected') i18nText($('connection'), 'conn.stale');
+  else i18nText($('connection'), connectionKey);
 }
 function markStale(on) {
   connectionStale = on;
-  if (on) syncStale();
-  else {
-    $('connection').classList.remove('is-stale');
-    i18nText($('connection'), connectionKey);
-  }
+  syncStale();
 }
 
 async function api(path, data, method) {
@@ -1224,8 +1221,10 @@ function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec,
   const right = el('div', null, 'toolbar-group');
   const btnRendered = el('button', t('doc.rendered'), 'seg-btn' + (mode === 'rendered' ? ' active' : ''));
   btnRendered.type = 'button';
+  btnRendered.setAttribute('aria-pressed', String(mode === 'rendered'));
   const btnRaw = el('button', t('doc.source'), 'seg-btn' + (mode === 'raw' ? ' active' : ''));
   btnRaw.type = 'button';
+  btnRaw.setAttribute('aria-pressed', String(mode === 'raw'));
 
   const bodyWrap = el('div');
   let currentView = mode;
@@ -1243,7 +1242,9 @@ function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec,
     currentView = currentMode;
     viewModes[key] = currentMode;
     btnRendered.classList.toggle('active', currentMode === 'rendered');
+    btnRendered.setAttribute('aria-pressed', String(currentMode === 'rendered'));
     btnRaw.classList.toggle('active', currentMode === 'raw');
+    btnRaw.setAttribute('aria-pressed', String(currentMode === 'raw'));
     if (translateUi) translateUi.fill(bodyWrap, paint);
     else {
       bodyWrap.replaceChildren();
@@ -2844,6 +2845,34 @@ const runModeKeys = {
   consensus: tk('flow.meta.mode.consensus'), workflow: tk('flow.meta.mode.workflow'), review: tk('flow.meta.mode.review'), 'review-revise': tk('flow.meta.mode.reviewRevise'),
 };
 
+function renderTabButtons(tabsEl, contentEl, tabDefs, onSelect) {
+  tabsEl.replaceChildren(...tabDefs.map(def => {
+    const selected = def.id === activeTab;
+    const b = el('button', def.label, 'tab-btn');
+    b.type = 'button';
+    b.id = `detail-tab-${def.id}`;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', String(selected));
+    b.setAttribute('aria-controls', 'tab-content');
+    b.tabIndex = selected ? 0 : -1;
+    b.onclick = () => onSelect(def.id);
+    b.onkeydown = event => {
+      const idx = tabDefs.findIndex(item => item.id === def.id);
+      let next = -1;
+      if (event.key === 'ArrowRight') next = (idx + 1) % tabDefs.length;
+      else if (event.key === 'ArrowLeft') next = (idx - 1 + tabDefs.length) % tabDefs.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = tabDefs.length - 1;
+      if (next < 0) return;
+      event.preventDefault();
+      onSelect(tabDefs[next].id);
+      document.getElementById(`detail-tab-${tabDefs[next].id}`)?.focus();
+    };
+    return b;
+  }));
+  contentEl.setAttribute('aria-labelledby', `detail-tab-${activeTab}`);
+}
+
 function renderRun(run) {
   const prevId = currentRun?.id;
   const prevState = currentRun?.state;
@@ -2942,14 +2971,7 @@ function renderRun(run) {
       ...(impl.report ? [{ id: 'impl-report', label: t('impl.tab.report') }] : []),
     ];
     if (!userPickedTab || !tabDefs.some(d => d.id === activeTab)) activeTab = 'impl';
-    tabsEl.replaceChildren(...tabDefs.map(def => {
-      const b = el('button', def.label, 'tab-btn');
-      b.type = 'button';
-      b.setAttribute('role', 'tab');
-      b.setAttribute('aria-selected', String(def.id === activeTab));
-      b.onclick = () => { activeTab = def.id; userPickedTab = true; renderRun(currentRun); };
-      return b;
-    }));
+    renderTabButtons(tabsEl, contentEl, tabDefs, id => { activeTab = id; userPickedTab = true; renderRun(currentRun); });
     const ctx = implCtx();
     // Gate rebuilds on a content signature so unrelated SSE refreshes never wipe merge previews, inputs, or diff fetches.
     const sig = activeTab === 'code-diff'
@@ -2994,20 +3016,7 @@ function renderRun(run) {
       if (!tabDefs.some(t => t.id === activeTab)) activeTab = tabDefs[0].id;
     }
 
-    tabsEl.replaceChildren(
-      ...tabDefs.map(t => {
-        const b = el('button', t.label, 'tab-btn');
-        b.type = 'button';
-        b.setAttribute('role', 'tab');
-        b.setAttribute('aria-selected', String(t.id === activeTab));
-        b.onclick = () => {
-          activeTab = t.id;
-          userPickedTab = true;
-          renderRun(currentRun);
-        };
-        return b;
-      }),
-    );
+    renderTabButtons(tabsEl, contentEl, tabDefs, id => { activeTab = id; userPickedTab = true; renderRun(currentRun); });
 
     const consensusSig = activeTab === 'implement'
       ? `implement|${run.id}|${c.settledPlan?.hash ?? ''}|${implDrafts.get(`entry:${run.id}`) ? 1 : 0}|${implEnabled ? 1 : 0}|${lastRuns.filter(r => r.planOf === run.id).map(r => `${r.id}:${r.state}`).join(',')}|${getLanguage()}`
@@ -3102,19 +3111,7 @@ function renderRun(run) {
       ...(docs.length >= 2 ? [{ id: 'diff', label: t('tab.compareDiff') }] : []),
     ];
     if (!tabDefs.some(t => t.id === activeTab)) activeTab = 'steps';
-    tabsEl.replaceChildren(
-      ...tabDefs.map(t => {
-        const b = el('button', t.label, 'tab-btn');
-        b.type = 'button';
-        b.setAttribute('aria-selected', String(t.id === activeTab));
-        b.onclick = () => {
-          activeTab = t.id;
-          userPickedTab = true;
-          renderRun(currentRun);
-        };
-        return b;
-      }),
-    );
+    renderTabButtons(tabsEl, contentEl, tabDefs, id => { activeTab = id; userPickedTab = true; renderRun(currentRun); });
     const classicSig = `classic|${activeTab}|${run.id}|${runSig}|${getLanguage()}`;
     if (contentEl.dataset.sig !== classicSig) {
       contentEl.dataset.sig = classicSig;
@@ -3188,7 +3185,7 @@ function updateHistoryRow(row, entry, activeId) {
   rename.setAttribute('aria-label', `${t('run.rename')}: ${entry.title}`);
 }
 
-// Inline rename inside the history item: Enter saves, Esc cancels, focus returns to the pencil.
+// Inline rename inside the history item: Enter/Save commits, Esc/Cancel/blur-outside cancels.
 function startHistoryRename(row) {
   const id = row.dataset.runId;
   if (editingHistoryId) return;
@@ -3201,43 +3198,64 @@ function startHistoryRename(row) {
   input.maxLength = 120;
   input.value = original;
   input.setAttribute('aria-label', t('run.renameLabel'));
+  const saveBtn = el('button', t('common.save'), 'small-btn primary');
+  saveBtn.type = 'button';
+  const cancelBtn = el('button', t('common.cancel'), 'small-btn');
+  cancelBtn.type = 'button';
+  const actions = el('div', null, 'history-rename-actions');
+  actions.append(saveBtn, cancelBtn);
   const error = el('p', null, 'field-error');
   error.setAttribute('role', 'alert');
   error.hidden = true;
   row.classList.add('is-editing');
-  row.replaceChildren(input, error);
+  row.replaceChildren(input, actions, error);
   input.focus();
   input.select();
+  let saving = false;
   const finish = (focusBack = true) => {
+    if (editingHistoryId !== id) return;
     editingHistoryId = null;
     row.classList.remove('is-editing');
     row.replaceChildren(btn, renameBtn);
     void refresh().catch(report);
     if (focusBack) renameBtn.focus();
   };
-  input.addEventListener('keydown', async event => {
+  const commit = async () => {
+    if (saving) return;
+    const value = input.value.trim();
+    if (!value || value === original) {
+      finish();
+      return;
+    }
+    saving = true;
+    input.disabled = saveBtn.disabled = cancelBtn.disabled = true;
+    try {
+      await renameRun(id, value);
+      finish();
+    } catch (failure) {
+      saving = false;
+      input.disabled = saveBtn.disabled = cancelBtn.disabled = false;
+      error.textContent = failure.message;
+      error.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+    }
+  };
+  saveBtn.onclick = () => void commit();
+  cancelBtn.onclick = () => finish(true);
+  row.addEventListener('focusout', event => {
+    if (saving) return;
+    if (event.relatedTarget && row.contains(event.relatedTarget)) return;
+    finish(false);
+  });
+  input.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      finish();
+      finish(true);
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      const value = input.value.trim();
-      if (!value || value === original) {
-        finish();
-        return;
-      }
-      input.disabled = true;
-      try {
-        await renameRun(id, value);
-        finish();
-      } catch (failure) {
-        input.disabled = false;
-        error.textContent = failure.message;
-        error.hidden = false;
-        input.setAttribute('aria-invalid', 'true');
-        input.focus();
-      }
+      void commit();
     }
   });
 }
@@ -3418,6 +3436,7 @@ const settingsView = createSettingsView({
 $('open-settings').onclick = async () => {
   currentId = null;
   currentRun = null;
+  for (const item of document.querySelectorAll('#history .history-item[aria-current]')) item.removeAttribute('aria-current');
   leaveFlow();
   $('composer').hidden = true;
   $('detail').hidden = true;
@@ -3605,12 +3624,17 @@ function applyPromptSuggestions(prompts) {
     chip.type = 'button';
     chip.title = suggestion.task;
     if (index === 0 && filledTask) chip.classList.add('active');
+    chip.setAttribute('aria-pressed', String(index === 0 && filledTask));
     chip.onclick = () => {
       const current = $('request').value.trim();
       if (current && current !== autoFilled.request && !confirm(t('suggest.replaceConfirm'))) return;
       autoFilled.request = '';
       fillBox('request', suggestion.task);
-      for (const other of chips.children) other.classList.toggle('active', other === chip);
+      for (const other of chips.children) {
+        const isThis = other === chip;
+        other.classList.toggle('active', isThis);
+        other.setAttribute('aria-pressed', String(isThis));
+      }
       $('request').focus();
     };
     chips.append(chip);

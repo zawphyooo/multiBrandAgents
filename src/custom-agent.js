@@ -97,9 +97,9 @@ export async function runCustomAgent(agent, {
     const stop = () => {
       if (stopping || !child.pid) return;
       stopping = true;
-      groupSignal(child.pid, 'SIGINT');
-      timers.push(setTimeout(() => groupSignal(child.pid, 'SIGTERM'), 2500));
-      timers.push(setTimeout(() => groupSignal(child.pid, 'SIGKILL'), 5000));
+      try { groupSignal(child.pid, 'SIGINT'); } catch {}
+      timers.push(setTimeout(() => { try { groupSignal(child.pid, 'SIGTERM'); } catch {} }, 2500));
+      timers.push(setTimeout(() => { try { groupSignal(child.pid, 'SIGKILL'); } catch {} }, 5000));
     };
 
     const acceptLine = line => {
@@ -164,7 +164,7 @@ export async function runCustomAgent(agent, {
       if (child.pid) {
         const identity = await processIdentity(child.pid);
         onStart?.({ pid: child.pid, identity, cwd: scratchDir });
-        if (!identity && process.platform === 'darwin') {
+        if (!identity && process.platform === 'darwin' && child.exitCode === null && child.signalCode === null) {
           failure = 'Process identity could not be verified.';
           stop();
         }

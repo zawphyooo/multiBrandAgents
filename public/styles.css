@@ -199,6 +199,7 @@ textarea { resize: vertical; font: 0.88rem/1.55 ui-monospace, monospace; }
 }
 .strategy-grid legend, .mode legend { font-weight: 650; padding: 0; margin-bottom: 0.45rem; font-size: 0.9rem; }
 .strategy-card {
+  position: relative;
   margin: 0;
   padding: 0.85rem 1rem;
   border: 1px solid var(--line);
@@ -210,7 +211,18 @@ textarea { resize: vertical; font: 0.88rem/1.55 ui-monospace, monospace; }
   gap: 0.35rem;
   font-weight: 400;
 }
-.strategy-card input { display: none; }
+.strategy-card input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+.strategy-card:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .strategy-card:has(input:checked) {
   border-color: var(--lime);
   background: linear-gradient(180deg, rgba(204, 242, 121, 0.09), var(--panel));
@@ -1431,3 +1443,6 @@ legend.has-tip::after { content: " ⓘ"; color: var(--muted, #8a8f98); font-size
   .git-graph-panel:not(.gg-inline) { order: -1; flex: none; max-width: none; position: static; max-height: 60vh; }
   .workspace.flow-active > #detail > .run-body { display: block; }
 }
+
+.local.is-stale { color: var(--amber); }
+.history-rename-actions { display: flex; gap: 4px; margin-top: 4px; }

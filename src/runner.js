@@ -657,7 +657,6 @@ export class Runner extends EventEmitter {
   }
 
   delete(id) {
-    this.renamed.delete(id);
     const run = this.get(id);
     if (this.active?.id === id || ['running', 'queued'].includes(run.state) || hasAnyLock(run)) {
       throw new Error('Stop the active run before deleting it.');
@@ -673,6 +672,7 @@ export class Runner extends EventEmitter {
       this.db.exec('ROLLBACK');
       throw err;
     }
+    this.renamed.delete(id);
     this.#clearLiveStream(id);
     this.#removeRunContext(id);
     this.emit('update', id);
@@ -2015,6 +2015,7 @@ export class Runner extends EventEmitter {
       if (provider) {
         c.initialDraft.provider = provider;
         c.initialDraft.model = model;
+        delete c.initialDraft.effort;
       }
       c.initialDraft.state = 'pending';
       delete c.initialDraft.message;
@@ -2028,6 +2029,7 @@ export class Runner extends EventEmitter {
           if (provider && (!slotId || rev.slotId === slotId)) {
             rev.provider = provider;
             rev.model = model;
+            delete rev.effort;
             rev.label = model ? `${this.#name(provider)} (${model})` : this.#name(provider);
           }
           rev.state = 'pending';
@@ -2043,6 +2045,7 @@ export class Runner extends EventEmitter {
         if (provider) {
           roundObj.revision.provider = provider;
           roundObj.revision.model = model;
+          delete roundObj.revision.effort;
         }
         roundObj.revision.state = 'pending';
         delete roundObj.revision.message;

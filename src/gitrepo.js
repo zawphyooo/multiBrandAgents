@@ -4,7 +4,7 @@
 // at the start of every source-side operation. The module never runs push, fetch, pull, clone, remote or submodule.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -729,8 +729,9 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
         const has = (await git([`--git-dir=${repo.gitDir}`, 'rev-parse', '--verify', '-q', `${sha}:${path}`], { allowFail: true })).code === 0;
         if (has) await git([...wt(repo), 'checkout', '-q', sha, '--', `:(literal)${path}`], { cwd: repo.work });
         else {
-          await git([...wt(repo), 'rm', '-q', '--cached', '--ignore-unmatch', '--', `:(literal)${path}`], { cwd: repo.work });
-          rmSync(join(repo.work, path), { force: true });
+          await git([...wt(repo), 'rm', '-q', '--cached', '--ignore-unmatch', '-r', '--', `:(literal)${path}`], { cwd: repo.work });
+          const target = resolve(repo.work, path);
+          if (within(repo.work, target) && target !== repo.work) rmSync(target, { recursive: true, force: true });
         }
       }
     });
@@ -1019,7 +1020,16 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   async function writePaths(facts, profile, commit, entries, which) {
     const present = entries.filter(m => !/^0+$/.test(which === 'new' ? m.newOid : m.oldOid));
     const absent = entries.filter(m => /^0+$/.test(which === 'new' ? m.newOid : m.oldOid));
-    for (const m of absent) rmSync(join(facts.toplevel, m.path), { force: true });
+    for (const m of absent) {
+      const target = join(facts.toplevel, m.path);
+      rmSync(target, { force: true });
+      // Prune newly empty parent directories up to toplevel so file<->dir replacements don't fail checkout-index with EISDIR.
+      let parent = dirname(target);
+      while (parent !== facts.toplevel && within(facts.toplevel, parent)) {
+        try { rmdirSync(parent); } catch { break; }
+        parent = dirname(parent);
+      }
+    }
     if (!present.length) return;
     const tmpIndex = join(facts.gitDir, `index.mba-${which}-${randomBytes(4).toString('hex')}`);
     try {
@@ -1077,7 +1087,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
         if (ops.length) refused.push({ id: 'operation', message: `An operation is in progress (${ops.join(', ')}).` });
         const status = parseStatusV2((await src(facts, profile, 'status', ['--porcelain=v2', '-z', '-uall', '--ignored', '--ignore-submodules=none'], { env: { ...gitEnv, GIT_OPTIONAL_LOCKS: '0' } })).stdout);
         const paths = manifest.map(m => m.path);
-        const bad = status.filter(s => paths.some(p => overlaps(p, s.path))).map(s => s.path);
+        const bad = status.filter(s => paths.some(p => overlaps(p, s.path) || (s.orig && overlaps(p, s.orig)))).map(s => s.path);
         if (bad.length) refused.push({ id: 'overlap', message: 'Files that this merge changes were modified or created.', paths: bad });
         const tracked = new Set(splitZ((await src(facts, profile, 'ls-files', ['-z'], { env: { ...gitEnv, GIT_OPTIONAL_LOCKS: '0' } })).stdout));
         const strays = [];

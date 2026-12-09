@@ -25,7 +25,7 @@ export function createClient({
     }
     return secrets;
   }
-  async function api(method, path, body) {
+  async function api(method, path, body, retried = false) {
     const { session, csrf } = await auth();
     let response;
     try {
@@ -36,6 +36,10 @@ export function createClient({
       });
     } catch {
       throw new Error(`MBA is not running at ${origin}. Start it with "npm start" in the MBA folder.`);
+    }
+    if (response.status === 401 && !retried) {
+      secrets = null;
+      return api(method, path, body, true);
     }
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error ?? `MBA answered HTTP ${response.status}.`);
