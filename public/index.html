@@ -31,6 +31,7 @@
         <button id="nav-toggle" type="button" class="small-btn nav-toggle" aria-expanded="false" aria-controls="nav-body"><span data-i18n="nav.toggle">Runs &amp; providers</span> <span aria-hidden="true">▾</span></button>
       </div>
       <div id="nav-body" class="nav-body">
+        <input id="history-filter" class="history-filter" type="search" data-i18n-placeholder="history.filterPlaceholder" placeholder="Filter runs…" autocomplete="off" hidden>
         <nav id="history" data-i18n-aria-label="history.title" aria-label="Run history"></nav>
         <div class="providers">
           <div class="aside-title">
@@ -102,7 +103,7 @@
             </div>
           </div>
 
-          <details class="advanced" id="local-folder" open>
+          <details class="advanced" id="local-folder">
             <summary id="folder-summary">Study folders &amp; codebase access (optional)</summary>
             <p class="help" data-i18n="folders.help">Add up to 5 folders. The first one drives prompt suggestions and the linked plan file; each folder has its own access mode and reference files. Reference file limits apply to the total across folders.</p>
             <label for="folder-path" data-i18n="folders.pathLabel">Local repository / folder path</label>

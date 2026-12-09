@@ -150,6 +150,15 @@ export function createFlowView({
   followMore.hidden = true;
   followButton.append(followLabel, followDot, followMore);
   const overviewButton = button('flow.toolbar.overview');
+  const finalPlanButton = button('flow.toolbar.finalPlan', 'small-btn primary');
+  finalPlanButton.hidden = true;
+  const shortcutsDetails = h('details', 'flow-help');
+  const shortcutsSummary = h('summary', 'small-btn flow-help-btn', '?');
+  i18nAttr(shortcutsSummary, 'title', 'flow.toolbar.shortcuts');
+  i18nAttr(shortcutsSummary, 'aria-label', 'flow.toolbar.shortcuts');
+  const shortcutsBody = h('p', 'flow-help-body');
+  i18nText(shortcutsBody, 'flow.shortcuts.help');
+  shortcutsDetails.append(shortcutsSummary, shortcutsBody);
   const fullscreenButton = h('button', 'small-btn flow-fullscreen-btn');
   fullscreenButton.type = 'button';
   fullscreenButton.setAttribute('aria-pressed', 'false');
@@ -191,7 +200,7 @@ export function createFlowView({
   const foldButton = button('flow.rounds.fold');
   foldButton.hidden = true;
   roundNav.append(roundChips, foldButton);
-  toolbar.append(zoomGroup, followButton, overviewButton, roundNav, fullscreenButton);
+  toolbar.append(zoomGroup, followButton, overviewButton, finalPlanButton, roundNav, shortcutsDetails, fullscreenButton);
 
   const main = h('div', 'flow-main');
   const canvas = h('div', 'flow-canvas');
@@ -217,10 +226,17 @@ export function createFlowView({
   const heading = h('h2', 'flow-panel-title');
   heading.id = 'flow-panel-title';
   heading.tabIndex = -1;
+  const panelActions = h('span', 'flow-panel-actions');
+  let drawerWide = false;
+  const wideButton = h('button', 'small-btn flow-wide-btn');
+  wideButton.type = 'button';
+  wideButton.setAttribute('aria-pressed', 'false');
+  i18nText(wideButton, 'flow.panel.wide');
   const closeButton = h('button', 'small-btn flow-close-btn');
   closeButton.type = 'button';
   i18nText(closeButton, 'flow.panel.close');
-  panelHead.append(heading, closeButton);
+  panelActions.append(wideButton, closeButton);
+  panelHead.append(heading, panelActions);
   // Feedback that travels with the panel: Needs-you summary, progress/success (polite) and blocking errors (alert).
   const panelDecision = h('div', 'flow-panel-decision');
   panelDecision.setAttribute('role', 'status');
@@ -1061,14 +1077,17 @@ export function createFlowView({
       onCompactChange(true);
     }
     const width = main.clientWidth;
-    let drawer = clamp(Math.round(0.34 * width), DRAWER_MIN, DRAWER_MAX);
-    if (width - DRAWER_GAP - drawer < need()) drawer = Math.max(DRAWER_MIN, width - DRAWER_GAP - need());
-    if (room() < DRAWER_MIN) {
+    const maxW = drawerWide ? Math.max(DRAWER_MAX, Math.min(680, Math.round(0.54 * width))) : DRAWER_MAX;
+    const targetRatio = drawerWide ? 0.48 : 0.34;
+    let drawer = clamp(Math.round(targetRatio * width), DRAWER_MIN, maxW);
+    if (!drawerWide && width - DRAWER_GAP - drawer < need()) drawer = Math.max(DRAWER_MIN, width - DRAWER_GAP - need());
+    if (room() < DRAWER_MIN || (drawerWide && width - DRAWER_GAP - drawer < need())) {
       // Overlay: the canvas keeps its width and the drawer covers its right edge; selection reveal uses the free part.
-      drawer = clamp(Math.round(0.45 * width), DRAWER_MIN, DRAWER_MAX);
+      drawer = clamp(Math.round((drawerWide ? 0.56 : 0.45) * width), DRAWER_MIN, maxW);
       root.classList.add('flow-drawer-overlay');
       obscured = drawer + DRAWER_GAP;
     }
+    root.classList.toggle('flow-drawer-wide', drawerWide);
     root.style.setProperty('--flow-drawer-w', px(drawer));
     root.dataset.drawer = root.classList.contains('flow-drawer-overlay') ? 'overlay' : 'docked';
   }
@@ -1249,14 +1268,27 @@ export function createFlowView({
   canvas.addEventListener('click', event => {
     if (!graph || handledClicks.has(event) || event.target.closest?.('[data-node-id]')) return;
     if (now() < suppressClickUntil) return;
-    select('overview', { focusHeading: false });
+    if (state?.open) closePanel({ restoreFocusToNode: false });
   });
   world.addEventListener('focusin', event => {
     const el = event.target.closest?.('[data-node-id]');
     if (el && state && graph) noteFocus(el.dataset.nodeId);
   });
   closeButton.addEventListener('click', () => closePanel());
+  wideButton.addEventListener('click', () => {
+    drawerWide = !drawerWide;
+    wideButton.setAttribute('aria-pressed', String(drawerWide));
+    i18nText(wideButton, drawerWide ? 'flow.panel.narrow' : 'flow.panel.wide');
+    if (state?.open && !narrow) {
+      placeDrawer();
+      relayout('panel');
+    }
+  });
   overviewButton.addEventListener('click', () => select('overview'));
+  finalPlanButton.addEventListener('click', () => {
+    if (graph?.index?.has('outcome')) goToNode('outcome');
+    else select('overview');
+  });
   fitButton.addEventListener('click', () => fitAll());
   followButton.addEventListener('click', () => applyViewport('follow'));
   fullscreenButton.addEventListener('click', () => onFullscreenToggle());
@@ -1555,6 +1587,11 @@ export function createFlowView({
       }
       lastTopologyKey = topologyKey;
       renderStatus();
+      const hasFinalPlan = Boolean(
+        (run.mode === 'consensus' && run.consensus?.settledPlan) ||
+        (run.mode === 'implement' && ['awaiting-approval', 'completed'].includes(run.state)),
+      );
+      finalPlanButton.hidden = !hasFinalPlan;
       renderPanel();
       const focusChanged = graph.focus.sig !== lastFocusSig;
       lastFocusSig = graph.focus.sig;

@@ -8,8 +8,8 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync,
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-// Keep gitEnv self-contained (same allowlist as providers.js baseEnv) to avoid circular imports with local-files.js -> providers.js.
-const gitBaseEnv = Object.fromEntries(
+// Keep baseEnv self-contained (same allowlist as providers.js) to avoid circular imports with local-files.js -> providers.js.
+const baseEnv = Object.fromEntries(
   ['HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL', 'SystemRoot', 'LOCALAPPDATA', 'USERPROFILE', 'TEMP', 'TMP']
     .filter(key => process.env[key] !== undefined)
     .map(key => [key, process.env[key]]),
@@ -42,14 +42,14 @@ function findGit() {
     } catch {}
   }
   try {
-    const found = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8', env: gitBaseEnv }).trim();
+    const found = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8', env: baseEnv }).trim();
     if (isAbsolute(found)) return found;
   } catch {}
   return null;
 }
 
 export const gitEnv = {
-  ...gitBaseEnv,
+  ...baseEnv,
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',

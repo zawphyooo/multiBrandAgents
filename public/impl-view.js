@@ -162,6 +162,11 @@ function liveStreamBox(run, streamKey, ctx) {
   return wrap;
 }
 
+function mdBlock(text, ctx) {
+  if (typeof ctx.renderMarkdown === 'function') return ctx.renderMarkdown(text ?? '');
+  return pre(text ?? '', 'impl-md');
+}
+
 function buildReviewItem(review, ctx, { run, batch } = {}) {
   const card = el('div', null, `impl-review st-${review.state}`);
   const head = el('div', null, 'impl-gate-head');
@@ -170,7 +175,7 @@ function buildReviewItem(review, ctx, { run, batch } = {}) {
   card.append(head);
   if (review.state === 'running' && run && batch) card.append(liveStreamBox(run, `${batch.id}-${review.slotId}`, ctx));
   if (review.summary) card.append(el('p', review.summary));
-  if (review.blockingSection && !review.settled) card.append(pre(review.blockingSection, 'impl-md'));
+  if (review.blockingSection && !review.settled) card.append(mdBlock(review.blockingSection, ctx));
   if (review.message) card.append(el('p', review.message, 'help impl-warn'));
   if (review.coverage?.omitted?.length) card.append(el('p', ctx.t('impl.unreviewed', { list: review.coverage.omitted.join(', ') }), 'help'));
   return card;
@@ -823,7 +828,7 @@ export function buildImplementTimeline(run, ctx) {
       if (pass.state === 'running') card.append(liveStreamBox(run, pass.id, ctx));
       if (pass.notes?.text) {
         const d = el('details');
-        d.append(el('summary', ctx.t('impl.pass.notes')), pre(pass.notes.text, 'impl-md'));
+        d.append(el('summary', ctx.t('impl.pass.notes')), mdBlock(pass.notes.text, ctx));
         card.append(d);
       }
       for (const w of pass.warnings ?? []) card.append(el('p', `${ctx.t(warningKeys[w.id] ?? w.id)}: ${(w.paths ?? []).join(', ')}`, 'help'));
@@ -870,14 +875,14 @@ export function renderImplementDetails(view, run, host, ctx) {
     const link = button(ctx.t('impl.openPlanRun'), () => ctx.show(run.planOf));
     host.append(link);
   } else if (kind === 'plan') {
-    host.append(pre(impl.plan?.text ?? '', 'impl-md'));
+    host.append(mdBlock(impl.plan?.text ?? '', ctx));
   } else if (kind === 'prepare') {
     host.append(buildWorkspaceSummary(run, ctx));
   } else if (kind === 'implement' && round) {
     for (const pass of round.passes ?? []) {
       host.append(el('h4', `${ctx.t(passKeys[pass.kind] ?? 'impl.pass.fixUser')} · ${ctx.stateLabel(pass.state)}${pass.sha ? ` · ${pass.sha.slice(0, 12)}` : ''}`));
       if (pass.state === 'running') host.append(liveStreamBox(run, pass.id, ctx));
-      if (pass.notes?.text) host.append(pre(pass.notes.text, 'impl-md'));
+      if (pass.notes?.text) host.append(mdBlock(pass.notes.text, ctx));
       if (pass.message) host.append(el('p', pass.message, 'help impl-warn'));
       for (const w of pass.warnings ?? []) host.append(el('p', `${ctx.t(warningKeys[w.id] ?? w.id)}: ${(w.paths ?? []).join(', ')}`, 'help'));
     }
@@ -895,14 +900,14 @@ export function renderImplementDetails(view, run, host, ctx) {
       host.append(el('h4', ctx.t('impl.batch.title', { id: batch.id, kind: batch.kind })), buildReviewItem(review, ctx, { run, batch }));
       if (review.artifact?.text) {
         const d = el('details');
-        d.append(el('summary', ctx.t('impl.review.full')), pre(review.artifact.text, 'impl-md'));
+        d.append(el('summary', ctx.t('impl.review.full')), mdBlock(review.artifact.text, ctx));
         host.append(d);
       }
     }
   } else if (kind === 'outcome') {
     if (impl.report) {
       const d = el('details');
-      d.append(el('summary', ctx.t('impl.report')), pre(impl.report, 'impl-md'));
+      d.append(el('summary', ctx.t('impl.report')), mdBlock(impl.report, ctx));
       host.append(d);
     }
   }

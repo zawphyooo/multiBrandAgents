@@ -1222,6 +1222,12 @@ export const en = {
   "list.outcome.unsettled": "Max rounds reached: choose how to continue",
   "list.outcome.budget": "Model call budget reached: choose how to continue",
   "list.outcome.jump": "↓ Go to the decision",
+  "history.filterPlaceholder": "Filter runs…",
+  "flow.panel.wide": "Widen",
+  "flow.panel.narrow": "Compact",
+  "flow.toolbar.finalPlan": "Final plan",
+  "flow.toolbar.shortcuts": "Shortcuts",
+  "flow.shortcuts.help": "F: Follow · 0: Fit · +/−: Zoom · [/]: Rounds · Esc: Close",
 };
 
 export const my = {
@@ -2345,4 +2351,10 @@ export const my = {
   "list.outcome.unsettled": "Round အများဆုံး ပြည့်ပါပြီ — ဘယ်လို ဆက်မလဲ ရွေးပါ",
   "list.outcome.budget": "Model call budget ပြည့်ပါပြီ — ဘယ်လို ဆက်မလဲ ရွေးပါ",
   "list.outcome.jump": "↓ ဆုံးဖြတ်ရမည့်နေရာသို့ သွားရန်",
+  "history.filterPlaceholder": "Run များကို စစ်ထုတ်ပါ…",
+  "flow.panel.wide": "ချဲ့ကြည့်မည်",
+  "flow.panel.narrow": "ကျဉ်းမည်",
+  "flow.toolbar.finalPlan": "နောက်ဆုံး Plan",
+  "flow.toolbar.shortcuts": "ဖြတ်လမ်းခလုတ်များ",
+  "flow.shortcuts.help": "F: လိုက်ကြည့် · 0: ချိန်ညှိ · +/−: ချဲ့/ကျဉ်း · [/]: Round · Esc: ပိတ်",
 };

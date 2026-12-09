@@ -56,6 +56,11 @@ function implCtx() {
     copyText, show, notice, report, confirm: text => window.confirm(text),
     refresh: async () => { await refresh(); },
     openDoc: viewId => flowView?.openDoc(viewId),
+    renderMarkdown: text => {
+      const node = el('div', null, 'md-view');
+      node.innerHTML = renderMarkdownSafe(text ?? '');
+      return node;
+    },
   };
 }
 // Run/step/provider state words are translated; unknown values fall back to the raw value.
@@ -653,7 +658,10 @@ function updateEstimate() {
     perToken: id => Boolean(capabilities.find(c => c.provider === id)?.perToken),
   });
   $('call-estimate').textContent = describeEstimate(estimate, id => names[id] ?? id);
-  $('call-summary').textContent = tn('estimate.calls', estimate.calls) + (estimate.budget ? t('estimate.budget', { budget: estimate.budget }) : '');
+  const summaryParts = selection.strategy === 'consensus'
+    ? [tn('report.peers', selection.reviewers?.length ?? 0), `≤${selection.maxRounds ?? 3}R`]
+    : [t('tab.steps', { count: selection.steps?.length ?? 0 })];
+  $('call-summary').textContent = summaryParts.join(' · ');
   renderPreview(selection);
   return estimate;
 }
@@ -2274,6 +2282,8 @@ function renderFlow(run) {
             : '',
         }),
         onPanelChange: ({ open, host }) => {
+          const tight = globalThis.matchMedia?.('(max-width: 1360px)').matches;
+          runGraphPanel.setAutoCollapsed?.(Boolean(open && tight));
           if (open || !host.contains($('export-modal'))) return;
           $('export-modal').hidden = true;
           placeExportForm();
@@ -3169,7 +3179,18 @@ function createHistoryRow(entry) {
   return row;
 }
 
+function applyHistoryFilter() {
+  const query = ($('history-filter')?.value ?? '').trim().toLowerCase();
+  for (const row of historyRows.values()) {
+    const title = row.querySelector('.history-title')?.textContent?.toLowerCase() ?? '';
+    const meta = row.querySelector('.history-meta')?.textContent?.toLowerCase() ?? '';
+    row.hidden = Boolean(query && !title.includes(query) && !meta.includes(query));
+  }
+}
+$('history-filter')?.addEventListener('input', applyHistoryFilter);
+
 function updateHistoryRow(row, entry, activeId) {
+  row.classList.toggle('history-child', Boolean(entry.planOf || entry.retryOf));
   const btn = row.querySelector('.history-item');
   btn.setAttribute('aria-current', String(entry.id === activeId));
   if (editingHistoryId !== entry.id) {
@@ -3277,6 +3298,8 @@ function renderHistoryStatus(kind, message) {
 
 function reconcileHistory(history, activeId) {
   const container = $('history');
+  const filterInput = $('history-filter');
+  if (filterInput) filterInput.hidden = history.length < 4;
   for (const node of container.querySelectorAll('.history-empty')) node.remove();
   const seen = new Set();
   let previous = null;
@@ -3299,6 +3322,7 @@ function reconcileHistory(history, activeId) {
     if (editingHistoryId === id) editingHistoryId = null;
   }
   if (!history.length) renderHistoryStatus('empty', t('history.empty'));
+  applyHistoryFilter();
 }
 
 // Returns true when the data was applied (a newer refresh or a view change makes an older one a no-op).

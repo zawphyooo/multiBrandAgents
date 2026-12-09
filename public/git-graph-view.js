@@ -51,15 +51,16 @@ export function timeText(t, seconds) {
   return t(`gg.time.${r.unit}`, { n: r.value });
 }
 
-/** Builds the SVG for a graph response. `onPick(node)` is called on click / Enter. */
+/** Builds the responsive split graph (narrow SVG lanes + fixed-height HTML commit rows). `onPick(node)` on click / Enter. */
 export function buildGraphSvg(data, { t, onPick, selected } = {}) {
   const layout = layoutGraph(data.commits ?? []);
   const lanes = Math.min(Math.max(layout.lanes, 1), GG.lanesShown);
   const graphW = GG.pad * 2 + lanes * GG.lane;
-  const height = Math.max(1, layout.rows) * GG.row + GG.pad;
-  const root = svg('svg', { class: 'gg-svg', width: graphW + GG.text, height, viewBox: `0 0 ${graphW + GG.text} ${height}`, role: 'list' });
+  const height = Math.max(1, layout.rows) * GG.row;
+  const split = el('div', null, 'gg-split');
+  const graphSvg = svg('svg', { class: 'gg-svg', width: graphW, height, viewBox: `0 0 ${graphW} ${height}`, 'aria-hidden': 'true' });
   const x = lane => GG.pad + Math.min(lane, GG.lanesShown - 1) * GG.lane + GG.lane / 2;
-  const y = row => GG.pad / 2 + row * GG.row + GG.row / 2;
+  const y = row => row * GG.row + GG.row / 2;
   const edges = svg('g', { class: 'gg-edges' });
   for (const e of layout.edges) {
     const pts = e.points.map(([l, r]) => [x(l), y(r)]);
@@ -74,30 +75,38 @@ export function buildGraphSvg(data, { t, onPick, selected } = {}) {
     const synthetic = (data.commits ?? []).some(c => c.synthetic && (c.sha === e.from || c.sha === e.to));
     edges.append(svg('path', { d, class: `gg-edge ${laneClass}${synthetic ? ' gg-dashed' : ''}` }));
   }
-  root.append(edges);
+  graphSvg.append(edges);
+
+  const rowsWrap = el('div', null, 'gg-rows');
+  rowsWrap.setAttribute('role', 'list');
   for (const n of layout.nodes) {
-    const g = svg('g', { class: `gg-node${n.run ? ' gg-run' : ''}${n.synthetic ? ' gg-synthetic' : ''}${selected === n.sha ? ' gg-selected' : ''}`, tabindex: 0, role: 'listitem', 'data-sha': n.sha });
-    const labels = nodeLabels(n, data.annotations, t);
-    g.append(svg('title', {}, [short(n.sha), n.subject, n.author, timeText(t, n.time)].filter(Boolean).join(' · ')));
-    g.append(svg('rect', { x: 0, y: y(n.row) - GG.row / 2, width: graphW + GG.text, height: GG.row, class: 'gg-hit' }));
     const merge = (n.parents ?? []).length > 1;
-    g.append(svg('circle', { cx: x(n.lane), cy: y(n.row), r: merge ? 4 : 5, class: `gg-dot gg-lane-${n.lane % 8}${merge ? ' gg-merge' : ''}` }));
-    // Two lines per commit so a narrow panel stays readable: sha + subject, then refs and run labels.
-    const line1 = svg('text', { x: graphW, y: y(n.row) - (labels.length ? 3 : -4), class: 'gg-text' });
-    if (short(n.sha)) line1.append(svg('tspan', { class: 'gg-sha' }, `${short(n.sha)} `));
-    line1.append(svg('tspan', { class: 'gg-subject' }, clip(n.subject, 72)));
-    g.append(line1);
+    const dotGroup = svg('g', { class: `${n.synthetic ? 'gg-synthetic' : ''}` });
+    dotGroup.append(svg('circle', { cx: x(n.lane), cy: y(n.row), r: merge ? 4 : 5, class: `gg-dot gg-lane-${n.lane % 8}${merge ? ' gg-merge' : ''}` }));
+    graphSvg.append(dotGroup);
+
+    const labels = nodeLabels(n, data.annotations, t);
+    const row = el('button', null, `gg-node gg-row${n.run ? ' gg-run' : ''}${n.synthetic ? ' gg-synthetic' : ''}${selected === n.sha ? ' gg-selected' : ''}`);
+    row.type = 'button';
+    row.setAttribute('role', 'listitem');
+    row.dataset.sha = n.sha;
+    row.title = [short(n.sha), n.subject, n.author, timeText(t, n.time)].filter(Boolean).join(' · ');
+
+    const line1 = el('span', null, 'gg-row-line1');
+    if (short(n.sha)) line1.append(el('span', short(n.sha), 'gg-sha'));
+    line1.append(el('span', clip(n.subject, 72), 'gg-subject'));
+    row.append(line1);
     if (labels.length) {
-      const line2 = svg('text', { x: graphW, y: y(n.row) + 12, class: 'gg-text' });
-      for (const l of labels) line2.append(svg('tspan', { class: `gg-label gg-label-${l.kind}` }, `${clip(l.text, 48)}  `));
-      g.append(line2);
+      const line2 = el('span', null, 'gg-row-line2');
+      for (const l of labels) line2.append(el('span', clip(l.text, 48), `gg-label gg-label-${l.kind}`));
+      row.append(line2);
     }
     const pick = () => onPick?.(n, labels);
-    g.addEventListener('click', pick);
-    g.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); pick(); } });
-    root.append(g);
+    row.addEventListener('click', pick);
+    rowsWrap.append(row);
   }
-  return { node: root, layout };
+  split.append(graphSvg, rowsWrap);
+  return { node: split, layout };
 }
 
 /**
@@ -109,9 +118,11 @@ export function createGitGraphPanel(host, { api, t, inline = false, storage = gl
   let open;
   try { open = storage?.getItem(OPEN_KEY) !== '0'; } catch { open = true; }
   let narrowOpen = false;
-  const isOpen = () => (inline ? true : narrow() ? narrowOpen : open);
+  let autoCollapsed = false;
+  const isOpen = () => (inline ? true : autoCollapsed ? false : narrow() ? narrowOpen : open);
 
   function setOpen(value) {
+    autoCollapsed = false;
     if (narrow()) narrowOpen = value;
     else {
       open = value;
@@ -119,6 +130,16 @@ export function createGitGraphPanel(host, { api, t, inline = false, storage = gl
     }
     paint();
   }
+
+  function setAutoCollapsed(flag) {
+    const next = Boolean(flag);
+    if (autoCollapsed === next) return;
+    autoCollapsed = next;
+    paint();
+  }
+
+  const mq = typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia('(max-width: 900px)') : null;
+  if (mq && typeof mq.addEventListener === 'function') mq.addEventListener('change', () => paint());
 
   function hide() {
     state.mode = null;
@@ -226,6 +247,7 @@ export function createGitGraphPanel(host, { api, t, inline = false, storage = gl
       state.selected = null;
       state.data = null;
       state.sig = null;
+      paint();
     }
     const sig = runSig(run);
     if (sig === state.sig) return;
@@ -246,5 +268,5 @@ export function createGitGraphPanel(host, { api, t, inline = false, storage = gl
     void reload();
   }
 
-  return { showRun, showFolders, hide, repaint: paint, state };
+  return { showRun, showFolders, hide, repaint: paint, setAutoCollapsed, state };
 }
