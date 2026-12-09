@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { atomicWrite, refPattern } from './settings.js';
+import { createDpapiStore } from './secrets-dpapi.js';
 
 export const KEYCHAIN_SERVICE = 'multi-brand-agents';
 export const SECURITY_BINARY = '/usr/bin/security';
@@ -156,7 +157,11 @@ export function createFileBackend(file) {
  * Composite store: Keychain first on macOS, file fallback when the Keychain is unavailable or fails.
  * Error messages are generic on purpose so a secret can never leak through them.
  */
-export function createSecretStore({ dataDir, backend, fallback, platform = process.platform, run } = {}) {
+export function createSecretStore({ dataDir, backend, fallback, platform = process.platform, run, dpapi } = {}) {
+  // Native Windows: DPAPI only, no plaintext fallback; an old <dataDir>/secrets.json is imported then deleted.
+  if (platform === 'win32' && backend === undefined && fallback === undefined) {
+    return createDpapiStore({ plaintextFile: join(dataDir, 'secrets.json'), ...(run ? { run } : {}), ...dpapi });
+  }
   const primary = backend === null
     ? null
     : backend ?? (platform === 'darwin' ? createKeychainBackend({ run, indexFile: join(dataDir, 'keychain-index.json') }) : null);

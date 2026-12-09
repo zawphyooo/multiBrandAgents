@@ -3,7 +3,7 @@
 // attempt directory per check attempt. Model- or repo-produced text never reaches a shell as script text.
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, normalize, relative } from 'node:path';
 import { baseEnv, groupSignal, processIdentity } from './providers.js';
@@ -390,6 +390,14 @@ function attemptPaths(ctx) {
   };
 }
 
+// Bound Node's package-scope lookup to the disposable checkout container. A
+// manifest-less project otherwise probes protected ancestors on Node 24.
+function gateCheckoutPath(dir, basename) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'package.json'), '{}\n', { flag: 'wx', mode: 0o600 });
+  return basename.toLowerCase() === 'package.json' ? join(dir, 'work', basename) : join(dir, basename);
+}
+
 function freshTmp(ctx, label) {
   const dir = join(attemptPaths(ctx).tmpRoot, `${label}-${randomBytes(6).toString('hex')}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -447,7 +455,7 @@ export async function ensureSetup(ctx, { sha, tree, existing = [], signal, onSte
   const paths = attemptPaths(ctx);
   const name = ctx.repo.basename;
   const nonceDir = join(paths.buildRoot, randomBytes(8).toString('hex'));
-  const buildPath = join(nonceDir, name);
+  const buildPath = gateCheckoutPath(nonceDir, name);
   mkdirSync(paths.cache, { recursive: true, mode: 0o700 });
   const steps = [];
   const record = { key, tree, sha, state: 'building', artifacts: [], steps, buildDir: nonceDir };
@@ -538,7 +546,7 @@ export async function prepareAttempt(ctx, { sha, setup }) {
   const paths = attemptPaths(ctx);
   const id = randomBytes(6).toString('hex');
   const dir = join(paths.attemptRoot, id);
-  const checkout = join(dir, ctx.repo.basename);
+  const checkout = gateCheckoutPath(dir, ctx.repo.basename);
   await ctx.git.addDetached(ctx.repo.gitDir, checkout, sha);
   const wt = await ctx.git.readWorktreeGitDir(checkout);
   const skipped = [];

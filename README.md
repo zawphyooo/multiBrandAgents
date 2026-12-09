@@ -14,6 +14,22 @@ The first time in a browser, open the one-time sign-in link printed in your term
 
 The sign-in step keeps other programs on your computer (scripts, other apps, other user accounts) from using the app, and with it your logged-in Claude/Codex/Antigravity accounts and your plans. Cross-site requests from web pages are blocked separately by Host/Origin/CSRF checks. To sign out every browser, stop the server and delete `~/.multi-brand-agents/session.json`.
 
+**Launchers:** `./start.sh` (macOS) or double-click `start.cmd` (Windows) check for Node.js 24+ and start the server (same as `npm start`). On Windows, built-in and custom agent CLIs stay unavailable until the Windows process-containment stage is finished; manual planning works, and API planning stays off until its native end-to-end and credential-storage checks pass. Settings → Platform shows the capability matrix with the reason for each feature that is off.
+
+## Platform support
+
+macOS is the verified platform for local CLI workflows. Native Windows support is in development. On Windows, MBA marks detected built-in CLIs as `unverified-platform`. Live repository access, implementation, checks, and delivery still depend on macOS-specific safeguards.
+
+The startup and sign-in smoke test passed on a native Windows homeserver with Node 24.14.1. This test uses a temporary data directory and exercises provider discovery without running a model.
+
+The macOS CI job runs the full suite on Node 24. The Windows CI job runs the same smoke test on a random loopback port. To run that check on a Windows machine with Node 24 installed, open PowerShell in the repository and run:
+
+```powershell
+node --test test/platform-startup.test.js
+```
+
+The [Windows support plan](plans/native-windows-support-plan.md) lists the remaining requirements for each feature.
+
 ## Workflow Modes
 
 ### 1. Consensus Settlement Loop *(Default & Recommended)*

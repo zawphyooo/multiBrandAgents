@@ -13,9 +13,13 @@ import { tmpdir } from 'node:os';
 import { runBlobRefs } from './blobs.js';
 import { folderGraph, runGraph } from './git-graph.js';
 import { jailAvailable } from './jail.js';
+import { assertCapability, capabilityMatrix, envGet } from './platform.js';
 import { Runner } from './runner.js';
 import { createTranslator } from './translate.js';
 import { assertValue, createSecretStore, last4Of, newRef } from './secrets.js';
+import { envKeyStatuses, buildPrerequisites } from './prerequisites.js';
+import { builtinEnvDefaults, missingEnvMessage, presetEnvDefaults, readEnvKey } from './env-keys.js';
+import { configureLauncher } from './win-launcher.js';
 import {
   API_PRESETS,
   builtinProviders,
@@ -52,7 +56,9 @@ const assets = {
   '/folders.js': ['folders.js', 'application/javascript; charset=utf-8'],
   '/run-settings.js': ['run-settings.js', 'application/javascript; charset=utf-8'],
   '/run-preview.js': ['run-preview.js', 'application/javascript; charset=utf-8'],
+  '/prereq-view.js': ['prereq-view.js', 'application/javascript; charset=utf-8'],
   '/settings.js': ['settings.js', 'application/javascript; charset=utf-8'],
+  '/brand.svg': ['brand.svg', 'image/svg+xml'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
 };
 const baseRequest = 2 * 1024 * 1024;
@@ -125,8 +131,15 @@ export async function startServer({
   adapter,
   secretStore,
   fetchImpl = globalThis.fetch,
+  platform = process.platform,
+  env = process.env,
 } = {}) {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  // Windows job launcher (plan §3) is compiled into the data folder on first use.
+  if (platform === 'win32') configureLauncher({ dir: join(dataDir, 'bin') });
+  // Platform capability gate (plan §1): every denial is an HTTP 403 with { code, capability, reason, platform }.
+  const gate = id => assertCapability(id, { platform });
+  const platformInfo = () => capabilityMatrix({ platform });
   const settingsStore = createSettingsStore({ dataDir });
   await settingsStore.load();
   // Request bodies carry notes, a source plan and imported Markdown, so they scale with the configured limits.
@@ -136,8 +149,10 @@ export async function startServer({
   };
   const applyLimits = () => setMaxFrame(settingsStore.get().limits.artifactMaxKiB * 1024);
   applyLimits();
-  const secretBackend = secretStore ?? createSecretStore({ dataDir });
-  const registry = createAgentRegistry({ settings: settingsStore, secrets: secretBackend, fetchImpl });
+  const secretBackend = secretStore ?? createSecretStore({ dataDir, platform });
+  // Windows DPAPI store: probe and migrate a plaintext secrets file once. Failure keeps secrets closed, not the UI.
+  await secretBackend.init?.().catch(() => {});
+  const registry = createAgentRegistry({ settings: settingsStore, secrets: secretBackend, fetchImpl, platform, env });
   const runner = new Runner(join(dataDir, 'runs.sqlite'), adapter ?? registry.adapter, registry.hooks);
   const cliVersion = async cli => (await discover(cli, tmpdir(), { cliPath: settingsStore.get().providers[cli]?.cliPath || undefined })).version ?? null;
   let listeningPort = null;
@@ -159,10 +174,11 @@ export async function startServer({
     mbaPort: () => listeningPort,
     recipient: id => registry.recipient(id),
     cliVersion,
-    pathDirs: async () => [...new Set([...(process.env.PATH ?? '').split(':'), ...(await loginShellDirs())].filter(Boolean))],
+    pathDirs: async () => [...new Set([...(envGet(process.env, 'PATH', platform) ?? '').split(platform === 'win32' ? ';' : ':'), ...(await loginShellDirs())].filter(Boolean))],
     dataDir,
   });
   const implementEnabled = () => {
+    gate('implementation');
     if (!implSettings().enabled) throw new Error('Implementation is turned off (Settings → Implementation).');
   };
   runner.claim();
@@ -189,6 +205,10 @@ export async function startServer({
       implLimitBounds: implLimitSpecs,
       budgetHardCap: runBudgetHardCap,
       secretStore: await secretBackend.status(),
+      // Environment-variable key sources: set / not set only, never the value.
+      envKeys: envKeyStatuses(settings, { env, platform }),
+      envDefaults: { builtin: builtinEnvDefaults, presets: presetEnvDefaults },
+      platform: platformInfo(),
       warning: settingsStore.warning(),
       presets: Object.fromEntries(
         Object.entries(API_PRESETS).map(([id, preset]) => [id, {
@@ -290,7 +310,10 @@ export async function startServer({
       const entry = settingsStore.get().apiProviders.find(item => item.id === input.apiProviderId);
       if (!entry) throw new Error('Unknown API provider.');
       let apiKey = null;
-      if (entry.apiKey?.ref) apiKey = await secretBackend.get(entry.apiKey.ref).catch(() => null);
+      if (entry.apiKeySource === 'env') {
+        apiKey = readEnvKey(entry.apiKeyEnv, { env, platform });
+        if (!apiKey && !isLocalBaseUrl(entry.baseUrl)) return json(response, 200, { ok: false, error: missingEnvMessage(entry.apiKeyEnv, entry.name) });
+      } else if (entry.apiKey?.ref) apiKey = await secretBackend.get(entry.apiKey.ref).catch(() => null);
       if (!apiKey && !isLocalBaseUrl(entry.baseUrl)) {
         return json(response, 200, { ok: false, error: 'No API key is stored for this provider.' });
       }
@@ -407,6 +430,10 @@ export async function startServer({
         return json(response, 403, { error: 'Invalid request token.' });
       }
       if (method === 'GET' && path === '/api/session') return json(response, 200, { csrf });
+      if (method === 'GET' && path === '/api/platform') return json(response, 200, platformInfo());
+      if (method === 'GET' && path === '/api/prerequisites') {
+        return json(response, 200, await buildPrerequisites({ settings: settingsStore.get(), platform, env, providerRows: await registry.list() }));
+      }
       if (method === 'GET' && path === '/api/providers') {
         return json(response, 200, await registry.list());
       }
@@ -444,6 +471,7 @@ export async function startServer({
         const input = await readBody(request);
         return json(response, 200, await runner.impl.initRepo(String(input?.planRunId ?? ''), input?.folder));
       }
+      if (path?.startsWith('/api/implement/')) gate('implementation');
       if (method === 'GET' && path === '/api/implement/storage') return json(response, 200, runner.impl.storage());
       if (method === 'POST' && path === '/api/implement/storage/remove') {
         const input = await readBody(request);
@@ -451,12 +479,14 @@ export async function startServer({
       }
       const graphRoute = path?.match(/^\/api\/runs\/([a-f\d-]{36})\/git-graph$/);
       if (method === 'GET' && graphRoute) {
+        gate('live-repo-read');
         const raw = new URL(request.url, 'http://x').searchParams.get('folder');
         const index = raw === null || raw === '' ? -1 : Number(raw);
         return json(response, 200, await runGraph(runner.impl.d.git, runner.get(graphRoute[1]), Number.isInteger(index) ? index : -1));
       }
       if (method === 'POST' && path === '/api/git-graph') {
         const input = await readBody(request);
+        gate('live-repo-read');
         if (typeof input?.folder !== 'string' || !isAbsolute(input.folder)) throw new Error('Choose an absolute folder path.');
         return json(response, 200, await folderGraph(runner.impl.d.git, input.folder));
       }
@@ -496,6 +526,7 @@ export async function startServer({
         } else if (input.project) {
           projects = [await linkWorkspace(input.project, linkLimits)];
         }
+        if (projects.some(item => item?.accessMode === 'live-readonly')) gate('live-repo-read');
         const project = projects[0];
         let localSource;
         if (input.localSource !== undefined) {
@@ -544,12 +575,17 @@ export async function startServer({
             implementEnabled();
             return json(response, 201, await runner.impl.start(id, input));
           }
+          if (['snapshot', 'delivery-preview', 'deliver', 'discard'].includes(action)) gate('implementation');
+          if (action === 'delivery-preview' || action === 'deliver') gate('delivery');
           if (action === 'snapshot') return json(response, 200, await runner.impl.snapshot(id, input));
           if (action === 'delivery-preview') return json(response, 200, await runner.impl.deliveryPreview(id));
           if (action === 'deliver') return json(response, 200, await runner.impl.deliver(id, input));
           if (action === 'discard') return json(response, 200, await runner.impl.discard(id, input));
           if (action === 'resume') {
-            if (runner.get(id).mode === 'implement') return json(response, 200, await runner.impl.resume(id, input));
+            if (runner.get(id).mode === 'implement') {
+              gate('implementation');
+              return json(response, 200, await runner.impl.resume(id, input));
+            }
             return json(response, 200, runner.resumeConsensus(id, input));
           }
           if (action === 'clarify') return json(response, 200, runner.clarify(id, input));

@@ -4,13 +4,15 @@ import { constants } from 'node:fs';
 import { closeSync, openSync, writeSync } from 'node:fs';
 import { access, lstat, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join, win32 } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { accessInstruction, fullAccessNote } from './consensus.js';
 import { inspectCustomizations } from './local-files.js';
+import { checkCapability, envGet, executableCandidates, pathDirs, resolveLaunch } from './platform.js';
 import { TELEMETRY_VERSION, count } from './usage.js';
+import { ensureLauncher, spawnContained } from './win-launcher.js';
 
 const exec = promisify(execFile);
 export const providers = ['claude', 'codex', 'agy', 'manual'];
@@ -75,13 +77,15 @@ export function validateAllowTools(provider, names) {
   return out;
 }
 
+// PATHEXT is added on Windows only, so the Darwin allowlist stays exactly as it was.
 const env = Object.fromEntries(
-  ['HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL', 'SystemRoot', 'LOCALAPPDATA', 'USERPROFILE', 'TEMP', 'TMP']
+  ['HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL', 'SystemRoot', 'LOCALAPPDATA', 'USERPROFILE', 'TEMP', 'TMP',
+    ...(process.platform === 'win32' ? ['PATHEXT'] : [])]
     .filter(key => process.env[key] !== undefined)
     .map(key => [key, process.env[key]]),
 );
 export const baseEnv = env;
-const noShell = { env, timeout: 6000, maxBuffer: 256 * 1024, windowsHide: true };
+const noShell = { env, timeout: 6000, maxBuffer: 256 * 1024, windowsHide: true, shell: false };
 
 export const versionPolicy = {
   claude: { min: '2.1.302', tested: '2.1.337' },
@@ -162,7 +166,8 @@ export function compareSemver(a, b) {
 }
 
 // Common per-user and package-manager install folders, searched after PATH.
-async function fallbackDirs() {
+async function fallbackDirs(platform = process.platform, lookupEnv = process.env) {
+  if (platform === 'win32') return windowsFallbackDirs(lookupEnv);
   const home = homedir();
   const dirs = [
     join(home, '.local', 'bin'),
@@ -183,6 +188,19 @@ async function fallbackDirs() {
   return dirs;
 }
 
+/** Per-user Windows install folders: npm's global prefix, user-local bins, and per-user Programs. */
+export function windowsFallbackDirs(lookupEnv = process.env) {
+  const get = name => envGet(lookupEnv, name, 'win32');
+  const out = [];
+  const appData = get('APPDATA');
+  const local = get('LOCALAPPDATA');
+  const profile = get('USERPROFILE');
+  if (appData) out.push(win32.join(appData, 'npm'));
+  if (profile) out.push(win32.join(profile, '.local', 'bin'));
+  if (local) out.push(win32.join(local, 'Programs'));
+  return out.filter(dir => win32.isAbsolute(dir));
+}
+
 // PATH from the user's login shell, read once. Covers servers started outside a terminal,
 // where the inherited PATH is minimal. Only well-known POSIX shells are used.
 let loginShellPath;
@@ -195,7 +213,7 @@ export function loginShellDirs() {
       const marker = '__CC_PATH__';
       const { stdout } = await exec(shell, ['-lc', `printf '${marker}%s${marker}' "$PATH"`], { ...noShell, timeout: 3000 });
       const value = stdout.split(marker)[1] ?? '';
-      return value.split(':').filter(isAbsolute);
+      return value.split(delimiter).filter(isAbsolute);
     } catch {
       return [];
     }
@@ -203,22 +221,28 @@ export function loginShellDirs() {
   return loginShellPath;
 }
 
-async function executable(provider, cliPath) {
-  const name = process.platform === 'win32' ? provider + '.exe' : provider;
+async function executable(provider, cliPath, { platform = process.platform, lookupEnv = process.env } = {}) {
+  const windows = platform === 'win32';
+  const name = provider;
+  const pathJoin = windows ? win32.join : join;
+  const absolute = windows ? win32.isAbsolute : isAbsolute;
+  // On Windows a bare name is tried with every PATHEXT extension (provider.exe, provider.cmd, ...).
+  const named = dir => (windows ? executableCandidates(dir, name, { env: lookupEnv, platform }) : [join(dir, name)]);
   // Settings cliPath wins over the COMMAND_CENTER_<P>_PATH env var; with neither, PATH, the login-shell PATH
   // and common install folders are searched in that order.
   const override = cliPath || process.env['COMMAND_CENTER_' + provider.toUpperCase() + '_PATH'];
-  if (override && !isAbsolute(override)) throw new Error('Executable override must be absolute.');
+  if (override && !absolute(override)) throw new Error('Executable override must be absolute.');
   const candidates = [];
   if (override) candidates.push(override);
   else {
-    const dirs = (env.PATH ?? '').split(delimiter).filter(isAbsolute);
-    if (provider === 'agy') dirs.push(join(homedir(), '.gemini', 'bin'));
-    dirs.push(...await fallbackDirs());
-    if (provider === 'agy' && env.LOCALAPPDATA) dirs.push(join(env.LOCALAPPDATA, 'agy', 'bin'));
-    // The login shell is only consulted when nothing above has the CLI.
-    candidates.push(...[...new Set(dirs)].map(dir => join(dir, name)));
-    candidates.push({ lazy: true });
+    const dirs = windows ? pathDirs(lookupEnv, platform) : (env.PATH ?? '').split(delimiter).filter(isAbsolute);
+    if (provider === 'agy') dirs.push(pathJoin(windows ? (envGet(lookupEnv, 'USERPROFILE', platform) ?? homedir()) : homedir(), '.gemini', 'bin'));
+    dirs.push(...await fallbackDirs(platform, lookupEnv));
+    const localAppData = windows ? envGet(lookupEnv, 'LOCALAPPDATA', platform) : env.LOCALAPPDATA;
+    if (provider === 'agy' && localAppData) dirs.push(pathJoin(localAppData, 'agy', 'bin'));
+    // The login shell is only consulted when nothing above has the CLI (never on Windows).
+    candidates.push(...[...new Set(dirs)].flatMap(named));
+    if (!windows) candidates.push({ lazy: true });
   }
   for (let index = 0; index < candidates.length; index += 1) {
     let candidate = candidates[index];
@@ -381,20 +405,53 @@ async function checkAgyProfile(binary, cwd) {
   }
 }
 
-export async function discover(provider, cwd = tmpdir(), { cliPath } = {}) {
+/**
+ * Capability-gated answer for a CLI on a platform where it is off (plan §1): the executable is located and its
+ * launch spec resolved, but nothing is spawned. Null when the capability is on.
+ */
+async function gatedCli(capability, provider, resolve, platform) {
+  const gate = checkCapability(capability, { platform, provider });
+  if (gate.allowed) return null;
+  let launch;
+  let binary;
+  try {
+    binary = await resolve();
+    launch = resolveLaunch(binary, { platform });
+  } catch (error) {
+    return null; // Not installed: the normal setup-required answer applies.
+  }
+  const { ok, code, reason } = launch;
+  return {
+    provider,
+    path: binary,
+    status: gate.code,
+    code: gate.code,
+    reason: gate.reason,
+    message: ok ? gate.reason : `${gate.reason} ${reason}`,
+    launch: ok ? { ok, command: launch.command, args: launch.args } : { ok, code, reason },
+  };
+}
+
+export async function discover(provider, cwd = tmpdir(), { cliPath, platform = process.platform, lookupEnv = process.env } = {}) {
   if (provider === 'manual') return { provider, status: 'ready', models: [] };
   try {
-    const binary = await executable(provider, cliPath);
-    const { stdout } = await exec(binary, ['--version'], { ...noShell, cwd });
+    const gated = await gatedCli('cli-planning', provider, () => executable(provider, cliPath, { platform, lookupEnv }), platform);
+    if (gated) {
+      let catalog = { models: fallbackModels[provider] ?? [] };
+      if (provider === 'claude') catalog = await loadClaudeCatalog();
+      else if (provider === 'codex') catalog = await loadCodexCatalog();
+      return { ...gated, ...catalog };
+    }
+    const binary = await executable(provider, cliPath, { platform, lookupEnv });
+    // Windows: an npm .cmd shim runs as `node <entrypoint>`; other wrappers are refused (never a shell).
+    const launch = resolveLaunch(binary, { platform });
+    if (!launch.ok) return { provider, status: 'setup-required', code: launch.code, reason: launch.reason, message: launch.reason, models: fallbackModels[provider] ?? [] };
+    const { stdout } = await exec(launch.command, [...launch.args, '--version'], { ...noShell, cwd });
     const version = stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? 'unknown';
 
     let catalog = { models: fallbackModels[provider] ?? [] };
     if (provider === 'claude') catalog = await loadClaudeCatalog();
     else if (provider === 'codex') catalog = await loadCodexCatalog();
-
-    if (process.platform !== 'darwin') {
-      return { provider, version, status: 'unverified-platform', ...catalog };
-    }
     const policy = versionPolicy[provider];
     if (version === 'unknown' || compareSemver(version, policy.min) < 0) {
       return {
@@ -417,6 +474,7 @@ export async function discover(provider, cwd = tmpdir(), { cliPath } = {}) {
       provider,
       version,
       binary,
+      ...(platform === 'win32' ? { launch: { ok: true, command: launch.command, args: launch.args } } : {}),
       status: 'ready',
       verifiedVersion,
       versionNote: verifiedVersion ? undefined : `Compatible (>= ${policy.min}; baseline tested on ${policy.tested})`,
@@ -1067,6 +1125,8 @@ export async function runProvider(provider, {
   reviewExport,
   allowEmptyOutput = false,
   holdOnDenial = true,
+  containment = {},
+  discoverImpl = discover,
 }) {
   if (profile === 'write' || profile === 'folder-review') {
     // Implement-run profiles: toolRestrictions has no effect, no approval MCP, no sessions, no extra folders.
@@ -1097,7 +1157,7 @@ export async function runProvider(provider, {
   const partial = () => extractTelemetry(provider, streamState, effectiveModel, startedAtMs, effectiveEffort);
   const trace = createTraceSink(provider);
   try {
-    const ready = await discover(provider, scratchDir, { cliPath });
+    const ready = await discoverImpl(provider, scratchDir, { cliPath });
     if (signal.aborted) return { state: 'cancelled', telemetry: partial() };
     if (ready.status !== 'ready') return { state: 'failed', telemetry: partial(), message: ready.message ?? ready.status };
 
@@ -1171,9 +1231,25 @@ export async function runProvider(provider, {
     if (jailText && (profile === 'write' || profile === 'folder-review' || profile === 'diff-review')) {
       childEnv = { ...childEnv, TMPDIR: scratchDir + '/' };
     }
+    // ready.launch is only set by a Windows discovery (an npm shim becomes `node <entrypoint>`); Darwin spawns the binary.
+    const launch = ready.launch?.ok ? ready.launch : { command: ready.binary, args: [] };
+    // Native Windows (plan §3): the provider starts suspended inside a kill-on-close Job Object owned by the compiled
+    // helper; cancel/timeout terminate the job. Fails closed when the helper cannot be built (csc.exe missing).
+    const contained = process.platform === 'win32' && !jailText;
+    let launcher;
+    if (contained) {
+      launcher = await (containment.ensure ?? ensureLauncher)();
+      if (!launcher.ok) return { state: 'failed', telemetry: partial(), code: launcher.code, message: launcher.reason };
+    }
     const child = jailText
       ? spawn('/usr/bin/sandbox-exec', ['-p', jailText, ready.binary, ...args], { cwd: runCwd, env: childEnv, shell: false, detached: true })
-      : spawn(ready.binary, args, { cwd: runCwd, env: childEnv, shell: false, detached: true });
+      : contained
+        ? spawnContained(launcher, launch.command, [...launch.args, ...args], { cwd: runCwd, env: childEnv, pauseBeforeResumeMs: containment.pauseBeforeResumeMs })
+        : spawn(launch.command, [...launch.args, ...args], { cwd: runCwd, env: childEnv, shell: false, detached: true });
+    // Darwin: POSIX process-group signals. Windows: the job (terminate = TerminateJobObject in the helper).
+    const tree = contained
+      ? { signal: sig => { if (sig === 0) return child.alive(); child.terminate(); return true; } }
+      : { signal: sig => groupSignal(child.pid, sig) };
     const decoder = new StringDecoder('utf8');
     let pending = '';
     let failure;
@@ -1198,9 +1274,9 @@ export async function runProvider(provider, {
     function stop() {
       if (stopping || !child.pid) return;
       stopping = true;
-      try { groupSignal(child.pid, 'SIGINT'); } catch {}
-      timers.push(setTimeout(() => { try { groupSignal(child.pid, 'SIGTERM'); } catch {} }, 2500));
-      timers.push(setTimeout(() => { try { groupSignal(child.pid, 'SIGKILL'); } catch {} }, 5000));
+      try { tree.signal('SIGINT'); } catch {}
+      timers.push(setTimeout(() => { try { tree.signal('SIGTERM'); } catch {} }, 2500));
+      timers.push(setTimeout(() => { try { tree.signal('SIGKILL'); } catch {} }, 5000));
     }
 
     function accept(line) {
@@ -1211,7 +1287,7 @@ export async function runProvider(provider, {
     }
 
     const closed = new Promise(resolveClose => {
-      child.once('error', error => { failure = error.code ?? 'spawn failed'; });
+      child.once('error', error => { failure = error.launchReason ?? error.code ?? 'spawn failed'; });
       child.once('close', resolveClose);
     });
 
@@ -1248,7 +1324,8 @@ export async function runProvider(provider, {
 
     try {
       if (child.pid) {
-        const identity = await processIdentity(child.pid);
+        // Windows: identity is display-only (helper PID + start time); restart recovery never signals by PID.
+        const identity = contained ? `win-job ${child.pid} ${new Date(startedAtMs).toISOString()}` : await processIdentity(child.pid);
         onStart?.({ pid: child.pid, identity, cwd: runCwd });
         if (!identity && child.exitCode === null && child.signalCode === null) {
           failure = 'Process identity could not be verified.';
@@ -1267,10 +1344,17 @@ export async function runProvider(provider, {
     signal.removeEventListener('abort', stop);
 
     // Helpers of the provider (e.g. the approval MCP server) exit moments after it when their stdin closes.
-    for (let i = 0; i < 20 && groupSignal(child.pid, 0); i++) await new Promise(resolve => setTimeout(resolve, 50));
-    if (groupSignal(child.pid, 0)) {
-      try { groupSignal(child.pid, 'SIGKILL'); } catch {}
-      return { state: 'interrupted', telemetry: partial(), message: 'A child process survived provider exit. Verify cleanup before retrying.' };
+    // On Windows the helper gives them the same grace inside the job, then terminates the job and reports survivors.
+    if (contained) {
+      if (child.launch.exit?.survivors > 0 && !signal.aborted && !failure) {
+        return { state: 'interrupted', telemetry: partial(), message: 'A child process survived provider exit; MBA ended its job object. Verify the provider before retrying.' };
+      }
+    } else {
+      for (let i = 0; i < 20 && groupSignal(child.pid, 0); i++) await new Promise(resolve => setTimeout(resolve, 50));
+      if (groupSignal(child.pid, 0)) {
+        try { groupSignal(child.pid, 'SIGKILL'); } catch {}
+        return { state: 'interrupted', telemetry: partial(), message: 'A child process survived provider exit. Verify cleanup before retrying.' };
+      }
     }
     if (signal.aborted) return { state: 'cancelled', telemetry: partial() };
     if (failure) return { state: 'failed', telemetry: partial(), message: failure };
@@ -1422,11 +1506,15 @@ export function buildPrompt(run, stepIndex, { sourceText = run.source?.text, loc
 }
 
 /** Settings "Test CLI": resolve the executable and run a bounded version probe. No inference. */
-export async function probeBuiltin(provider, { cliPath } = {}) {
+export async function probeBuiltin(provider, { cliPath, platform = process.platform, lookupEnv = process.env } = {}) {
   if (!['claude', 'codex', 'agy'].includes(provider)) throw new Error('Unknown built-in provider.');
   try {
-    const binary = await executable(provider, cliPath);
-    const { stdout } = await exec(binary, ['--version'], { ...noShell, cwd: tmpdir() });
+    const gated = await gatedCli('cli-planning', provider, () => executable(provider, cliPath, { platform, lookupEnv }), platform);
+    if (gated) return gated;
+    const binary = await executable(provider, cliPath, { platform, lookupEnv });
+    const launch = resolveLaunch(binary, { platform });
+    if (!launch.ok) return { provider, path: binary, status: 'setup-required', code: launch.code, reason: launch.reason, message: launch.reason };
+    const { stdout } = await exec(launch.command, [...launch.args, '--version'], { ...noShell, cwd: tmpdir() });
     const version = stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0] ?? 'unknown';
     const policy = versionPolicy[provider];
     const supported = version !== 'unknown' && compareSemver(version, policy.min) >= 0;
@@ -1447,16 +1535,21 @@ export async function probeBuiltin(provider, { cliPath } = {}) {
 }
 
 /** Resolve an absolute executable path to a real, executable regular file. */
-export async function resolveExecutable(path) {
-  if (!isAbsolute(path)) throw new Error('Executable path must be absolute.');
+export async function resolveExecutable(path, { platform = process.platform } = {}) {
+  if (!(platform === 'win32' ? win32.isAbsolute(path) : isAbsolute(path))) throw new Error('Executable path must be absolute.');
   const real = await realpath(path);
   if (!(await stat(real)).isFile()) throw new Error('Executable path is not a file.');
   await access(real, constants.X_OK);
   return real;
 }
 
-export async function probeCustom(agent) {
+export async function probeCustom(agent, { platform = process.platform } = {}) {
   try {
+    const gated = await gatedCli('custom-cli', `custom:${agent.id}`, () => resolveExecutable(agent.executable, { platform }), platform);
+    if (gated) {
+      const { provider, ...rest } = gated;
+      return { customId: agent.id, ...rest };
+    }
     const path = await resolveExecutable(agent.executable);
     const { stdout } = await exec(path, agent.versionArgs ?? [], { ...noShell, cwd: tmpdir() });
     const line = stdout.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().split('\n')[0]?.slice(0, 200) ?? '';

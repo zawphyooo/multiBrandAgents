@@ -5,6 +5,8 @@ import { buildRequest, runApiProvider } from './api-provider.js';
 import { providerNames as basicNames } from './consensus.js';
 import { runCustomAgent } from './custom-agent.js';
 import { discover, runProvider } from './providers.js';
+import { assertCapability, checkCapability, providerCapability } from './platform.js';
+import { missingEnvMessage, readEnvKey } from './env-keys.js';
 import {
   API_PRESETS,
   builtinProviders,
@@ -44,6 +46,8 @@ export function createAgentRegistry({
   customRunner = runCustomAgent,
   apiRunner = runApiProvider,
   discoverImpl = discover,
+  platform = process.platform,
+  env = process.env,
 }) {
   const cfg = () => settings.get();
 
@@ -62,6 +66,8 @@ export function createAgentRegistry({
   /** Throws a user-facing error when the provider cannot be used for a run. */
   function check(id) {
     const { parsed, config } = entry(id);
+    // Platform capability gate (plan §1): same code and reason for the UI, the API and the bridge.
+    assertCapability(providerCapability(id), { platform, provider: id });
     if (parsed.kind === 'manual') return;
     if (!config.enabled) throw new Error(`${name(id)} is disabled in Settings.`);
     if (parsed.kind === 'custom' && config.confirmedCommandHash !== commandHash(config)) {
@@ -85,6 +91,7 @@ export function createAgentRegistry({
   /** Only enabled built-in CLIs with allowLiveRepo may see the live repository. */
   function liveAllowed(id) {
     try {
+      if (!checkCapability('live-repo-read', { platform }).allowed) return false;
       const { parsed, config } = entry(id);
       return parsed.kind === 'builtin' && Boolean(config.allowLiveRepo);
     } catch {
@@ -126,7 +133,7 @@ export function createAgentRegistry({
       check(id);
       resolved = entry(id);
     } catch (error) {
-      return { state: 'failed', message: error.message };
+      return { state: 'failed', message: error.message, ...(error.payload?.code ? { code: error.payload.code } : {}) };
     }
     const { parsed, config } = resolved;
     // Implement-run calls (plan §5.1, §9.5): custom agents take no part; only built-in CLIs may write a workspace.
@@ -147,8 +154,14 @@ export function createAgentRegistry({
     if (parsed.kind === 'builtin') {
       let extraEnv;
       if (config.authMode === 'apiKey') {
-        const apiKey = config.apiKeyRef ? await secrets.get(config.apiKeyRef).catch(() => null) : null;
-        if (!apiKey) return { state: 'failed', message: `No API key is stored for ${name(id)}. Add one in Settings.` };
+        let apiKey;
+        if (config.apiKeySource === 'env') {
+          apiKey = readEnvKey(config.apiKeyEnv, { env, platform });
+          if (!apiKey) return { state: 'failed', code: 'api-key-env-missing', message: missingEnvMessage(config.apiKeyEnv, name(id)) };
+        } else {
+          apiKey = config.apiKeyRef ? await secrets.get(config.apiKeyRef).catch(() => null) : null;
+          if (!apiKey) return { state: 'failed', message: `No API key is stored for ${name(id)}. Add one in Settings.` };
+        }
         extraEnv = vendorEnv(parsed.key, config, apiKey);
       }
       return builtinRunner(parsed.key, {
@@ -167,7 +180,10 @@ export function createAgentRegistry({
     }
     if (parsed.kind === 'api') {
       let apiKey = null;
-      if (config.apiKey?.ref) {
+      if (config.apiKeySource === 'env') {
+        apiKey = readEnvKey(config.apiKeyEnv, { env, platform });
+        if (!apiKey && !isLocalBaseUrl(config.baseUrl)) return { state: 'failed', code: 'api-key-env-missing', message: missingEnvMessage(config.apiKeyEnv, config.name) };
+      } else if (config.apiKey?.ref) {
         apiKey = await secrets.get(config.apiKey.ref).catch(() => null);
         if (!apiKey) return { state: 'failed', message: `The stored API key for ${config.name} is missing. Add it again in Settings.` };
       } else if (!isLocalBaseUrl(config.baseUrl)) {
@@ -216,7 +232,7 @@ export function createAgentRegistry({
     for (const provider of builtinProviders) {
       const config = current.providers[provider];
       if (!config.enabled) continue;
-      const { binary, ...status } = await discoverImpl(provider, undefined, { cliPath: config.cliPath || undefined });
+      const { binary, path: _path, ...status } = await discoverImpl(provider, undefined, { cliPath: config.cliPath || undefined });
       const apiMode = config.authMode === 'apiKey';
       out.push({
         ...status,
@@ -227,8 +243,11 @@ export function createAgentRegistry({
         liveRepo: config.allowLiveRepo,
         settingsDefaultModel: config.defaultModel || undefined,
         settingsDefaultEffort: config.defaultEffort || undefined,
-        ...(apiMode && !config.apiKeyRef
+        ...(apiMode && config.apiKeySource !== 'env' && !config.apiKeyRef
           ? { status: 'setup-required', message: 'API key mode is selected but no key is stored. Add one in Settings.' }
+          : {}),
+        ...(apiMode && config.apiKeySource === 'env' && !readEnvKey(config.apiKeyEnv, { env, platform })
+          ? { status: 'setup-required', message: missingEnvMessage(config.apiKeyEnv, providerNames[provider]) }
           : {}),
       });
     }
@@ -254,7 +273,8 @@ export function createAgentRegistry({
     }
     for (const api of current.apiProviders) {
       if (!api.enabled) continue;
-      const keyed = Boolean(api.apiKey) || isLocalBaseUrl(api.baseUrl);
+      const fromEnv = api.apiKeySource === 'env';
+      const keyed = (fromEnv ? Boolean(readEnvKey(api.apiKeyEnv, { env, platform })) : Boolean(api.apiKey)) || isLocalBaseUrl(api.baseUrl);
       const host = hostOf(api.baseUrl);
       const confirmed = api.confirmedHost === host;
       out.push({
@@ -265,7 +285,7 @@ export function createAgentRegistry({
         confirmed,
         host,
         status: keyed ? 'ready' : 'setup-required',
-        message: keyed ? (confirmed ? undefined : `Confirm in Settings that plan content may be sent to ${host}.`) : 'No API key stored.',
+        message: keyed ? (confirmed ? undefined : `Confirm in Settings that plan content may be sent to ${host}.`) : fromEnv ? missingEnvMessage(api.apiKeyEnv, api.name) : 'No API key stored.',
         models: api.models.map(id => ({ id, label: id, group: 'main' })),
         defaultModel: api.defaultModel || undefined,
         liveRepo: false,
@@ -273,7 +293,12 @@ export function createAgentRegistry({
       });
     }
     out.push({ provider: 'manual', name: 'Paste Markdown', kind: 'manual', status: 'ready', models: [] });
-    return out;
+    // Custom and API rows carry the platform denial too; built-in rows already got it from discovery.
+    return out.map(item => {
+      if (item.kind !== 'custom' && item.kind !== 'api') return item;
+      const gate = checkCapability(providerCapability(item.provider), { platform, provider: item.provider });
+      return gate.allowed ? item : { ...item, status: gate.code, code: gate.code, reason: gate.reason, message: gate.reason };
+    });
   }
 
   const builtinConfig = id => {

@@ -8,6 +8,15 @@ import { isAbsolute, join, resolve } from 'node:path';
 export const terminalStates = ['completed', 'unsettled', 'failed', 'cancelled', 'interrupted', 'held', 'waiting', 'budget-reached'];
 const finishedStates = ['completed', 'unsettled'];
 const builtins = ['claude', 'codex', 'agy'];
+export const platformDenial = 'unverified-platform';
+
+/** An Error from a failed API answer. A platform denial keeps its code and reason: "[unverified-platform] <reason>". */
+export function bridgeError(data, status) {
+  if (data?.code === platformDenial) {
+    return Object.assign(new Error(`[${platformDenial}] ${data.reason ?? data.error}`), { code: platformDenial, reason: data.reason ?? data.error, capability: data.capability });
+  }
+  return new Error(data?.error ?? `MBA answered HTTP ${status}.`);
+}
 
 export function createClient({
   dataDir = process.env.COMMAND_CENTER_DATA ?? join(homedir(), '.multi-brand-agents'),
@@ -42,20 +51,35 @@ export function createClient({
       return api(method, path, body, true);
     }
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error ?? `MBA answered HTTP ${response.status}.`);
+    if (!response.ok) throw bridgeError(data, response.status);
     return data;
   }
 
-  async function providers() {
+  async function allProviders() {
     const list = await api('GET', '/api/providers');
-    return (Array.isArray(list) ? list : list.providers ?? []).filter(item => item.status === 'ready' && item.provider !== 'manual');
+    return Array.isArray(list) ? list : list.providers ?? [];
+  }
+
+  async function providers() {
+    return (await allProviders()).filter(item => item.status === 'ready' && item.provider !== 'manual');
+  }
+
+  /** Providers the platform capability gate turned off, with the server's code and reason. */
+  async function denied() {
+    return (await allProviders()).filter(item => item.code === platformDenial);
   }
 
   /** Fills in a roster from the ready built-in CLIs when the caller names none. */
   async function roster({ author, reviewers }) {
     if (author && reviewers?.length) return { author, reviewers };
-    const ready = (await providers()).filter(item => builtins.includes(item.provider)).map(item => item.provider);
-    if (!ready.length) throw new Error('No agent CLI is ready in MBA. Open MBA → Settings and test Claude, Codex or Antigravity.');
+    const list = await allProviders();
+    const ready = list.filter(item => item.status === 'ready' && builtins.includes(item.provider)).map(item => item.provider);
+    if (!ready.length) {
+      // Same code and reason as the UI and the API when the platform has agent CLIs off.
+      const gated = list.find(item => builtins.includes(item.provider) && item.code === platformDenial);
+      if (gated) throw Object.assign(new Error(`[${platformDenial}] ${gated.reason}`), { code: platformDenial, reason: gated.reason });
+      throw new Error('No agent CLI is ready in MBA. Open MBA → Settings and test Claude, Codex or Antigravity.');
+    }
     return {
       author: author ?? { provider: ready[0] },
       reviewers: reviewers?.length ? reviewers : ready.map(provider => ({ provider })),
@@ -96,7 +120,7 @@ export function createClient({
     return run;
   }
 
-  return { origin, api, providers, startPlan, getRun, waitRun, finalize: id => api('POST', `/api/runs/${encodeURIComponent(id)}/finalize`, {}) };
+  return { origin, api, providers, denied, platform: () => api('GET', '/api/platform'), startPlan, getRun, waitRun, finalize: id => api('POST', `/api/runs/${encodeURIComponent(id)}/finalize`, {}) };
 }
 
 /** A compact, model-readable status for one run. */

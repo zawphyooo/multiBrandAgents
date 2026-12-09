@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
+import { builtinEnvDefaults, keySources, normalizeEnvName, presetEnvDefaults } from './env-keys.js';
 import { allToolNames, validateAllowTools } from './providers.js';
 
 export const builtinProviders = ['claude', 'codex', 'agy'];
@@ -134,6 +135,8 @@ export function builtinDefaults(provider) {
     allowLiveRepo: true,
     authMode: 'login',
     apiKeyRef: null,
+    apiKeySource: 'stored',
+    apiKeyEnv: '',
     baseUrl: '',
     allowTools: [],
     toolApproval: 'block',
@@ -287,9 +290,9 @@ export function resolveCommand(agent) {
   return [agent.executable, ...(agent.args ?? [])];
 }
 
-const providerKeys = ['enabled', 'cliPath', 'defaultModel', 'defaultEffort', 'timeoutMinutes', 'allowLiveRepo', 'authMode', 'apiKeyRef', 'baseUrl', 'allowTools', 'toolApproval'];
+const providerKeys = ['enabled', 'cliPath', 'defaultModel', 'defaultEffort', 'timeoutMinutes', 'allowLiveRepo', 'authMode', 'apiKeyRef', 'apiKeySource', 'apiKeyEnv', 'baseUrl', 'allowTools', 'toolApproval'];
 const customKeys = ['id', 'name', 'executable', 'versionArgs', 'args', 'input', 'output', 'finalField', 'timeoutMinutes', 'enabled', 'confirmedCommandHash'];
-const apiKeys = ['id', 'name', 'preset', 'format', 'baseUrl', 'apiKey', 'models', 'defaultModel', 'maxOutputTokens', 'timeoutMinutes', 'enabled', 'confirmedHost'];
+const apiKeys = ['id', 'name', 'preset', 'format', 'baseUrl', 'apiKey', 'apiKeySource', 'apiKeyEnv', 'models', 'defaultModel', 'maxOutputTokens', 'timeoutMinutes', 'enabled', 'confirmedHost'];
 
 function validateBuiltin(name, input, registry) {
   const label = `providers.${name}`;
@@ -310,6 +313,7 @@ function validateBuiltin(name, input, registry) {
     if (typeof apiKeyRef !== 'string' || !refPattern.test(apiKeyRef)) fail(`${label}.apiKeyRef is invalid.`);
     if (!registry.has(apiKeyRef)) fail(`${label}.apiKeyRef refers to an unknown stored secret.`);
   }
+  const { apiKeySource, apiKeyEnv } = keySource(input, builtinEnvDefaults[name], label);
   const toolApproval = input.toolApproval ?? 'block';
   if (!['block', 'ask'].includes(toolApproval)) fail(`${label}.toolApproval must be "block" or "ask".`);
   if (toolApproval === 'ask' && name !== 'claude') fail(`${label}.toolApproval "ask" is available for Claude Code only.`);
@@ -330,8 +334,27 @@ function validateBuiltin(name, input, registry) {
     allowLiveRepo: bool(input.allowLiveRepo, `${label}.allowLiveRepo`, true),
     authMode,
     apiKeyRef,
+    apiKeySource,
+    apiKeyEnv,
     baseUrl: validateBaseUrl(input.baseUrl ?? '', { required: false }),
   };
+}
+
+/** Key source: "stored" (secret store) or "env" (a variable of the MBA server's environment, by name only). */
+function keySource(input, fallbackName, label) {
+  const apiKeySource = input.apiKeySource ?? 'stored';
+  if (!keySources.includes(apiKeySource)) fail(`${label}.apiKeySource must be "stored" or "env".`);
+  let apiKeyEnv = '';
+  const raw = typeof input.apiKeyEnv === 'string' ? input.apiKeyEnv.trim() : input.apiKeyEnv;
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') fail(`${label}.apiKeyEnv must be a string.`);
+  if (apiKeySource === 'env' || raw) {
+    try {
+      apiKeyEnv = normalizeEnvName(raw, apiKeySource === 'env' ? fallbackName : '', `${label}.apiKeyEnv`);
+    } catch (error) {
+      fail(error.message);
+    }
+  }
+  return { apiKeySource, apiKeyEnv };
 }
 
 function validateCustom(input, index, existingById) {
@@ -386,6 +409,7 @@ function validateApi(input, index, existingById, registry) {
     if (!known) fail(`${label}.apiKey.ref refers to an unknown stored secret.`);
     apiKey = { ref, last4: known.last4 };
   }
+  const { apiKeySource, apiKeyEnv } = keySource(input, presetEnvDefaults[preset], label);
   let models = [];
   if (input.models !== undefined) {
     if (!Array.isArray(input.models) || input.models.length > limits.models) fail(`${label}.models is too long.`);
@@ -406,6 +430,8 @@ function validateApi(input, index, existingById, registry) {
     format,
     baseUrl,
     apiKey,
+    apiKeySource,
+    apiKeyEnv,
     models,
     defaultModel,
     maxOutputTokens: integer(

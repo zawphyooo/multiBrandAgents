@@ -2,6 +2,7 @@
 import { en, getLanguage, my, t, tk } from './i18n.js';
 import { classLabel, toolClasses, toolOptions } from './run-settings.js';
 import { confirmDialog } from './confirm-dialog.js';
+import { renderPrerequisites } from './prereq-view.js';
 
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const builtinMeta = {
@@ -9,6 +10,63 @@ const builtinMeta = {
   codex: { name: 'Codex', key: 'OPENAI_API_KEY', url: 'OPENAI_BASE_URL', bestEffortUrl: true },
   agy: { name: 'Antigravity (agy)', apiKey: false },
 };
+
+/** Capability matrix table (plan §1): one row per feature with its state and, when off, the server's reason. */
+export function platformMatrix(info) {
+  const table = el('table', null, 'platform-matrix');
+  const head = el('tr');
+  head.append(el('th', t('s.platform.capability')), el('th', t('s.platform.state')));
+  const thead = el('thead');
+  thead.append(head);
+  const tbody = el('tbody');
+  for (const cap of info.capabilities) {
+    const row = el('tr', null, cap.allowed ? 'cap-on' : 'cap-off');
+    row.dataset.capability = cap.id;
+    const cell = el('td');
+    const label = cap.allowed ? t(cap.verified ? 's.platform.on' : 's.platform.onUnverified') : t('s.platform.off');
+    cell.append(el('span', label, 'cap-state ' + (cap.allowed ? 'ok' : 'warn')));
+    if (!cap.allowed) {
+      cell.append(el('code', cap.code, 'cap-code'));
+      cell.append(el('p', cap.reason, 'help'));
+      if (cap.unlockedBy) cell.append(el('p', t('s.platform.unlock', { step: cap.unlockedBy }), 'help'));
+    }
+    row.append(el('td', t(`s.platform.cap.${cap.id}`)), cell);
+    tbody.append(row);
+  }
+  table.append(thead, tbody);
+  return table;
+}
+
+const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+/** A container that fetches GET /api/prerequisites and renders the panel, with a re-check button. */
+export function prereqMount(api, { compact = false } = {}) {
+  const box = el('div', null, 'prereq-mount');
+  const status = el('p', t('prereq.loading'), 'help');
+  status.setAttribute('role', 'status');
+  const recheck = el('button', t('prereq.recheck'), 'small-btn');
+  recheck.type = 'button';
+  const body = el('div');
+  const load = async () => {
+    recheck.disabled = true;
+    status.textContent = t('prereq.loading');
+    status.hidden = false;
+    try {
+      const info = await api('/prerequisites');
+      body.replaceChildren(renderPrerequisites(info, { compact }));
+      status.hidden = true;
+    } catch (error) {
+      status.textContent = t('prereq.failed', { error: error.message });
+    } finally {
+      recheck.disabled = false;
+    }
+  };
+  recheck.onclick = load;
+  box.append(status, body, recheck);
+  box.load = load;
+  load();
+  return box;
+}
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -358,6 +416,51 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     return wrap;
   }
 
+  /**
+   * Key source: a stored secret (existing editor) or an environment variable of the MBA server, by name only. The
+   * value is never sent to the browser; state.envKeys says only whether each known name is set.
+   */
+  function keySourceEditor(entry, defaultName, storedEditor) {
+    const wrap = el('div', null, 'key-source');
+    const source = entry.apiKeySource ?? 'stored';
+    wrap.append(field(t('s.keySource'), selectInput(
+      [['stored', t('s.keySource.stored')], ['env', t('s.keySource.env')]], source,
+      value => {
+        entry.apiKeySource = value;
+        if (value === 'env' && !entry.apiKeyEnv) entry.apiKeyEnv = defaultName ?? '';
+        render();
+      },
+    )));
+    if (source !== 'env') {
+      wrap.append(storedEditor);
+      return wrap;
+    }
+    const status = el('span', null, 'help');
+    status.dataset.envStatus = '1';
+    const paint = () => {
+      const name = (entry.apiKeyEnv || '').trim();
+      const known = state.envKeys ?? {};
+      if (!envNamePattern.test(name)) {
+        status.textContent = t('s.keyEnvInvalid');
+        status.className = 'field-error';
+      } else if (!Object.hasOwn(known, name)) {
+        status.textContent = t('s.keyEnvUnsaved');
+        status.className = 'help';
+      } else {
+        status.textContent = known[name] ? t('s.keyEnvSet') : t('s.keyEnvNotSet');
+        status.className = `cap-state ${known[name] ? 'ok' : 'warn'}`;
+      }
+    };
+    const input = textInput(entry.apiKeyEnv ?? '', v => { entry.apiKeyEnv = v.trim(); paint(); }, { placeholder: defaultName ?? '', max: 64 });
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    paint();
+    const wrapField = field(t('s.keyEnvName'), input, t('s.keyEnvHelp'));
+    wrapField.append(status);
+    wrap.append(wrapField);
+    return wrap;
+  }
+
   function defaultModelInput(name, config) {
     const models = getCapabilities().find(c => c.provider === name)?.models ?? [];
     if (!models.length) {
@@ -452,7 +555,8 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
       )));
       if (config.authMode === 'apiKey') {
         auth.append(
-          keyEditor(config.apiKeyRef, ref => { config.apiKeyRef = ref; }, { kind: 'builtin', provider: name }),
+          keySourceEditor(config, state.envDefaults?.builtin?.[name],
+            keyEditor(config.apiKeyRef, ref => { config.apiKeyRef = ref; }, { kind: 'builtin', provider: name })),
           field(
             meta.bestEffortUrl ? t('s.baseUrlBestEffort') : t('s.baseUrlOptional'),
             textInput(config.baseUrl, v => { config.baseUrl = v; }, { placeholder: t('s.vendorDefault') }),
@@ -565,9 +669,9 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
       field(t('s.timeout'), numberInput(entry.timeoutMinutes, v => { entry.timeoutMinutes = v; }, 1, 60)),
     );
     card.append(head, grid, datalist);
-    card.append(keyEditor(entry.apiKey?.ref ?? null, ref => {
+    card.append(keySourceEditor(entry, state.envDefaults?.presets?.[entry.preset], keyEditor(entry.apiKey?.ref ?? null, ref => {
       entry.apiKey = ref ? { ref, last4: state.secrets.find(s => s.ref === ref)?.last4 ?? '' } : null;
-    }, derived ? { kind: 'api', id: entry.id } : undefined));
+    }, derived ? { kind: 'api', id: entry.id } : undefined)));
 
     const test = el('button', t('s.saveAndTest'), 'small-btn');
     const remove = el('button', t('common.remove'), 'small-btn ghost-danger');
@@ -611,6 +715,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     return card;
   }
 
+  let prereqNode;
   function render() {
     const saved = captureControl();
     renderInto();
@@ -660,7 +765,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     }
     requestAnimationFrame(syncRowHeight);
     if (state.warning) root.append(el('p', state.warning, 'warn-box'));
-    if (state.secretStore?.fallbackInUse) root.append(el('p', state.secretStore.message, 'warn-box'));
+    if (state.secretStore?.fallbackInUse || state.secretStore?.unavailable) root.append(el('p', state.secretStore.message, 'warn-box'));
 
     const section = (title, help, id) => {
       const node = el('section', null, 'settings-section');
@@ -707,7 +812,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
       const preset = state.presets[presetId];
       settings.apiProviders.push({
         id: uniqueId(presetId.replace(/[^a-z0-9]/g, ''), settings.apiProviders), name: preset.label, preset: presetId,
-        format: preset.format, baseUrl: preset.baseUrl, apiKey: null, models: [], defaultModel: '',
+        format: preset.format, baseUrl: preset.baseUrl, apiKey: null, apiKeySource: 'stored', apiKeyEnv: '', models: [], defaultModel: '',
         maxOutputTokens: 8192, timeoutMinutes: 15, enabled: true, confirmedHost: null,
       });
       render();
@@ -716,7 +821,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     addRow.append(presetSelect, addApi);
     apis.append(addRow);
 
-    const keys = section(t('s.keys.title'), t('s.keys.help', { where: state.secretStore?.backend === 'keychain' ? t('s.keys.keychain') : t('s.keys.file') }), 'keys');
+    const keys = section(t('s.keys.title'), t('s.keys.help', { where: { keychain: t('s.keys.keychain'), dpapi: t('s.keys.dpapi') }[state.secretStore?.backend] ?? t('s.keys.file') }), 'keys');
     if (!state.secrets.length) keys.append(el('p', t('s.keys.none'), 'help'));
     for (const secret of state.secrets) {
       const row = el('div', null, 'buttons');
@@ -730,6 +835,21 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
       });
       row.append(el('code', `${secret.ref} · …${secret.last4}`), del);
       keys.append(row);
+    }
+
+    // Prerequisites panel: loaded on its own (it runs local version and sign-in checks), so Settings paints at once.
+    const prereqSection = section(t('prereq.title'), t('prereq.help'), 'prerequisites');
+    // One panel per Settings view (re-renders reuse it, so local checks are not re-run on every edit), rebuilt on a
+    // language change.
+    if (!prereqNode || prereqNode.lang !== getLanguage()) {
+      prereqNode = prereqMount(api);
+      prereqNode.lang = getLanguage();
+    }
+    prereqSection.append(prereqNode);
+
+    if (state.platform?.capabilities?.length) {
+      const platformSection = section(t('s.platform.title'), t('s.platform.help', { platform: state.platform.label }), 'platform');
+      platformSection.append(platformMatrix(state.platform));
     }
 
     const limitsSection = section(t('s.limits.title'), t('s.limits.help'), 'limits');

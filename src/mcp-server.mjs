@@ -79,7 +79,11 @@ export function createHandler(client = createClient()) {
     }
     if (name === 'mba_agents') {
       const list = await client.providers();
-      return text(list.map(item => `${item.provider} — ${item.name}${item.models?.length ? `: ${item.models.slice(0, 12).map(m => m.id).join(', ')}` : ''}`).join('\n') || 'No ready agents.');
+      const lines = list.map(item => `${item.provider} — ${item.name}${item.models?.length ? `: ${item.models.slice(0, 12).map(m => m.id).join(', ')}` : ''}`);
+      // Agents the platform gate turned off, with the same code and reason the UI and the API show.
+      const off = client.denied ? await client.denied().catch(() => []) : [];
+      for (const item of off) lines.push(`${item.provider} — off [${item.code}]: ${item.reason}`);
+      return text(lines.join('\n') || 'No ready agents.');
     }
     throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
   }

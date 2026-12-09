@@ -34,7 +34,7 @@ test('contrast: secondary text and the essential boundary meet 4.5:1 and 3:1 on 
   assert.ok(ratio('#a9cbff', '#111310') >= 3, 'focus ring');
 });
 
-test('the composer has one normal-flow footer and no sticky Start', async () => {
+test('the composer has one sticky Start action associated with the workflow form', async () => {
   const html = await read('index.html');
   const css = await read('styles.css');
   assert.equal([...html.matchAll(/id="start"/g)].length, 1, 'one Start button');
@@ -44,7 +44,8 @@ test('the composer has one normal-flow footer and no sticky Start', async () => 
   const start = footer.indexOf('id="start"');
   assert.ok(preview > 0 && preview < estimate && estimate < start, 'preview, then estimate, then Start');
   assert.ok(!/create-side[^{]*\{[^}]*position:\s*sticky/.test(css), 'the composer column is not sticky');
-  assert.ok(!/#start\s*\{[^}]*position:\s*sticky/.test(css) && !/create-side #start\s*\{[^}]*sticky/.test(css), 'Start is not sticky');
+  assert.match(css, /\.composer-actions\s*\{[^}]*position:\s*sticky[^}]*bottom:\s*0/s);
+  assert.match(html, /<button id="start"[^>]*form="create"/);
   assert.match(css, /\.create-footer\s*\{[^}]*grid-column|\.create-footer \{ grid-column: 1 \/ -1; \}/s);
   assert.ok(html.includes('id="call-summary"'), 'a call summary beside the participants');
   assert.match(css, /\.model-row\s*\{\s*display:\s*flex;\s*flex-wrap:\s*wrap/, 'the effort field wraps instead of clipping');

@@ -1,0 +1,79 @@
+name: Platform tests
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Jailed checks cannot execute a Node binary installed inside the runner home.
+      - name: Run the suite with Node outside the home directory
+        run: |
+          test_bin=$(mktemp -d /private/tmp/mba-node.XXXXXXXX)
+          cp "$(node -p 'process.execPath')" "$test_bin/node"
+          PATH="$test_bin:$PATH" node --test
+
+  # Native Windows (plan §0): startup + capability matrix, then every platform-neutral test file. The list is the
+  # set of files that passed on a real Windows 11 machine (Node 24.14.1, Git 2.52.0.windows.1) on 2026-12-09. Files
+  # left out depend on POSIX modes, /bin/sh fixtures, process groups, sandbox-exec, or on capabilities that are
+  # intentionally off on Windows (custom/API/CLI providers, implementation). Grow the list with each stage.
+  # win-job-launcher.test.js is the plan §3 containment gate (csc.exe compile, cancel/timeout, crash during launch and
+  # run, nested jobs under the runner's own job).
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Startup and capability matrix
+        run: node --test test/platform-startup.test.js
+      - name: Platform-neutral tests
+        shell: bash
+        run: >-
+          node --test
+          test/api-provider.test.js
+          test/consensus.test.js
+          test/digest.test.js
+          test/env-keys.test.js
+          test/flow-layout.test.js
+          test/flow-model.test.js
+          test/flow-panel-sig.test.js
+          test/flow-security.test.js
+          test/flow-telemetry.test.js
+          test/flow-viewport.test.js
+          test/git-graph-layout.test.js
+          test/i18n.test.js
+          test/impl-ui.test.js
+          test/limits.test.js
+          test/mcp-server.test.js
+          test/multi-folder.test.js
+          test/output-folder.test.js
+          test/phase3-frontend-bugs.test.js
+          test/phase4-hardening.test.js
+          test/phase7-dialogs-ui.test.js
+          test/platform-capabilities.test.js
+          test/platform-paths.test.js
+          test/prompt-diet.test.js
+          test/resume-reviewers.test.js
+          test/run-preview.test.js
+          test/run-title.test.js
+          test/runner.test.js
+          test/scripts.test.js
+          test/secrets-dpapi.test.js
+          test/static-assets.test.js
+          test/tool-restrictions.test.js
+          test/tooltips.test.js
+          test/ui-modules.test.js
+          test/ui-phase3.test.js
+          test/unresolved.test.js
+          test/win-job-launcher.test.js

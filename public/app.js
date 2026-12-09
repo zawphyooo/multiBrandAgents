@@ -3,7 +3,7 @@ import { createFolderRows, folderName, gitText, folderStatusText, projectsPayloa
 import { applyStaticTranslations, getLanguage, i18nText, initLanguage, onLanguageChange, setLanguage, t, tk, tn, tOr } from './i18n.js';
 import { computeLineDiff, renderMarkdownSafe } from './markdown-diff.js';
 import { buildOverrides, defaultRunSettings, runSettingsErrors, settingsWithRunValues, classLabel, decisionLabel, toolClasses, toolOverrides } from './run-settings.js';
-import { confirmUnverified, createSettingsView } from './settings.js';
+import { confirmUnverified, createSettingsView, prereqMount } from './settings.js';
 import { createFlowView } from './flow-view.js';
 import { FLOW_NARROW_PX } from './flow-layout.js';
 import { callsByKey, decisionSummary, hashText, modelDisplay, planWarnings, totalInput } from './flow-model.js';
@@ -375,9 +375,24 @@ function createModelEffortPicker(initialProvider) {
   };
 }
 
+// Sidebar prerequisites panel: fetched when opened; opened once by itself on a first run with no usable agent.
+let prereqPanel;
+let prereqAutoOpened = false;
+function mountPrereq() {
+  if (prereqPanel && prereqPanel.lang === getLanguage()) return prereqPanel.load();
+  prereqPanel = prereqMount(api, { compact: true });
+  prereqPanel.lang = getLanguage();
+  $('prereq-body').replaceChildren(prereqPanel);
+}
+$('prereq-details').addEventListener('toggle', () => { if ($('prereq-details').open) mountPrereq(); });
+
 function renderProviderList() {
   const usable = capabilities.some(c => c.provider !== 'manual' && c.status === 'ready');
   $('providers-none').hidden = usable || !capabilities.length;
+  if (!usable && capabilities.length && !prereqAutoOpened) {
+    prereqAutoOpened = true;
+    $('prereq-details').open = true;
+  }
   $('providers').replaceChildren(
     ...capabilities
       .filter(c => c.provider !== 'manual')
@@ -3403,6 +3418,7 @@ $('new-run').onclick = async () => {
 $('refresh-providers').onclick = async () => {
   try {
     await refreshCapabilities();
+    if ($('prereq-details').open) mountPrereq();
   } catch (error) {
     report(error);
   }
@@ -4013,6 +4029,11 @@ for (const button of document.querySelectorAll('.lang-btn')) {
 }
 
 async function init() {
+  const previewShortcut = document.querySelector('.preview-shortcut');
+  new IntersectionObserver(([end]) => {
+    previewShortcut.hidden = end.isIntersecting;
+  }).observe($('composer-end'));
+
   window.__commandCenterBooted = true;
   const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
   if (ticket) {

@@ -4,7 +4,7 @@
 // reviews by API providers or manual paste, keep-branch / export-patch / discard deliveries, no in-app merge.
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { formatEnclosed } from './consensus.js';
 import { ensureSetup, gateOutcome, normalizePolicy, policyHash, prepareAttempt, removeAttempt, runChecks, suggestFromPackageJson } from './checks.js';
 import { branchName, createGit, manualLandingCommands, within } from './gitrepo.js';
@@ -15,6 +15,7 @@ import {
   estimateImplementCalls, evaluateEvidence, folderCoverage, isHookFile, observedReads, latestCandidate, makeHold, parseCodeReview,
 } from './implement.js';
 import { groupSignal, processIdentity, sameProcess } from './providers.js';
+import { envGet } from './platform.js';
 import { enclosedJail, folderReviewJail, implementerJail, jailAvailable, JAIL_REV } from './jail.js';
 import { implLimitSpecs, modelPattern, runBudgetHardCap, validEfforts } from './settings.js';
 
@@ -138,15 +139,17 @@ export class ImplementController {
   /** deps: { git, blobs, jail, implRoot(), settings(), mbaPort(), recipient(id), pathDirs() } */
   configure(deps = {}) {
     const blobDir = this.runner.artifactsDir;
+    // Starting the planning server does not require a supported Git implementation.
+    let git = deps.git;
     this.deps = {
-      git: deps.git ?? createGit(),
+      get git() { return git ??= createGit(); },
       blobs: deps.blobs ?? createBlobStore(blobDir),
       jail: deps.jail ?? { available: jailAvailable() },
       implRoot: deps.implRoot ?? (() => join(this.runner.dataDir ?? '/nonexistent', 'impl')),
       settings: deps.settings ?? (() => ({ enabled: false, limits: {}, canaries: [], readAllow: [], baseline: true, branchPrefix: 'mba/', checkNetwork: 'loopback' })),
       mbaPort: deps.mbaPort ?? (() => null),
       recipient: deps.recipient ?? (id => ({ provider: id, kind: providerKind(id) })),
-      pathDirs: deps.pathDirs ?? (async () => (process.env.PATH ?? '').split(':')),
+      pathDirs: deps.pathDirs ?? (async () => (envGet(process.env, 'PATH') ?? '').split(delimiter)),
       identify: deps.identify,
       cliVersion: deps.cliVersion ?? (async () => null),
       dataDir: deps.dataDir ?? this.runner.dataDir,

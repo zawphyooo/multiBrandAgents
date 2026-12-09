@@ -7,6 +7,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { findGitExecutable, gitDevNull } from './platform.js';
+
+// Git's null device: `/dev/null` on Darwin (unchanged), `NUL` for Git for Windows.
+const devNull = gitDevNull();
 
 // Keep baseEnv self-contained (same allowlist as providers.js) to avoid circular imports with local-files.js -> providers.js.
 const baseEnv = Object.fromEntries(
@@ -35,6 +39,8 @@ export class GitError extends Error {
 }
 
 function findGit() {
+  // Windows: Git for Windows locations, then a PATHEXT-aware PATH search (git.exe only). Darwin is unchanged.
+  if (process.platform === 'win32') return findGitExecutable();
   for (const candidate of ['/usr/bin/git', '/opt/homebrew/bin/git', '/usr/local/bin/git']) {
     try {
       const real = realpathSync(candidate);
@@ -50,7 +56,7 @@ function findGit() {
 
 export const gitEnv = {
   ...baseEnv,
-  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_GLOBAL: devNull,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
   GIT_LFS_SKIP_SMUDGE: '1',
@@ -87,7 +93,7 @@ export async function effectiveDrivers({ gitDir, toplevel }, { run, gitPath } = 
   if (!execFn) throw new Error('git was not found.');
   const env = { ...gitEnv, GIT_OPTIONAL_LOCKS: '0' };
   const result = await execFn(
-    ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', `--git-dir=${gitDir}`, 'config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
+    ['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false', `--git-dir=${gitDir}`, 'config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
     { cwd: toplevel, env },
   );
   const names = parseDriverNames(result.code === 0 ? result.stdout : '');
@@ -202,7 +208,7 @@ function safeRev(rev) {
 }
 
 export function neutralArgs({ filters = [], hooks = [] } = {}) {
-  const out = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'submodule.recurse=false'];
+  const out = ['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'submodule.recurse=false'];
   for (const name of filters) {
     out.push('-c', `filter.${name}.clean=`, '-c', `filter.${name}.smudge=`, '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`);
   }
@@ -291,7 +297,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     if (!SOURCE_READ.has(name) && !SOURCE_DELIVERY.has(name)) throw new Error(`git ${name} is not allowed against the source repository.`);
     const reads = SOURCE_READ.has(name);
     const env = { ...gitEnv, ...(reads ? { GIT_OPTIONAL_LOCKS: '0' } : {}) };
-    const pre = profile ? neutralArgs(profile) : ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
+    const pre = profile ? neutralArgs(profile) : ['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false'];
     return git([...pre, `--git-dir=${facts.gitDir}`, `--work-tree=${facts.toplevel}`, name, ...args], { cwd: facts.toplevel, env, source: true, ...opts });
   }
 
@@ -322,7 +328,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     const v = await version();
     if (v.major < 2 || (v.major === 2 && v.minor < 40)) return refuse('git-too-old', `git ${v.major}.${v.minor} is older than 2.40.`);
     if (process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES) return refuse('alternates', 'GIT_ALTERNATE_OBJECT_DIRECTORIES is set in the server environment.');
-    const probe = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', root];
+    const probe = ['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false', '-C', root];
     const top = await git([...probe, 'rev-parse', '--is-bare-repository', '--is-shallow-repository', '--show-toplevel',
       '--absolute-git-dir', '--git-common-dir', '--show-prefix'], { cwd: root, allowFail: true, source: true });
     if (top.code !== 0) return refuse('not-git', 'This folder is not inside a git repository.');
@@ -377,7 +383,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
 
   /** Is the base commit still readable from the source object store? */
   async function hasCommit(facts, sha) {
-    const r = await git(['-c', 'core.hooksPath=/dev/null', `--git-dir=${facts.gitDir}`, 'rev-parse', '--verify', '-q', `${sha}^{commit}`], { cwd: facts.toplevel, allowFail: true, source: true });
+    const r = await git(['-c', 'core.hooksPath=' + devNull, `--git-dir=${facts.gitDir}`, 'rev-parse', '--verify', '-q', `${sha}^{commit}`], { cwd: facts.toplevel, allowFail: true, source: true });
     return r.code === 0;
   }
 
@@ -393,7 +399,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   function userExcludes() {
     // `config --get` sees the user's global configuration (the one exception, §6.2): it only reads values.
     try {
-      const value = execFileSync(gitPath, ['config', '--get', 'core.excludesFile'], { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
+      const value = execFileSync(gitPath, ['config', '--get', 'core.excludesFile'], { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' }, shell: false, windowsHide: true }).trim();
       const path = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
       return path && isAbsolute(path) && existsSync(path) ? readFileSync(path, 'utf8').slice(0, 256 * 1024) : '';
     } catch {
@@ -406,7 +412,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   function userIdentity(facts) {
     const read = key => {
       try {
-        return execFileSync(gitPath, ['--git-dir', facts.gitDir, 'config', '--get', key], { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' } }).trim();
+        return execFileSync(gitPath, ['--git-dir', facts.gitDir, 'config', '--get', key], { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' }, shell: false, windowsHide: true }).trim();
       } catch { return ''; }
     };
     return { name: read('user.name'), email: read('user.email') };
@@ -426,7 +432,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     let excludeText = includeUserExcludes ? userExcludes() : '';
     try { excludeText += '\n' + readFileSync(join(facts.commonDir, 'info', 'exclude'), 'utf8').slice(0, 256 * 1024); } catch {}
     writeFileSync(excludes, excludeText, { mode: 0o600 });
-    for (const [key, value] of [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['gc.auto', '0'],
+    for (const [key, value] of [['core.hooksPath', devNull], ['core.fsmonitor', 'false'], ['gc.auto', '0'],
       ['commit.gpgsign', 'false'], ['core.quotepath', 'false'], ['core.excludesFile', excludes], ['advice.detachedHead', 'false']]) {
       await set(key, value);
     }
@@ -504,7 +510,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
       const env = {
         ...gitEnv, GIT_AUTHOR_NAME: authorName, GIT_AUTHOR_EMAIL: authorEmail, GIT_COMMITTER_NAME: 'MBA', GIT_COMMITTER_EMAIL: 'mba@localhost',
       };
-      await git(['-c', 'core.hooksPath=/dev/null', ...wt(repo), 'commit', '-q', '--no-verify', '--no-gpg-sign', '-F', '-'], { cwd: repo.work, env, input: body });
+      await git(['-c', 'core.hooksPath=' + devNull, ...wt(repo), 'commit', '-q', '--no-verify', '--no-gpg-sign', '-F', '-'], { cwd: repo.work, env, input: body });
       const sha = await out([...wt(repo), 'rev-parse', 'HEAD'], { cwd: repo.work });
       return { sha, tree: await treeOf(repo.workGitDir, sha), committed: true, warnings };
     });
@@ -713,7 +719,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   /** Conflict case (Phase 7): leave the conflicted merge in the workspace for a resolve-conflicts pass. */
   async function startConflictMerge(repo, { target }) {
     return queued(repo.gitDir, async () => {
-      const r = await git(['-c', 'core.hooksPath=/dev/null', ...wt(repo), 'merge', '--no-commit', '--no-ff', '--no-verify', '-q', target], {
+      const r = await git(['-c', 'core.hooksPath=' + devNull, ...wt(repo), 'merge', '--no-commit', '--no-ff', '--no-verify', '-q', target], {
         cwd: repo.work, allowFail: true,
         env: { ...gitEnv, GIT_AUTHOR_NAME: 'MBA', GIT_AUTHOR_EMAIL: 'mba@localhost', GIT_COMMITTER_NAME: 'MBA', GIT_COMMITTER_EMAIL: 'mba@localhost' },
       });
@@ -908,7 +914,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   function refTransaction(facts, profile) {
     const args = ['--no-pager', ...neutralArgs(profile), `--git-dir=${facts.gitDir}`, `--work-tree=${facts.toplevel}`, 'update-ref', '--stdin'];
     onCall?.({ args: args.slice(1), cwd: facts.toplevel, source: true });
-    const child = spawn(gitPath, args, { cwd: facts.toplevel, env: gitEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(gitPath, args, { cwd: facts.toplevel, env: gitEnv, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
     let buf = '';
     let err = '';
     const waiters = [];
@@ -1241,7 +1247,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     try { home = realpathSync(home); } catch {}
     if (root === sep || root === home) return refuse('protected-folder', 'Git is never set up in your home folder or in /. Choose a project folder.');
     if (!lstatSync(root).isDirectory()) return refuse('missing', 'The folder does not exist.');
-    const hard = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false'];
+    const hard = ['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false'];
     const top = await git([...hard, '-C', root, 'rev-parse', '--show-toplevel', '--absolute-git-dir'], { cwd: root, allowFail: true, source: true });
     const isRepo = top.code === 0;
     if (kind === 'not-git' && isRepo) return refuse('already-git', 'The folder is already inside a git repository.');
@@ -1287,7 +1293,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     const read = key => {
       try {
         const args = facts ? ['--git-dir', facts.gitDir, 'config', '--get', key] : ['config', '--global', '--get', key];
-        return execFileSync(gitPath, args, { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' }, cwd: root }).trim();
+        return execFileSync(gitPath, args, { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' }, cwd: root, shell: false, windowsHide: true }).trim();
       } catch { return ''; }
     };
     let name = read('user.name');
@@ -1320,7 +1326,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     let root;
     try { root = realpathSync(folder); } catch { return { git: false, reason: 'missing' }; }
     try { if (!lstatSync(root).isDirectory()) return { git: false, reason: 'missing' }; } catch { return { git: false, reason: 'missing' }; }
-    const r = await git(['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', root, 'rev-parse', '--is-bare-repository', '--show-toplevel', '--absolute-git-dir'],
+    const r = await git(['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false', '-C', root, 'rev-parse', '--is-bare-repository', '--show-toplevel', '--absolute-git-dir'],
       { cwd: root, allowFail: true, source: true, env: readEnv });
     if (r.code !== 0) return { git: false, reason: 'not-git' };
     const [bare, toplevel, gitDir] = String(r.stdout).split('\n');
@@ -1333,7 +1339,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     const out = [];
     for (const sha of shas) {
       if (!/^[0-9a-f]{40,64}$/.test(sha ?? '')) continue;
-      const r = await git(['-c', 'core.hooksPath=/dev/null', `--git-dir=${gitDir}`, 'rev-parse', '--verify', '-q', `${sha}^{commit}`], { cwd, allowFail: true, source: true, env: readEnv });
+      const r = await git(['-c', 'core.hooksPath=' + devNull, `--git-dir=${gitDir}`, 'rev-parse', '--verify', '-q', `${sha}^{commit}`], { cwd, allowFail: true, source: true, env: readEnv });
       if (r.code === 0) out.push(sha);
     }
     return out;
@@ -1342,7 +1348,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   /** The id `n` first-parent steps before `sha`, or null. */
   async function ancestorOf(gitDir, cwd, sha, n) {
     if (!/^[0-9a-f]{40,64}$/.test(sha ?? '')) return null;
-    const r = await git(['-c', 'core.hooksPath=/dev/null', `--git-dir=${gitDir}`, 'rev-parse', '--verify', '-q', `${sha}~${n}^{commit}`], { cwd, allowFail: true, source: true, env: readEnv });
+    const r = await git(['-c', 'core.hooksPath=' + devNull, `--git-dir=${gitDir}`, 'rev-parse', '--verify', '-q', `${sha}~${n}^{commit}`], { cwd, allowFail: true, source: true, env: readEnv });
     return r.code === 0 ? r.stdout.trim() : null;
   }
 
@@ -1368,7 +1374,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     const cwd = dirname(gitDir);
     const revs = [...tips.filter(safeRev), ...(exclude && /^[0-9a-f]{40,64}$/.test(exclude) ? [`^${exclude}`] : [])];
     if (!revs.some(r => !r.startsWith('^'))) return { commits: [], truncated: false };
-    const r = await git(['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', `--git-dir=${gitDir}`, 'log', ...logArgs(max + 1), ...revs, '--'], { cwd, allowFail: true, env: readEnv });
+    const r = await git(['-c', 'core.hooksPath=' + devNull, '-c', 'core.fsmonitor=false', `--git-dir=${gitDir}`, 'log', ...logArgs(max + 1), ...revs, '--'], { cwd, allowFail: true, env: readEnv });
     if (r.code !== 0) return { commits: [], truncated: false };
     const commits = parseGraphLog(r.stdout);
     return { commits: commits.slice(0, max), truncated: commits.length > max };
