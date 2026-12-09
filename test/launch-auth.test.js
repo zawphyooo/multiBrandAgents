@@ -25,7 +25,7 @@ async function tempDir(t, prefix) {
   return dir;
 }
 
-test('launch ticket: single use, never stored, fresh on every start; the session survives a restart', async t => {
+test('launch ticket: single use, never stored, fresh on every start; a restart also rotates the session cookie and CSRF token', async t => {
   const dataDir = await tempDir(t, 'mba-ticket-');
   const first = await boot(dataDir);
   const firstTicket = first.launchTicket;
@@ -40,11 +40,18 @@ test('launch ticket: single use, never stored, fresh on every start; the session
   t.after(() => second.shutdown());
   assert.notEqual(second.launchTicket, firstTicket);
   assert.equal((await login(second, firstTicket)).status, 401, 'an old ticket is dead after a restart');
-  // Same port is not guaranteed with port 0, so present the stored session under this instance's cookie name.
+  // Same port is not guaranteed with port 0, so present the old session under this instance's cookie name.
   const cookie = `${second.cookieName}=${signedIn.cookie.split('=')[1]}`;
-  const session = await fetch(second.origin + '/api/session', { headers: { Cookie: cookie, 'X-CSRF-Token': signedIn.csrf } });
-  assert.equal(session.status, 200, 'an already signed-in browser keeps working across restarts');
-  assert.equal((await login(second)).status, 200);
+  const stale = await fetch(second.origin + '/api/session', { headers: { Cookie: cookie, 'X-CSRF-Token': signedIn.csrf } });
+  assert.equal(stale.status, 401, 'the old session cookie is dead after a restart');
+  const saved = JSON.parse(readFileSync(join(dataDir, 'session.json'), 'utf8'));
+  assert.notEqual(saved.session, signedIn.cookie.split('=')[1], 'session.json holds a new cookie value');
+  assert.notEqual(saved.csrf, signedIn.csrf, 'and a new CSRF token');
+  const fresh = await login(second);
+  assert.equal(fresh.status, 200);
+  const oldToken = await fetch(second.origin + '/api/session', { headers: { Cookie: fresh.cookie, 'X-CSRF-Token': signedIn.csrf } });
+  assert.equal(oldToken.status, 403, 'an old CSRF token does not work with the new cookie');
+  assert.equal((await login(second)).status, 401, 'the new ticket is single use too');
 });
 
 test('launch ticket: expires after the TTL', async t => {

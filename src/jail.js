@@ -128,7 +128,7 @@ export function jailArgv(profile, argv) {
 }
 
 /**
- * CLI state paths an enclosed reviewer/implementer CLI process must reach (measured in Phase 0A/0B spikes).
+ * CLI state paths an enclosed reviewer/implementer CLI process must reach (measured with the provider spikes in scripts/provider-spike.mjs).
  * Split into read-only paths (~/.local/bin, ~/Library/Keychains) and minimal writable runtime state/cache paths.
  * Note: ~/.claude.json remains writable because Claude CLI rewrites it on start; MBA passes --strict-mcp-config.
  */

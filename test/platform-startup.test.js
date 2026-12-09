@@ -56,7 +56,7 @@ test('localhost startup, sign-in and provider availability in a data path with s
     for (const provider of builtins) {
       const row = providers.find(p => p.provider === provider);
       if (provider === 'claude') {
-        // claude passed the §3 containment gate on Windows, so it is really probed: node.exe's "v24.x" is not a
+        // claude passed the containment gate on Windows, so it is really probed: node.exe's "v24.x" is not a
         // Claude Code version, which reads as unsupported (not as a platform denial).
         assert.equal(row?.status, 'unsupported-version', provider);
         continue;

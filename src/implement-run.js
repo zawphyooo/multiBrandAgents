@@ -1,7 +1,7 @@
-// Implement runs (plan §4, §7–§12): a separate run linked to a settled planning run (`mode: 'implement'`,
-// `planOf`). The Runner keeps one dispatch branch per entry point and delegates here. Milestone scope:
-// Manual implementer (plus the interim unconfined lead-author agent when tool restrictions are off), enclosed
-// reviews by API providers or manual paste, keep-branch / export-patch / discard deliveries, no in-app merge.
+// Implement runs: a separate run linked to a settled planning run (`mode: 'implement'`, `planOf`). The Runner keeps
+// one dispatch branch per entry point and delegates here. Implementers: Manual, the Confined agent (jailed, gated by a
+// recorded canary) and the unconfined lead-author agent (only when tool restrictions are off). Reviews come from API
+// providers, canary-gated CLI reviewers or manual paste; deliveries are keep-branch, export-patch, discard or merge.
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -111,7 +111,7 @@ export function implBrief(run) {
   };
 }
 
-/** Classifies a process group whose leader is gone (§5.6). */
+/** Classifies a process group whose leader is gone. */
 export function classifyLeaderless({ recordedBoot, boot, leaderStartMs, members = [], runDir }) {
   if (!members.length) return 'gone';
   if (!recordedBoot || recordedBoot !== boot) return 'uncertain';
@@ -155,7 +155,7 @@ export class ImplementController {
       identify: deps.identify,
       cliVersion: deps.cliVersion ?? (async () => null),
       dataDir: deps.dataDir ?? this.runner.dataDir,
-      // §11.2 #8: the lock-first landing must have passed the probe for the installed git (re-run when it changes).
+      // The lock-first landing must have passed the probe for the installed git (re-run when it changes).
       landingProbe: deps.landingProbe ?? (async gitVersion => landingProbeFor(gitVersion)),
       landingFault: deps.landingFault,
     };
@@ -187,14 +187,14 @@ export class ImplementController {
     }
   }
 
-  // ---- participants and disclosure (§9.5) ----------------------------------------------------------------------------
+  // ---- participants and disclosure ----------------------------------------------------------------------------
 
   /** A passing canary for this CLI and profile, recorded for the installed version and current JAIL_REV. */
   hasCanary(cli, profile, version, need = {}) {
     return canaryMatches(this.d.settings().canaries, cli, profile, version, need);
   }
 
-  /** Folder access (§9.1): a built-in CLI with a passing folder-review canary for the installed version. */
+  /** Folder access: a built-in CLI with a passing folder-review canary for the installed version. */
   folderEligibility(provider, versions = {}) {
     if (!BUILTIN.has(provider)) return { ok: false, reason: 'Folder access is only for built-in CLIs.' };
     if (!this.d.jail.available) return { ok: false, reason: 'The app jail is not available on this machine.' };
@@ -205,7 +205,7 @@ export class ImplementController {
   }
 
   /**
-   * Confined implementer (§5.3, Phase 6): only a built-in CLI whose `write` canary (R-W and R-R; Codex also R-N,
+   * Confined implementer: only a built-in CLI whose `write` canary (R-W and R-R; Codex also R-N,
    * because its shell is always present) is recorded for the installed version. Claude and agy run in the app jail.
    */
   implementerEligibility(provider, versions = {}) {
@@ -284,11 +284,11 @@ export class ImplementController {
     const agentReason = !BUILTIN.has(author.provider)
       ? 'The plan\'s lead author is not a built-in CLI.'
       : toolRestrictions !== false
-        ? 'The agent implementer runs unconfined inside the workspace copy until confined write profiles exist, so it is offered only when tool restrictions are off for this run.'
+        ? 'The unconfined agent implementer runs without a jail inside the workspace copy, so it is offered only when tool restrictions are off for this run. Use the Confined agent with restrictions on.'
         : null;
     let facts = pre.facts;
     let confined = this.implementerEligibility(author.provider, versions);
-    // Antigravity is refused while the base contains workspace hooks (§5.5): they cannot be disabled for it.
+    // Antigravity is refused while the base contains workspace hooks: they cannot be disabled for it.
     if (confined.ok && author.provider === 'agy' && facts && await this.d.git.pathAtCommit(facts, facts.baseSha, (facts.prefix ? `${facts.prefix}/` : '') + '.agents/hooks.json').catch(() => false)) {
       confined = { ok: false, reason: 'The repository contains .agents/hooks.json, which Antigravity would load.' };
     }
@@ -512,7 +512,7 @@ export class ImplementController {
     this.runner.save(run);
   }
 
-  // ---- the state machine (§4.3) --------------------------------------------------------------------------------------
+  // ---- the state machine --------------------------------------------------------------------------------------
 
   async advance(run) {
     if (run.state !== 'queued') return;
@@ -605,7 +605,7 @@ export class ImplementController {
     this.beginPass(run, 'implement');
   }
 
-  /** Rounds that count against maxRounds: integration rounds do not (§11.4). */
+  /** Rounds that count against maxRounds: integration rounds do not. */
   normalRounds(impl) {
     return impl.counters.round - (impl.counters.integrationRounds ?? 0);
   }
@@ -667,7 +667,7 @@ export class ImplementController {
     }
     const mismatch = this.disclosureMismatch(impl, 'implementer', pass.provider);
     if (mismatch) { this.hold(run, 'disclosure-changed', mismatch); return; }
-    // §5.5: hook files changed since the base raise a hold before the agent can load them.
+    // Hook files changed since the base raise a hold before the agent can load them.
     const touched = (await this.d.git.workspaceChangesSince(impl.repo, impl.target.baseSha)).filter(isHookFile);
     const hooks = touched.length ? await this.d.git.differsFromCommit(impl.repo, impl.target.baseSha, touched) : [];
     if (hooks.length) { this.hold(run, 'hooks-changed', { paths: hooks }); return; }
@@ -731,7 +731,7 @@ export class ImplementController {
     this.hold(run, 'pass-failed', { pass: pass.id, message: result.message });
   }
 
-  /** Options for a confined implementer call (§5.3 write profile; Claude and agy inside implementerJail). */
+  /** Options for a confined implementer call (write profile; Claude and agy inside implementerJail). */
   confinedCall(run, provider) {
     const impl = run.implement;
     return confinedCallOptions({
@@ -740,7 +740,7 @@ export class ImplementController {
     });
   }
 
-  // ---- snapshot (§7.5) -----------------------------------------------------------------------------------------------
+  // ---- snapshot -----------------------------------------------------------------------------------------------
 
   /** POST /snapshot: Manual "Snapshot and test". */
   async snapshot(id, { notes } = {}) {
@@ -813,7 +813,7 @@ export class ImplementController {
       impl.baseTree = await this.d.git.treeOf(impl.repo.gitDir, impl.target.baseSha);
       impl.nextBatchKind = 'integration';
     }
-    // Dependency change: hold before setup runs on the candidate (§8.2).
+    // Dependency change: hold before setup runs on the candidate.
     if (impl.policy.setup.length) {
       const changed = await this.setupInputsChanged(impl, res.sha);
       if (changed.length) {
@@ -834,7 +834,7 @@ export class ImplementController {
     return changed.filter(p => inputs.includes(p) || inputs.some(i => p.endsWith('/' + i) && !impl.target.prefix));
   }
 
-  // ---- gate (§8) -----------------------------------------------------------------------------------------------------
+  // ---- gate -----------------------------------------------------------------------------------------------------
 
   async test(run, signal) {
     const impl = run.implement;
@@ -910,7 +910,7 @@ export class ImplementController {
     this.hold(run, 'checks-failing', { gate: impl.rounds.flatMap(r => r.gates).at(-1)?.id }, { remove });
   }
 
-  // ---- review (§9) ---------------------------------------------------------------------------------------------------
+  // ---- review ---------------------------------------------------------------------------------------------------
 
   async review(run, signal) {
     const impl = run.implement;
@@ -999,7 +999,7 @@ export class ImplementController {
       const impl = run.implement;
       let exportDir = null;
       if (rev.access === 'folder') {
-        // Folder access only while the folder-review canary is recorded for the installed version (§9.1).
+        // Folder access only while the folder-review canary is recorded for the installed version.
         const elig = this.folderEligibility(rev.provider, await this.cliVersions([rev.provider]));
         if (!elig.ok) throw new Error(elig.reason);
         exportDir = join(impl.repo.dir, 'review', String(batch.sha).slice(0, 12));
@@ -1121,7 +1121,7 @@ export class ImplementController {
     return this.runner.get(id);
   }
 
-  // ---- resume: hold decisions, +1 round, budget, retry (§10.3) -----------------------------------------------------
+  // ---- resume: hold decisions, +1 round, budget, retry -----------------------------------------------------
 
   async resume(id, input = {}) {
     return this.withMutex(id, async () => {
@@ -1176,7 +1176,7 @@ export class ImplementController {
         run.state = 'queued';
         return this.requeue(run);
       }
-      // Update onto latest (§11.4): the target branch moved since the base.
+      // Update onto latest: the target branch moved since the base.
       if ((run.state === 'awaiting-approval' || run.state === 'unsettled') && input.decision === 'update-onto-latest') {
         startsWork();
         return this.updateOntoLatest(run, input);
@@ -1240,7 +1240,7 @@ export class ImplementController {
 
   /**
    * Clean case: merge the moved target into the run's branch in the private repo and open an integration round
-   * (setup + gate, then an `integration` batch on the incremental patch; no implementer call). Conflict case (Phase 7):
+   * (setup + gate, then an `integration` batch on the incremental patch; no implementer call). Conflict case:
    * the conflicted merge is left in the workspace for a `resolve-conflicts` pass. The user's repo is never written.
    */
   async updateOntoLatest(run, input = {}) {
@@ -1473,7 +1473,7 @@ export class ImplementController {
     throw new Error('That decision is not supported here.');
   }
 
-  // ---- delivery (§11) ------------------------------------------------------------------------------------------------
+  // ---- delivery ------------------------------------------------------------------------------------------------
 
   async deliveryPreview(id) {
     const run = this.runner.get(id);
@@ -1581,9 +1581,9 @@ export class ImplementController {
     }
   }
 
-  // ---- in-app merge (§11.2, §11.3; Phase 5) -----------------------------------------------------------------------
+  // ---- in-app merge -----------------------------------------------------------------------
 
-  /** Warnings that must be acknowledged before a merge (§11.3): flaky, attested/unjailed checks, partial coverage, diff warnings. */
+  /** Warnings that must be acknowledged before a merge: flaky, attested/unjailed checks, partial coverage, diff warnings. */
   mergeAcknowledgements(impl, ev) {
     const ids = new Set();
     const gate = impl.rounds.flatMap(r => r.gates).find(g => g.id === ev.evidence?.gateId);
@@ -1599,7 +1599,7 @@ export class ImplementController {
     return [...ids];
   }
 
-  /** A run in another mode that reads a folder inside this repository live blocks the merge (§11.2 #7). */
+  /** A run in another mode that reads a folder inside this repository live blocks the merge. */
   liveReaderRefusals(run) {
     const active = this.runner.active?.id && this.runner.active.id !== run.id ? this.runner.get(this.runner.active.id) : null;
     const top = run.implement.target.toplevel;
@@ -1607,7 +1607,7 @@ export class ImplementController {
     return reads ? [{ id: 'live-reader', message: 'Another run is reading this repository live. Wait for it to finish.' }] : [];
   }
 
-  /** Read-only §11.2 preflight for the delivery panel. */
+  /** Read-only preflight for the delivery panel. */
   async mergeOffer(run, { cand, ev, moved }) {
     const impl = run.implement;
     if (run.state !== 'awaiting-approval' || !ev.complete) return { available: false, refusals: [{ id: 'evidence', message: 'Merge needs complete evidence (passing gate and settled reviews).' }] };
@@ -1687,7 +1687,7 @@ export class ImplementController {
     this.runner.save(run);
   }
 
-  /** §12.3: classify an interrupted merge and act only on the two rows that need no change; otherwise hold. */
+  /** Classify an interrupted merge and act only on the two rows that need no change; otherwise hold. */
   async classifyMerge(run) {
     const impl = run.implement;
     const data = impl.journal.data;
@@ -1711,7 +1711,7 @@ export class ImplementController {
     return c;
   }
 
-  // ---- apply as uncommitted changes (§11.1 C; Phase 7) --------------------------------------------------------------
+  // ---- apply as uncommitted changes --------------------------------------------------------------
 
   async deliverApply(run, input) {
     const impl = run.implement;
@@ -1797,7 +1797,7 @@ export class ImplementController {
     this.runner.save(run);
   }
 
-  // ---- crash recovery (§12) ------------------------------------------------------------------------------------------
+  // ---- crash recovery ------------------------------------------------------------------------------------------
 
   async reconcile(run) {
     const impl = run.implement;
@@ -1947,7 +1947,7 @@ export class ImplementController {
     if (removed) void this.d.git.prune(impl.repo.gitDir).catch(() => {});
   }
 
-  // ---- storage management (Phase 7, §12.1 "orphans are listed in Settings → Storage, never auto-deleted") --------------
+  // ---- storage management ("orphans are listed in Settings → Storage, never auto-deleted") --------------
 
   /** Folders under the implementation root, each classified as in use by a run or orphaned. */
   storage() {

@@ -406,7 +406,7 @@ async function checkAgyProfile(binary, cwd) {
 }
 
 /**
- * Capability-gated answer for a CLI on a platform where it is off (plan §1): the executable is located and its
+ * Capability-gated answer for a CLI on a platform where it is off: the executable is located and its
  * launch spec resolved, but nothing is spawned. Null when the capability is on.
  */
 async function gatedCli(capability, provider, resolve, platform) {
@@ -490,7 +490,7 @@ export async function discover(provider, cwd = tmpdir(), { cliPath, platform = p
   }
 }
 
-// Read-only shell commands reviewers may run in live read-only mode without being held (owner decision 2026-12-08).
+// Read-only shell commands reviewers may run in live read-only mode without being held.
 // Antigravity matches these as word/token prefixes (`command(git status)` also allows `git status -s`); anything
 // else stays an "ask", which headless agy soft-denies. Claude relies on its own built-in read-only command set:
 // Bash is offered, read-only commands run, every other command needs approval and is denied (or asked in ask mode).
@@ -503,30 +503,32 @@ export const readOnlyCommands = [
   'git branch -a', 'git branch -r', 'git branch -v', 'git branch --list', 'git branch --show-current',
   'git remote -v', 'git tag -l', 'git tag --list',
   'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'tree', 'stat', 'file', 'du', 'diff',
-  'sort', 'uniq', 'cut', 'which', 'node --version', 'npm --version', 'npm ls',
+  'uniq', 'cut', 'which', 'node --version', 'npm --version', 'npm ls',
 ];
 
 const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 
-// Enclosed review profile (plan §5.3): Codex's shell and every other host-reaching tool are disabled by feature flag;
+// Enclosed review profile: Codex's shell and every other host-reaching tool are disabled by feature flag;
 // the app jail around the CLI is the second layer (commands fail closed). agy denies its remaining file tools.
 export const codexEnclosedArgs = ['--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'shell_snapshot', '--disable', 'code_mode_host',
   '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use', '--disable', 'in_app_browser', '--disable', 'apps',
   '--disable', 'image_generation', '--disable', 'view_image', '-c', 'web_search="disabled"'];
-// agy CLI 1.5.x tool names (plus legacy/IDE names). permissions.deny blocks execution; agy has no flag that removes the
-// tool declarations, so the model may still *say* it has tools (the canary checks that none ran).
-const agyFileReadTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'grep_search', 'find_by_name', 'codebase_search'];
-const agyFileWriteTools = ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'];
-// Never allowed in any implement profile: shell/tasks, web/URL, MCP, subagents and workflows.
-const agyHostTools = ['command', 'run_command', 'manage_task', 'schedule',
-  'search_web', 'read_url', 'read_url_content', 'execute_url', 'download_url', 'open_browser_url', 'mcp',
-  'invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'run_workflow', 'swarm'];
+// agy permission rules match permission *actions*, not the model-facing tool names. agy 1.5.27 recognises exactly
+// these actions: command, read_file, write_file, read_url, execute_url, download_url and mcp. Every other name in a
+// permissions list (edit_file, run_command, view_file, search_web, ...) is logged by agy as an "unknown action" and
+// ignored (seen in agy's --log-file output), so the lists below hold only the valid actions; the file-edit and
+// shell tools are covered by write_file and command. permissions.deny blocks execution; agy has no flag that
+// removes the tool declarations, so the model may still *say* it has tools (the canary checks that none ran).
+const agyFileReadTools = ['read_file'];
+const agyFileWriteTools = ['write_file'];
+// Never allowed in any implement profile: shell commands, URL actions and MCP.
+const agyHostTools = ['command', 'read_url', 'execute_url', 'download_url', 'mcp'];
 const rules = names => names.map(name => `${name}(*)`);
 export const agyEnclosedDeny = rules([...agyFileReadTools, ...agyFileWriteTools, ...agyHostTools]);
 /** One line added to enclosed (diff-review) prompts: defence in depth, not a boundary. */
 export const enclosedNote = 'All context you need is inline in this message. Do not invoke any tools (no file, shell, web or subagent tools); answer from the text below only.';
 
-// Implement-run profiles (plan §5.3). `write`: the confined implementer (cwd = the workspace copy; never the
+// Implement-run profiles. `write`: the confined implementer (cwd = the workspace copy; never the
 // approval MCP, --dangerously-skip-permissions, danger-full-access, --add-dir or network). `folder-review`: a
 // reviewer that may read only the immutable export (cwd stays in scratch). Both ignore toolRestrictions.
 export const implementProfiles = ['diff-review', 'folder-review', 'write'];
@@ -776,7 +778,7 @@ export function createStreamState() {
   };
 }
 
-/** Full (unclipped) path-like target of a tool call, for coverage (§9.4: observed reads in a review export). */
+/** Full (unclipped) path-like target of a tool call, for coverage (observed reads in a review export). */
 function toolPath(params) {
   if (!params || typeof params !== 'object') return '';
   const v = params.file_path ?? params.path ?? params.Path ?? params.AbsolutePath ?? params.absolute_path ?? params.DirectoryPath ?? params.pattern ?? params.command ?? params.CommandLine ?? '';
@@ -1061,7 +1063,7 @@ export function extractTelemetry(provider, state, requestedModel, startedAtMs, r
   };
 }
 
-// Identity is the process group and start time only (plan §5.6): a wrapper that exec's its target (sandbox-exec,
+// Identity is the process group and start time only: a wrapper that exec's its target (sandbox-exec,
 // the gate's launch stub) changes `comm`, which would otherwise make a live owned process look foreign.
 function psField(pid) {
   return exec('/bin/ps', ['-p', String(pid), '-o', 'pgid=,lstart='], noShell);
@@ -1288,7 +1290,7 @@ export async function runProvider(provider, {
     effectiveEffort = invoked.effectiveEffort;
     // extraEnv is only set in apiKey auth mode and goes to this one child; login mode keeps the allowlist exactly.
     let childEnv = extraEnv ? { ...env, ...extraEnv } : env;
-    // jail(scratchDir) → SBPL profile text: the CLI runs under sandbox-exec (enclosed reviewer jail, plan §5.2).
+    // jail(scratchDir) → SBPL profile text: the CLI runs under sandbox-exec (enclosed reviewer jail).
     const jailText = typeof jail === 'function' ? await jail({ scratchDir, binary: ready.binary }) : null;
     // Jailed profiles (write, folder-review, diff-review) grant only this call's scratch dir as temp space (per-call TMPDIR).
     if (jailText && (profile === 'write' || profile === 'folder-review' || profile === 'diff-review')) {
@@ -1296,7 +1298,7 @@ export async function runProvider(provider, {
     }
     // ready.launch is only set by a Windows discovery (an npm shim becomes `node <entrypoint>`); Darwin spawns the binary.
     const launch = ready.launch?.ok ? ready.launch : { command: codexRealBinary ?? ready.binary, args: [] };
-    // Native Windows (plan §3): the provider starts suspended inside a kill-on-close Job Object owned by the compiled
+    // Native Windows: the provider starts suspended inside a kill-on-close Job Object owned by the compiled
     // helper; cancel/timeout terminate the job. Fails closed when the helper cannot be built (csc.exe missing).
     const contained = process.platform === 'win32' && !jailText;
     let launcher;
@@ -1472,7 +1474,7 @@ export async function runProvider(provider, {
       text = provider === 'agy' ? terminal.result.response : terminal.result;
     }
 
-    // Implementer passes (write profile): changed files with empty notes are a valid pass (plan §5.3).
+    // Implementer passes (write profile): changed files with empty notes are a valid pass.
     if (allowEmptyOutput && (typeof text !== 'string' || !text.trim())) {
       return { state: 'completed', text: '', telemetry, toolEvents: streamState.toolEvents, ...(streamState.deniedActions.length ? { denials: streamState.deniedActions } : {}) };
     }

@@ -18,8 +18,11 @@ export function storeCsrf(value) {
 }
 
 /** fetch() for a GET under /api that adds the CSRF header (blob views and downloads cannot be plain links). */
-export function authFetch(url, init = {}) {
-  return fetch(url, { ...init, headers: { ...(init.headers ?? {}), 'X-CSRF-Token': readCsrf() ?? '' } });
+export async function authFetch(url, init = {}) {
+  const response = await fetch(url, { ...init, headers: { ...(init.headers ?? {}), 'X-CSRF-Token': readCsrf() ?? '' } });
+  // Not this server start's session (MBA restarted): forget the stored token so it is never sent again.
+  if (response.status === 401) storeCsrf(null);
+  return response;
 }
 
 /** Opens (or downloads) an authenticated text file through a same-origin object URL. */

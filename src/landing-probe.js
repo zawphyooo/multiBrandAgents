@@ -1,11 +1,11 @@
-// Landing probe (plan §19 Phase 0B item 5, §11.2 #8): proves the lock-first landing of src/gitrepo.js on the installed
+// Landing probe: proves the lock-first landing of src/gitrepo.js on the installed
 // git, in throwaway repositories under os.tmpdir() only. No provider calls, nothing outside the temp folders is touched.
 // Checks, for the files and reftable ref backends:
 //   - a clean landing (squash and keep-history) lands the gated tree; dirty and staged non-overlapping changes survive;
 //   - a racing second git process (switch, commit, stash, branch move) fails at once and changes nothing at every step
 //     after the locks; a branch moved before the locks makes the landing refuse with nothing changed;
 //   - git aborts the ref transaction (and removes its locks) when the parent process dies;
-//   - a kill after every step leaves a state that classifyLanding() maps to a §12.3 row, and finish and roll back both
+//   - a kill after every step leaves a state that classifyLanding() maps to a row, and finish and roll back both
 //     end in a consistent checkout; a foreign lock file is classified as integrity.
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -279,7 +279,7 @@ export async function runLandingProbe({ formats = ['files', 'reftable'] } = {}) 
   return { go: results.length > 0 && results.every(r => r.ok), gitVersion, results, at: new Date().toISOString() };
 }
 
-// In-memory cache per git version: the app re-runs the probe in a throwaway repo when the git version changes (§11.2 #8).
+// In-memory cache per git version: the app re-runs the probe in a throwaway repo when the git version changes.
 const cache = new Map();
 export async function landingProbeFor(gitVersion, run = runLandingProbe) {
   if (!cache.has(gitVersion)) cache.set(gitVersion, run({ formats: ['files'] }).catch(error => ({ go: false, error: error.message, results: [] })));

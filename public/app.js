@@ -150,6 +150,12 @@ async function api(path, data, method) {
     const err = new Error(result.error || t('err.requestFailed', { status: response.status }));
     err.status = response.status;
     err.payload = result;
+    // A 401 means the session cookie is not this server start's (MBA restarted, or another service holds the port):
+    // drop the stored request token so it is never sent again; signing in with the new link stores a fresh one.
+    if (response.status === 401 && path !== '/login') {
+      storeCsrf(null);
+      csrf = null;
+    }
     throw err;
   }
   return result;
@@ -2132,7 +2138,7 @@ let flowView = null;
 let flowActive = false;
 let runView = (() => {
   try {
-    // Flow is the default view (owner decision 2026-12-08); List stays one click away and is remembered.
+    // Flow is the default view; List stays one click away and is remembered.
     return localStorage.getItem(runViewKey) === 'list' ? 'list' : 'flow';
   } catch {
     return 'flow';
@@ -4040,7 +4046,13 @@ async function init() {
   const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
   if (ticket) {
     history.replaceState(null, '', '/');
-    ({ csrf } = await api('/login', { ticket }));
+    try {
+      ({ csrf } = await api('/login', { ticket }));
+    } catch (error) {
+      // A used or expired link: show the server's own message (it says how to get a new link).
+      if (error?.status === 401) error.signInLink = true;
+      throw error;
+    }
     storeCsrf(csrf);
   } else {
     csrf = readCsrf();
@@ -4128,7 +4140,7 @@ function connectStream() {
 
 void init().catch(error => {
   setConnection('conn.notConnected');
-  if (error?.status === 401) {
+  if (error?.status === 401 && !error.signInLink) {
     report(new Error(t('err.notSignedIn')));
     return;
   }

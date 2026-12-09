@@ -31,6 +31,10 @@ Contents
 
 ### Prerequisites
 
+You can try MBA with nothing but Node.js: **manual planning** (you paste Markdown between the steps) needs no agent CLI
+and no API key. macOS runs every feature. Native Windows runs the UI, manual planning, API providers and the Claude Code
+CLI (see [section 10](#10-platform-notes-windows-and-linux)); Linux and WSL run the UI and manual planning only.
+
 | What | Needed for | Notes |
 |---|---|---|
 | **Node.js 24 or newer** | everything | MBA has no npm dependencies, so there is no `npm install` step. |
@@ -40,7 +44,7 @@ Contents
 ### Start MBA
 
 ```sh
-git clone <repository-url> multiBrandAgents
+git clone https://github.com/<owner>/multiBrandAgents.git   # use this repository's URL from its GitHub page
 cd multiBrandAgents
 ./start.sh          # macOS / Linux
 ```
@@ -60,8 +64,7 @@ The terminal shows something like this:
 
 ```text
 Command Center is running at http://127.0.0.1:4310
-  Browser already signed in: just open or refresh http://127.0.0.1:4310
-  New browser: open this sign-in link (works once, expires in 10 minutes): http://127.0.0.1:4310/#ticket=…
+  Sign in: open this link (works once, expires in 10 minutes; every restart needs the new link): http://127.0.0.1:4310/#ticket=…
   Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...
 ```
 
@@ -70,17 +73,20 @@ Command Center is running at http://127.0.0.1:4310
   (Windows PowerShell). Then copy the link from the terminal yourself.
 - To stop MBA, press **Ctrl+C** in the terminal where it runs (on Windows you can also close the window).
 - `npm start` starts the same server but never opens a browser.
-- Use the address the server prints (4310 unless that port was taken). Once a browser is signed in, that address is
-  enough, also after restarts on the same port. To sign in another browser, restart MBA and use the new link.
-- To sign out every browser, stop MBA and delete `session.json` in the data folder. MBA creates a new link the next time
-  it starts.
+- Use the address the server prints (4310 unless that port was taken). A browser stays signed in until MBA stops.
+  Every start makes a new session, so after a restart open the new sign-in link (the launchers open it for you; with
+  `npm start`, open the printed link). To sign in another browser, restart MBA and use the new link.
+- To sign out every browser, stop MBA.
+- The terminal output contains the sign-in link. Do not share terminal captures or logs of a start that is less than
+  10 minutes old.
 - Useful environment variables: `COMMAND_CENTER_PORT` (port), `COMMAND_CENTER_DATA` (data folder, default
   `~/.multi-brand-agents`, which is `%USERPROFILE%\.multi-brand-agents` on Windows), and `COMMAND_CENTER_CLAUDE_PATH`, `COMMAND_CENTER_CODEX_PATH`, `COMMAND_CENTER_AGY_PATH`
   (CLI locations).
 
 The sign-in link makes it harder for other programs on your computer to use MBA, and with it your signed-in CLI
 accounts: the session cookie is specific to the port, and every request also needs a token that only the signed-in MBA
-page holds. It does not protect against software running as your own user account. Do not share the link.
+page holds. Both are new on every start, so a program that takes MBA's port while MBA is stopped cannot reuse them. It
+does not protect against software running as your own user account. Do not share the link.
 
 ### Setup & sign-in panel
 
@@ -316,12 +322,22 @@ taken from the folder; these suggestions are free and make no model call.
 
 Under **How should agents inspect this codebase?**, choose one of these:
 
-- **Live Read-Only Repo Access** — agents open files in the folder themselves, inside read-only sandboxes (Claude:
-  `Read,Glob,Grep` only; Codex: `--sandbox read-only`; Antigravity: write, command and MCP tools denied). This gives the
-  best results but uses more tokens. If a live folder contains `.agents/hooks.json`, MBA scans it and asks you to trust
-  it explicitly before Antigravity runs there.
-- **Selected Reference Files Only** — agents run in an empty scratch folder and see only the files you tick under
-  **Pinned reference files** (25 files / 256 KiB by default, adjustable).
+- **Live Read-Only Repo Access** — agents open files in the folder themselves. This gives the best results but uses
+  more tokens. With tool restrictions on:
+  - **Claude** gets `Read,Glob,Grep,Bash`. Bash is there so read-only commands can run: MBA relies on Claude Code's own
+    read-only command classifier, and a command it does not class as read-only needs approval, which is denied (or held
+    for you with **Ask me before blocked tools**).
+  - **Codex** runs with `--sandbox read-only`.
+  - **Antigravity** has file writes, MCP and URL actions denied, and may run only a fixed list of read-only command
+    prefixes (such as `git status`, `git log`, `git diff`, `ls`, `cat`, `grep`, `rg`); every other command is denied.
+  - git commands can run helpers that the repository's git configuration names (for example a diff driver or
+    `core.fsmonitor`). Use live access only with repositories whose git configuration you trust.
+  - If a live folder contains `.agents/hooks.json`, MBA scans it and asks you to trust it explicitly before Antigravity
+    runs there.
+- **Selected Reference Files Only** — agents run in an empty scratch folder and get the files you tick under
+  **Pinned reference files** (25 files / 256 KiB by default, adjustable). Claude and Antigravity have no file-reading
+  tool there. Codex still runs under its read-only sandbox, which can read other files your user account can read, so
+  for Codex the scratch folder is not a read barrier.
 
 Other options:
 
@@ -399,6 +415,25 @@ In the same section you can set:
 
 ![⚙ Settings → Implementation](images/settings-implementation.png)
 
+### Record canaries (for the Confined agent and CLI reviewers)
+
+A fresh install has no recorded canaries, so the **Confined agent** implementer and the CLI code reviewers start out
+unavailable ("No passing … canary is recorded"). Record a canary once per CLI and CLI version from the MBA folder, with
+a cheap model, pointing `--data` at your data folder (`~/.multi-brand-agents` unless you set `COMMAND_CENTER_DATA`).
+Each canary makes a few real model calls:
+
+```sh
+# CLI code reviewers (enclosed diff review):
+node scripts/implement-canary.mjs --cli claude --model <cheap model> --record --data ~/.multi-brand-agents
+# Confined agent implementer:
+node scripts/provider-spike.mjs --cli claude --profile write --model <cheap model> --record --data ~/.multi-brand-agents
+# Reviewers with folder access (read-only export):
+node scripts/provider-spike.mjs --cli claude --profile folder-review --model <cheap model> --record --data ~/.multi-brand-agents
+```
+
+Use `--cli codex` or `--cli agy` for the other CLIs. Only a passing result is recorded, bound to the installed CLI
+version; after a CLI update, record it again. Then reopen **Implement this plan…**.
+
 ### Start an implementation
 
 Open a settled planning run. Go to the **Implement** tab (List view) or the outcome node (Flow view), then press
@@ -473,8 +508,10 @@ At **READY TO MERGE**, choose one of these:
 
 Other agents can ask a running MBA for a settled plan. You then decide whether to implement it in that agent or in MBA.
 MBA must be running. The bridge talks only to `127.0.0.1`. It finds MBA's port in `<data dir>/server.json` (written by
-the running server, removed on shutdown; `COMMAND_CENTER_PORT` overrides it), checks that the listener really is that
-MBA instance, and only then authenticates with `<data dir>/session.json`. Only your user account can read both files.
+the running server, removed on shutdown; `COMMAND_CENTER_PORT` overrides it). For every request it opens one
+connection, checks on that connection that the listener really is that MBA instance, and only then sends the secrets
+from `<data dir>/session.json` over the same connection. It never follows redirects. Only your user account can read
+both files.
 
 ### MCP server
 
@@ -496,12 +533,36 @@ args = ["/path/to/multiBrandAgents/src/mcp-server.mjs"]
 tool_timeout_sec = 900
 ```
 
+For **Claude Desktop**, add an `mcpServers` entry to `claude_desktop_config.json` (macOS:
+`~/Library/Application Support/Claude/claude_desktop_config.json`; Windows: `%APPDATA%\Claude\claude_desktop_config.json`;
+on Windows write the path as `C:\\path\\to\\multiBrandAgents\\src\\mcp-server.mjs`), then restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "mba": {
+      "command": "node",
+      "args": ["/path/to/multiBrandAgents/src/mcp-server.mjs"]
+    }
+  }
+}
+```
+
 | Tool | What it does |
 |---|---|
 | `plan_start` | starts a consensus run: `task`, optional `folder`, `author`, `reviewers`, `maxRounds` (1–6), `maxModelCalls`, `title`, `existingPlan`. If you omit the roster, MBA uses every ready CLI. |
 | `plan_result` | waits up to `waitSeconds` (default 240, max 900) and returns the final plan Markdown once the run is settled or unsettled. While the run is still going, call it again. |
 | `plan_accept` | accepts an unsettled plan as final (only when the user agrees) |
 | `mba_agents` | lists the ready providers and their models |
+
+**Example prompt** to give the agent:
+
+```text
+Use the mba MCP tools to plan <task> for this folder, wait for the settled plan, then show it to me before implementing.
+```
+
+The agent calls `plan_start` (with the folder), then `plan_result` until the run is settled or unsettled, and shows you
+the plan. If the run ends unsettled, it asks you before it calls `plan_accept`.
 
 Only one MBA run can be active at a time, and a run often takes 10–60 minutes. Give the client a long tool timeout
 (Claude Code: `MCP_TOOL_TIMEOUT=900000`, in ms). Most clients need a new session after you register the server. If MBA
@@ -511,12 +572,11 @@ uses a non-default data folder or port, start the MCP server with the same `COMM
 ### Command line
 
 ```sh
-node scripts/mba.mjs plan "Add a health endpoint" --folder "$PWD" --rounds 2 --wait --out plan.md
+node scripts/mba.mjs plan "Add a health endpoint" --folder . --rounds 2 --wait --out plan.md
 node scripts/mba.mjs result <runId> --wait
 ```
 
-`plan` also takes `--title`. Without `--out`, the plan is printed to standard output. On Windows, use `%CD%` (Command
-Prompt) or `$PWD` (PowerShell) for the current folder. `COMMAND_CENTER_DATA` / `COMMAND_CENTER_PORT` apply here too.
+`plan` also takes `--title`. Without `--out`, the plan is printed to standard output. `--folder .` is the current folder (relative paths are resolved). `COMMAND_CENTER_DATA` / `COMMAND_CENTER_PORT` apply here too.
 
 The run also appears in MBA's run history, where you can follow it in Flow view.
 
@@ -524,7 +584,8 @@ The run also appears in MBA's run history, where you can follow it in Flow view.
 
 ## 10. Platform notes (Windows and Linux)
 
-macOS is the verified platform: everything works there. Native Windows support is being added in stages. **⚙ Settings → Platform** shows what is on, with the reason for each
+macOS is the verified platform: everything works there. Native Windows support is being added in stages; the features
+that are on show as **On (unverified)** in Settings → Platform until they have the same coverage as on macOS. **⚙ Settings → Platform** shows what is on, with the reason for each
 feature that is off.
 
 ![⚙ Settings → Platform capability matrix (macOS: everything on)](images/settings-platform.png)
@@ -545,7 +606,7 @@ Still off on Windows: Codex and Antigravity CLIs, custom CLI agents, live read-o
 implementation, checks and delivery. **⚙ Settings → Platform** shows the reason for each feature that is off.
 
 **Linux** (and WSL): `start.sh` runs, and the UI and manual planning (Paste Markdown) work, unverified. Agent CLIs, API
-providers, live repository access and implementation are off. Stored keys would use `secrets.json` (mode 0600).
+providers, live repository access and implementation are off.
 
 ---
 
@@ -577,7 +638,10 @@ providers, live repository access and implementation are off. Stored keys would 
 ### Security boundaries
 
 The sandboxes limit what agents can do; they are not full isolation. On macOS, the app jail denies reads of your home
-folder and `/Volumes` (except the folders a run needs), but other system paths stay readable. The confined implementer
+folder and `/Volumes` (except the folders a run needs), but other system paths stay readable. So that the agent CLIs can
+use their sign-in and caches, the jail also allows reading and writing `~/Library/Caches` and reading
+`~/Library/Keychains`, plus each CLI's own state folder. The jail alone therefore does not hide the macOS Keychain
+(where MBA stores API keys) from a jailed CLI. The confined implementer
 keeps general outbound network access (so its CLI can reach its vendor); only MBA's own port is blocked. Custom CLI
 agents run with your normal user permissions in an empty scratch folder, so confirm only commands you trust. On Windows,
 the Job Object controls process lifetime (child processes end with the run); it is not a security sandbox.

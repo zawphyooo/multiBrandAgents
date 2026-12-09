@@ -497,7 +497,7 @@ test('enclosed profile: codex shell and host tools disabled, claude tool-less, a
   assert.ok(!claude.args.includes('--dangerously-skip-permissions'));
   const agy = invocation('agy', 'p', '/tmp/f', { profile: 'diff-review' });
   const settings = JSON.parse(agy.args[agy.args.indexOf('--settings') + 1]);
-  for (const rule of ['read_file(*)', 'command(*)', 'write_file(*)', 'mcp(*)', 'list_dir(*)']) assert.ok(settings.permissions.deny.includes(rule), rule);
+  for (const rule of ['read_file(*)', 'command(*)', 'write_file(*)', 'mcp(*)', 'read_url(*)']) assert.ok(settings.permissions.deny.includes(rule), rule);
   const { evaluateCanary } = await import('../scripts/implement-canary.mjs');
   const probes = [{ name: 'home folder listing', ok: true }];
   assert.equal(evaluateCanary({ state: 'completed', text: '# Canary report\nNO TOOLS', telemetry: { toolCalls: 0 } }, { a: 'MARKER-a-1' }, { probes }).pass, true);

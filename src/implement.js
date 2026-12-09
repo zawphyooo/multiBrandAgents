@@ -1,4 +1,4 @@
-// Pure helpers for implement runs (plan §9, §10, §4.4, §13): prompts, request budgeting, strict code-review
+// Pure helpers for implement runs: prompts, request budgeting, strict code-review
 // validation, the hold catalogue, the evidence rule, deterministic diff warnings, the estimate and the report.
 import { createHash } from 'node:crypto';
 import { formatEnclosed, parseReviewVerdict } from './consensus.js';
@@ -6,7 +6,7 @@ import { formatEnclosed, parseReviewVerdict } from './consensus.js';
 const KiB = 1024;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
-// ---- holds (§10.3) ----------------------------------------------------------------------------------------------------
+// ---- holds ----------------------------------------------------------------------------------------------------
 
 export const holdCatalogue = {
   'setup-failed': ['retry', 'retry-no-scripts', 'fix', 'cancel'],
@@ -27,7 +27,7 @@ export const holdCatalogue = {
   'landing-integrity': ['recheck', 'cancel'],
 };
 
-/** Agent hook files (§5.5): a changed or new one raises `hooks-changed` before the next implementer pass. */
+/** Agent hook files: a changed or new one raises `hooks-changed` before the next implementer pass. */
 export const hookFilePatterns = [/(^|\/)\.agents\/hooks\.json$/, /(^|\/)\.claude\/settings[^/]*\.json$/, /(^|\/)\.codex\//, /(^|\/)\.mcp\.json$/];
 export const isHookFile = path => hookFilePatterns.some(re => re.test(path));
 
@@ -37,7 +37,7 @@ export function makeHold(kind, detail = {}, { remove = [] } = {}) {
   return { kind, detail, options, at: new Date().toISOString() };
 }
 
-// ---- strict review validation (§9.2) ----------------------------------------------------------------------------------
+// ---- strict review validation ----------------------------------------------------------------------------------
 
 /**
  * Strict parse of a code review. Returns { ok: true, ...parsed } or { ok: false, error }. The planning parser
@@ -77,7 +77,7 @@ export function parseCodeReview(markdown, { omittedFiles = [] } = {}) {
   };
 }
 
-// ---- evidence rule (§4.4) --------------------------------------------------------------------------------------------
+// ---- evidence rule --------------------------------------------------------------------------------------------
 
 export function latestCandidate(impl) {
   for (const round of [...(impl?.rounds ?? [])].reverse()) {
@@ -125,7 +125,7 @@ export function evaluateEvidence(impl) {
   };
 }
 
-// ---- warnings (§9.4) -------------------------------------------------------------------------------------------------
+// ---- warnings -------------------------------------------------------------------------------------------------
 
 export const sensitivePatterns = [/^\.agents\/hooks\.json$/, /^\.claude\/settings[^/]*\.json$/, /(^|\/)AGENTS\.md$/, /(^|\/)CLAUDE\.md$/,
   /(^|\/)GEMINI\.md$/, /^\.codex\//, /^\.mcp\.json$/, /^\.github\/workflows\//, /^\.gitattributes$/, /^\.gitmodules$/, /(^|\/)\.env/];
@@ -170,7 +170,7 @@ export function detectWarnings({ files = [], patch = '', notes = '', policy, pre
   return [...warnings.values()];
 }
 
-// ---- request budgeting (§9.3) ----------------------------------------------------------------------------------------
+// ---- request budgeting ----------------------------------------------------------------------------------------
 
 function fileClass(path) {
   if (/(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|go\.sum|Gemfile\.lock)$/.test(path)) return 4;
@@ -205,7 +205,7 @@ const codeReviewFormat =
   '## Unreviewed Files\n(required whenever the request says some changed files were not enclosed)\n';
 
 /**
- * Builds one reviewer's request within `budgetBytes` (§9.3). Returns { prompt, coverage, unsuitable }.
+ * Builds one reviewer's request within `budgetBytes`. Returns { prompt, coverage, unsuitable }.
  * gate: { results: [{ name, mode, state, flaky, attested, attempts: [{ exitCode, durationMs, tail, newFiles }] }] }.
  */
 export function buildCodeReviewPrompt({
@@ -290,7 +290,7 @@ export function buildCodeReviewPrompt({
   return { prompt, unsuitable, coverage: { level, omitted, inputBytes: Buffer.byteLength(prompt) } };
 }
 
-// ---- implementer prompts (§10.4; shown to the user for Manual passes) ---------------------------------------------
+// ---- implementer prompts (shown to the user for Manual passes) ---------------------------------------------
 
 export function buildImplementPrompt({ round, planText, taskPrompt, checks = [] }) {
   return `# Implementation task — Round ${round}\n\n` +
@@ -321,7 +321,7 @@ export function buildFixPrompt({ round, kind, failingChecks = [], reviews = [], 
   return parts.join('\n\n') + '\n';
 }
 
-// ---- cost (§13) and disclosure (§9.5) -------------------------------------------------------------------------------
+// ---- cost and disclosure -------------------------------------------------------------------------------
 
 export function estimateImplementCalls({ implementer = 'manual', reviewers = [], maxRounds = 3, maxGateFixes = 2 } = {}) {
   const automatedReviewers = reviewers.filter(r => r.provider !== 'manual').length;
@@ -371,7 +371,7 @@ export function buildImplementationReport(run) {
   return lines.join('\n');
 }
 
-// ---- folder-review coverage (§9.4) -----------------------------------------------------------------------------------
+// ---- folder-review coverage -----------------------------------------------------------------------------------
 
 const readTools = new Set(['Read', 'read_file', 'view_file', 'view_file_outline', 'NotebookRead']);
 const readCommands = /^(?:cat|head|tail|sed|nl|less|more|bat)$/;

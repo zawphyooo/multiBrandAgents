@@ -1,4 +1,4 @@
-// Phase 6 (plan §19): confined agent write profiles, eligibility bound to recorded canaries, the implementer jail,
+// Confined agent write profiles, eligibility bound to recorded canaries, the implementer jail,
 // hooks-changed, write-profile result handling. Fake adapters and a fake CLI only; no provider calls.
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';

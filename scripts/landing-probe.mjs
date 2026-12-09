@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Landing probe (plan §19 Phase 0B item 5): runs the lock-first landing of src/gitrepo.js against throwaway repos
+// Landing probe: runs the lock-first landing of src/gitrepo.js against throwaway repos
 // (files and reftable backends) with racing git processes, a killed parent and a crash after every step.
 // No provider calls; nothing outside os.tmpdir() is touched. Prints a pass/fail table and "in-app merge: go|no-go".
 //   node scripts/landing-probe.mjs [--json]

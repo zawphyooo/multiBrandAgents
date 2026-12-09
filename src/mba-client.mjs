@@ -1,12 +1,55 @@
 // Client for a running MBA server, used by the MCP server (src/mcp-server.mjs) and the CLI (scripts/mba.mjs) so other
 // AI agents can ask MBA for a settled plan. It talks only to 127.0.0.1. It finds the server's port in
-// <dataDir>/server.json (written by the running server; COMMAND_CENTER_PORT overrides the port), proves it is talking
-// to that MBA instance with a challenge answered from the file's per-start nonce (src/instance.js), and only then
-// authenticates with the session secrets from <dataDir>/session.json (mode 0600, same user).
+// <dataDir>/server.json (written by the running server; COMMAND_CENTER_PORT overrides the port) and authenticates with
+// the session secrets from <dataDir>/session.json (mode 0600, same user).
+//
+// Every credentialed request is bound to a verified connection: the client opens one TCP connection, asks
+// GET /api/identity on it for an HMAC of a fresh challenge keyed with server.json's per-start nonce (src/instance.js),
+// and only after a correct answer sends the cookie and CSRF token over that same connection. No verification is cached
+// across requests, so a listener that took the port in the meantime never receives credentials. Redirects are never
+// followed (a 3xx answer is an error).
 import { readFile } from 'node:fs/promises';
+import { Agent, request as httpRequest } from 'node:http';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { newChallenge, proofMatches, readInstanceFile, sessionCookieName } from './instance.js';
+
+/**
+ * A fetch-like function bound to ONE TCP connection to 127.0.0.1:<port>. Requests are sent one after another over the
+ * same keep-alive socket; if that socket closes, later requests fail instead of opening a new connection (which could
+ * reach a different listener). Never follows redirects.
+ */
+export function boundConnection(port) {
+  let opened = false;
+  const agent = new Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
+  agent.createConnection = (options, callback) => {
+    if (opened) {
+      callback(Object.assign(new Error('The verified connection to MBA closed.'), { code: 'MBA_CONNECTION_CLOSED' }));
+      return undefined;
+    }
+    opened = true;
+    return createConnection({ host: '127.0.0.1', port });
+  };
+  const fetchBound = (url, init = {}) => new Promise((resolvePromise, reject) => {
+    const target = new URL(url);
+    const req = httpRequest({
+      agent, host: '127.0.0.1', port, method: init.method ?? 'GET', path: target.pathname + target.search,
+      headers: { ...(init.headers ?? {}), host: `127.0.0.1:${port}` },
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('error', reject);
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolvePromise({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json: async () => JSON.parse(text) });
+      });
+    });
+    req.on('error', reject);
+    req.end(init.body);
+  });
+  return { fetch: fetchBound, close: () => agent.destroy() };
+}
 
 export const terminalStates = ['completed', 'unsettled', 'failed', 'cancelled', 'interrupted', 'held', 'waiting', 'budget-reached'];
 const finishedStates = ['completed', 'unsettled'];
@@ -24,11 +67,14 @@ export function bridgeError(data, status) {
 export function createClient({
   dataDir = process.env.COMMAND_CENTER_DATA ?? join(homedir(), '.multi-brand-agents'),
   port = process.env.COMMAND_CENTER_PORT ? Number(process.env.COMMAND_CENTER_PORT) : undefined,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = null,
 } = {}) {
   let secrets;
-  let verified = null; // { origin, port } once the identity check passed
+  let lastOrigin = null; // for display only; never used to skip a verification
   const notRunning = () => new Error('MBA is not running. Start it with "npm start" in the MBA folder.');
+  // Default transport: one bound connection per request (identity check + credentialed request on the same socket).
+  // An injected fetchImpl (tests) gets the identity check before every credentialed request instead.
+  const connect = port => fetchImpl ? { fetch: (url, init = {}) => fetchImpl(url, { ...init, redirect: 'manual' }), close() {} } : boundConnection(port);
   async function auth() {
     if (secrets) return secrets;
     try {
@@ -38,46 +84,65 @@ export function createClient({
     }
     return secrets;
   }
-  /** Finds the running instance and checks it answers the challenge with the nonce from server.json. */
-  async function locate() {
-    if (verified) return verified;
-    const record = await readInstanceFile(dataDir);
-    if (!record) throw notRunning();
-    const target = Number.isInteger(port) && port > 0 ? port : record.port;
+  /** Finds the running instance and checks, over `connection`, that it answers the challenge with server.json's nonce. */
+  async function verify(connection, record, target) {
     const origin = `http://127.0.0.1:${target}`;
     const challenge = newChallenge();
+    let response;
     let data;
     try {
-      const response = await fetchImpl(`${origin}/api/identity?challenge=${challenge}`, { method: 'GET' });
+      response = await connection.fetch(`${origin}/api/identity?challenge=${challenge}`, { method: 'GET' });
       data = await response.json();
     } catch {
       throw new Error(`MBA is not running at ${origin}. Start it with "npm start" in the MBA folder.`);
     }
-    if (data?.instanceId !== record.instanceId || !proofMatches(record.nonce, challenge, data?.proof)) {
+    if (response?.status !== 200 || data?.instanceId !== record.instanceId || !proofMatches(record.nonce, challenge, data?.proof)) {
       throw new Error(`The service at ${origin} is not the MBA instance recorded in ${join(dataDir, 'server.json')}. No credentials were sent. Restart MBA, or set COMMAND_CENTER_PORT to the port it prints.`);
     }
-    verified = { origin, port: target };
-    return verified;
+    lastOrigin = origin;
+    return origin;
+  }
+  async function locate() {
+    const record = await readInstanceFile(dataDir);
+    if (!record) throw notRunning();
+    const target = Number.isInteger(port) && port > 0 ? port : record.port;
+    const connection = connect(target);
+    try {
+      return { origin: await verify(connection, record, target), port: target };
+    } finally {
+      connection.close();
+    }
   }
   async function api(method, path, body, retried = false) {
-    const { origin, port: target } = await locate();
-    const { session, csrf } = await auth();
+    const record = await readInstanceFile(dataDir);
+    if (!record) throw notRunning();
+    const target = Number.isInteger(port) && port > 0 ? port : record.port;
+    const connection = connect(target);
+    let origin;
     let response;
+    let data;
     try {
-      response = await fetchImpl(origin + path, {
-        method,
-        headers: { cookie: `${sessionCookieName(target)}=${session}`, origin, 'x-csrf-token': csrf, 'content-type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
-    } catch {
-      throw new Error(`MBA is not running at ${origin}. Start it with "npm start" in the MBA folder.`);
+      origin = await verify(connection, record, target);
+      const { session, csrf } = await auth();
+      try {
+        response = await connection.fetch(origin + path, {
+          method,
+          headers: { cookie: `${sessionCookieName(target)}=${session}`, origin, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+      } catch {
+        throw new Error(`MBA is not running at ${origin}. Start it with "npm start" in the MBA folder.`);
+      }
+      data = await response.json().catch(() => ({}));
+    } finally {
+      connection.close();
     }
+    if (response.status >= 300 && response.status < 400) throw new Error(`MBA answered with a redirect (HTTP ${response.status}); the bridge does not follow redirects.`);
     if (response.status === 401 && !retried) {
+      // MBA restarted (new session secrets): read session.json again and retry once, verifying again.
       secrets = null;
-      verified = null;
       return api(method, path, body, true);
     }
-    const data = await response.json().catch(() => ({}));
     if (!response.ok) throw bridgeError(data, response.status);
     return data;
   }
@@ -147,7 +212,7 @@ export function createClient({
     return run;
   }
 
-  return { get origin() { return verified?.origin ?? (Number.isInteger(port) ? `http://127.0.0.1:${port}` : 'MBA'); }, locate, api, providers, denied, platform: () => api('GET', '/api/platform'), startPlan, getRun, waitRun, finalize: id => api('POST', `/api/runs/${encodeURIComponent(id)}/finalize`, {}) };
+  return { get origin() { return lastOrigin ?? (Number.isInteger(port) ? `http://127.0.0.1:${port}` : 'MBA'); }, locate, api, providers, denied, platform: () => api('GET', '/api/platform'), startPlan, getRun, waitRun, finalize: id => api('POST', `/api/runs/${encodeURIComponent(id)}/finalize`, {}) };
 }
 
 /** A compact, model-readable status for one run. */

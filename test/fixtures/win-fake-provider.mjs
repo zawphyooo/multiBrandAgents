@@ -1,4 +1,4 @@
-// Fake agent CLI for the Windows §3 containment gate. It never calls a model.
+// Fake agent CLI for the Windows containment gate. It never calls a model.
 // The provider spawns a child, which spawns a grandchild; every process appends "<role> <pid>" to MBA_FAKE_PIDS.
 // MBA_FAKE_MODE: ok (all exit, Claude-style success event) | hang (all stay alive, no output) |
 //                survivor (provider succeeds but the grandchild keeps running).

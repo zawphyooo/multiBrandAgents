@@ -404,7 +404,7 @@ function buildConsensus(run) {
     ref: { path: [] }, meta: outcomeMeta(run, Boolean(c.settledPlan || plans.length)),
   }));
 
-  // Frontier rule (§4.3.1).
+  // Frontier rule.
   const target = ghost ? 'ghost-next' : 'outcome';
   connect(edges, prev, [target]);
   if (ghost) addEdge(edges, 'ghost-next', 'outcome');
@@ -419,7 +419,7 @@ const passTitleKeys = {
 };
 
 /**
- * Implement runs (plan §16.2): task → plan → workspace → [Round N: implement / test (one column) → reviewer lanes] → outcome.
+ * Implement runs: task → plan → workspace → [Round N: implement / test (one column) → reviewer lanes] → outcome.
  * Gate-fix passes and extra batches do not add nodes; the implement node counts fixes, the test node counts runs.
  */
 function buildImplement(run) {

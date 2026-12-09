@@ -1,4 +1,4 @@
-// Plan §1: one capability matrix, enforced on the server, with the same denial code and reason for the UI, the API
+// One capability matrix, enforced on the server, with the same denial code and reason for the UI, the API
 // and the CLI/MCP bridge. Every Windows/Linux answer is produced on any host through an injected platform.
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -38,7 +38,7 @@ test('native Windows: UI, manual planning and API planning are on; the rest is u
     assert.ok(cap.unlockedBy, cap.id);
   }
   assert.match(checkCapability('cli-planning', { platform: 'win32' }).reason, /Job Object/);
-  // Per provider (plan §3): only CLIs that passed the containment gate on Windows are on.
+  // Per provider: only CLIs that passed the containment gate on Windows are on.
   assert.deepEqual(windowsCliProviders, ['claude']);
   assert.equal(checkCapability('cli-planning', { platform: 'win32', provider: 'claude' }).allowed, true);
   for (const provider of ['codex', 'agy']) {
@@ -113,7 +113,7 @@ test('agent registry: check() and the adapter refuse gated providers on Windows;
   const { registry, calls, settings } = await registryFor('win32', dataDir);
   assert.doesNotThrow(() => registry.check('manual'));
   assert.throws(() => registry.check('codex'), error => error.code === DENIAL_CODE && /codex CLI is not yet verified/.test(error.message));
-  assert.doesNotThrow(() => registry.check('claude'), 'claude passed the §3 gate on Windows');
+  assert.doesNotThrow(() => registry.check('claude'), 'claude passed the Windows containment gate');
   const api = settings.get().apiProviders.find(item => item.id === 'local');
   assert.ok(api, 'fixture API provider saved');
   {

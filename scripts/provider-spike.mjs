@@ -2,7 +2,7 @@
 // Provider spike. Two modes:
 //   1. The original capability probe (stdin prompt → terminal result, stop, handoff):
 //        node scripts/provider-spike.mjs <claude|codex|agy> [output|stop|handoff]
-//   2. Phase 0B canary matrix (plan §19 items 1–4 and 6, §5.1 R-W / R-R / R-N) for the confined implementer (`write`) and
+//   2. The canary matrix (R-W / R-R / R-N: write, read and network probes) for the confined implementer (`write`) and
 // the folder reviewer (`folder-review`) profiles. MAKES ONE SMALL REAL PROVIDER CALL PER RUN. Run it yourself:
 //   node scripts/provider-spike.mjs --cli claude --profile write --model claude-haiku-5-5
 //   node scripts/provider-spike.mjs --cli codex  --profile write --model gpt-6-luna --effort low

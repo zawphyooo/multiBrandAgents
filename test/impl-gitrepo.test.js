@@ -145,7 +145,7 @@ test('preflight refuses shallow clones, partial clones and alternates before any
   assert.equal((await g.preflight(notGit)).refusals[0].id, 'not-git');
 });
 
-test('§6.4 marker test: hooks (script and config-based), fsmonitor, filters (incl. included config), merge driver leave no marker', { skip }, async () => {
+test('repo-config neutralisation marker test: hooks (script and config-based), fsmonitor, filters (incl. included config), merge driver leave no marker', { skip }, async () => {
   const markers = tempDir('mba-markers-');
   const script = (name) => {
     const path = join(markers, `${name}.sh`);

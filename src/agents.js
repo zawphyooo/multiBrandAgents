@@ -66,7 +66,7 @@ export function createAgentRegistry({
   /** Throws a user-facing error when the provider cannot be used for a run. */
   function check(id) {
     const { parsed, config } = entry(id);
-    // Platform capability gate (plan §1): same code and reason for the UI, the API and the bridge.
+    // Platform capability gate: same code and reason for the UI, the API and the bridge.
     assertCapability(providerCapability(id), { platform, provider: id });
     if (parsed.kind === 'manual') return;
     if (!config.enabled) throw new Error(`${name(id)} is disabled in Settings.`);
@@ -124,7 +124,7 @@ export function createAgentRegistry({
     options.timeoutMinutes ? { ...config, timeoutMinutes: options.timeoutMinutes } : config;
 
   async function adapter(id, options = {}) {
-    // Implement-run refusals that depend only on the provider kind come first (plan §5.1): never reached a launch path.
+    // Implement-run refusals that depend only on the provider kind come first: never reached a launch path.
     const kind = parseProviderId(id)?.kind;
     if (options.implementRun && kind === 'custom') return { state: 'failed', message: 'Custom agents take no part in implement runs.' };
     if (options.implementWorkspace && kind && kind !== 'builtin') return { state: 'failed', message: 'Only a built-in CLI can implement.' };
@@ -136,7 +136,7 @@ export function createAgentRegistry({
       return { state: 'failed', message: error.message, ...(error.payload?.code ? { code: error.payload.code } : {}) };
     }
     const { parsed, config } = resolved;
-    // Implement-run calls (plan §5.1, §9.5): custom agents take no part; only built-in CLIs may write a workspace.
+    // Implement-run calls: custom agents take no part; only built-in CLIs may write a workspace.
     if (options.implementRun && parsed.kind === 'custom') {
       return { state: 'failed', message: 'Custom agents take no part in implement runs.' };
     }
@@ -195,7 +195,7 @@ export function createAgentRegistry({
   }
 
   /**
-   * Disclosure fingerprint (§9.5) from the same resolved settings entry the adapter launches with: the full request
+   * Disclosure fingerprint from the same resolved settings entry the adapter launches with: the full request
    * URL for API providers; provider, auth mode, endpoint and executable for built-in CLIs.
    */
   function recipient(id) {

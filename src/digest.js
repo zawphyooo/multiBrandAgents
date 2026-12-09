@@ -1,4 +1,4 @@
-// Phase 5 (gated, default off): a minimal repository digest and change detection for agents with live repo access.
+// Gated, default off: a minimal repository digest and change detection for agents with live repo access.
 // `git` runs through execFile with fixed arguments, a timeout and output caps. File names are sanitised.
 // Fingerprinting (dirty and untracked working-tree files) is the only code that opens files, and every read follows
 // the containment rules of readLocal: lstat each component, realpath equality, O_NOFOLLOW | O_NONBLOCK, fstat, regular files only.

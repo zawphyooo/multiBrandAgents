@@ -72,7 +72,7 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
     }
   }
 
-  // Implement runs (plan §5.1, §9.5): only an API provider, or a built-in CLI with a passing enclosed canary
+  // Implement runs: only an API provider, or a built-in CLI with a passing enclosed canary
   // matching the installed version and current JAIL_REV (with the app jail available), may translate their documents.
   async function implementEligible(provider) {
     if (typeof provider !== 'string' || provider === 'manual') return false;
@@ -249,7 +249,7 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
     const hit = await cached(hash);
     if (hit) return { ...hit, cached: true, translations: run.translations ?? 0 };
     let choice;
-    // Eligibility and confirmation run before a request starts or joins an in-flight call (§9.5).
+    // Eligibility and confirmation run before a request starts or joins an in-flight call.
     if (run.mode === 'implement') {
       const r = await implementRecipient(run);
       if (r.needsConfirmation) {

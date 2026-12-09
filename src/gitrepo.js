@@ -1,6 +1,6 @@
-// The only module that runs git for implement runs (plan §6). Every call is execFile with shell: false, an
+// The only module that runs git for implement runs. Every call is execFile with shell: false, an
 // absolute git path, --no-pager, an explicit --git-dir, and an environment with global/system config disabled.
-// Commands against the user's repository are a fixed list and carry the neutralised profile (§6.4), recomputed
+// Commands against the user's repository are a fixed list and carry the neutralised profile, recomputed
 // at the start of every source-side operation. The module never runs push, fetch, pull, clone, remote or submodule.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -24,8 +24,8 @@ export const markerFile = '.mba-run';
 const MiB = 1024 * 1024;
 export const snapshotLimits = { largeFile: 5 * MiB, total: 50 * MiB };
 
-// Source-side subcommands (§6.4 rule 3). Anything else against the user's repo is refused.
-// `hash-object` is only ever run without -w (compare a working-tree file with a blob id, §12.3).
+// Source-side subcommands. Anything else against the user's repo is refused.
+// `hash-object` is only ever run without -w (compare a working-tree file with a blob id).
 const SOURCE_READ = new Set(['rev-parse', 'symbolic-ref', 'config', 'status', 'ls-files', 'check-attr', 'diff-files', 'version', 'hash-object', 'log']);
 const SOURCE_DELIVERY = new Set(['unpack-objects', 'update-ref', 'read-tree', 'checkout-index', 'update-index', 'apply']);
 
@@ -185,7 +185,7 @@ export function parseDriverNames(raw) {
   return { filters: [...filters], hooks: [...hooks], bad };
 }
 
-/** -c flags that neutralise every program the repo config can name (§6.4 rule 2). */
+/** -c flags that neutralise every program the repo config can name. */
 // Read-only history for the git graph panel: one record per commit, fields split by US, records by RS.
 const LOG_FORMAT = '%H%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e';
 export const graphLimit = 200;
@@ -216,7 +216,7 @@ export function neutralArgs({ filters = [], hooks = [] } = {}) {
   return out;
 }
 
-/** The two commands shown for landing a kept branch by hand (§11.1). One function, tested strings. */
+/** The two commands shown for landing a kept branch by hand. One function, tested strings. */
 export function manualLandingCommands(branch) {
   return {
     squash: [`git merge --squash --no-overwrite-ignore ${branch}`, 'git commit'],
@@ -268,7 +268,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   const run = exec ?? defaultExec(gitPath);
   const queues = new Map();
 
-  // Per-repository promise queue (§6.2).
+  // Per-repository promise queue.
   function queued(key, fn) {
     const prev = queues.get(key) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -315,7 +315,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   }
 
   /**
-   * Config-only probe of a folder (§6.4 rule 1), then the neutralised read-only facts. Returns
+   * Config-only probe of a folder, then the neutralised read-only facts. Returns
    * { facts, refusals: [{ id, message }], warnings: [{ id, ... }] }. Nothing is written anywhere.
    */
   async function preflight(folder, { implRoot } = {}) {
@@ -397,7 +397,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   // ---- private repository ----------------------------------------------------------------------------------------
 
   function userExcludes() {
-    // `config --get` sees the user's global configuration (the one exception, §6.2): it only reads values.
+    // `config --get` sees the user's global configuration (the one exception): it only reads values.
     try {
       const value = execFileSync(gitPath, ['config', '--get', 'core.excludesFile'], { encoding: 'utf8', env: { ...baseEnv, GIT_CONFIG_NOSYSTEM: '1' }, shell: false, windowsHide: true }).trim();
       const path = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
@@ -419,7 +419,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   }
 
   /**
-   * §7.2: bare private repo with alternates → worktree on a new branch at the base commit. Returns the repo record.
+   * Bare private repo with alternates → worktree on a new branch at the base commit. Returns the repo record.
    * runDir must not exist yet (or be empty apart from the marker).
    */
   async function createPrivateRepo({ runDir, runId, facts, branch, includeUserExcludes = true }) {
@@ -468,7 +468,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   }
 
   /**
-   * §7.5 snapshot: guards before staging (size, binary, symlink escape), then add -A minus excluded setup artifacts
+   * Snapshot: guards before staging (size, binary, symlink escape), then add -A minus excluded setup artifacts
    * and commit with trailers. A clean workspace whose HEAD moved (the user committed) is adopted as-is.
    * Returns { sha, tree, committed, warnings, tooLarge }.
    */
@@ -531,7 +531,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     return out([`--git-dir=${repo.gitDir}`, 'rev-parse', `refs/heads/${repo.branch}`]);
   }
 
-  /** §9.1 diff: files with status and counts, the text patch, and the binary export patch. */
+  /** Diff: files with status and counts, the text patch, and the binary export patch. */
   async function diff(gitDir, base, head) {
     const flags = ['--no-ext-diff', '--no-textconv', '-M'];
     const g = [`--git-dir=${gitDir}`];
@@ -630,7 +630,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     return { tracked, untracked, ignored: ignoredList };
   }
 
-  // ---- delivery: keep as branch (§11.1 B) -------------------------------------------------------------------------
+  // ---- delivery: keep as branch -------------------------------------------------------------------------
 
   async function refExists(facts, profile, refName) {
     const r = await src(facts, profile, 'rev-parse', ['--verify', '-q', `refs/heads/${refName}`], { allowFail: true });
@@ -677,7 +677,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     });
   }
 
-  // ---- update onto latest (§11.4) ---------------------------------------------------------------------------------
+  // ---- update onto latest ---------------------------------------------------------------------------------
 
   /** The current commit of the run's target branch in the source repo (read-only). Null when the ref is gone. */
   async function targetHeadOf(facts, targetRef) {
@@ -716,7 +716,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     });
   }
 
-  /** Conflict case (Phase 7): leave the conflicted merge in the workspace for a resolve-conflicts pass. */
+  /** Conflict case: leave the conflicted merge in the workspace for a resolve-conflicts pass. */
   async function startConflictMerge(repo, { target }) {
     return queued(repo.gitDir, async () => {
       const r = await git(['-c', 'core.hooksPath=' + devNull, ...wt(repo), 'merge', '--no-commit', '--no-ff', '--no-verify', '-q', target], {
@@ -767,7 +767,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     return out;
   }
 
-  // ---- immutable review export (§9.1 folder access) ----------------------------------------------------------------
+  // ---- immutable review export (folder access) ----------------------------------------------------------------
 
   /** Plain files of a commit under `dir` (no .git), read-only. Idempotent for the same commit. */
   async function exportTree(gitDir, sha, dir) {
@@ -786,7 +786,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     return { dir, reused: false };
   }
 
-  // ---- apply as uncommitted changes (§11.1 C, Phase 7) -------------------------------------------------------------
+  // ---- apply as uncommitted changes -------------------------------------------------------------
 
   /** `git apply --check` then `git apply` in the source working tree. Nothing is committed or staged. */
   async function applyPatch(facts, patchText, { checkOnly = false } = {}) {
@@ -800,7 +800,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     });
   }
 
-  // ---- in-app merge: preconditions, lock-first landing, recovery (§11.2, §11.3, §12.3) -----------------------------
+  // ---- in-app merge: preconditions, lock-first landing, recovery -----------------------------
 
   const OPS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply'];
   const overlaps = (a, b) => a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
@@ -856,7 +856,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   }
 
   /**
-   * §11.2 read-only preflight for a merge into the source repo's current branch. `manifest` from landingManifest.
+   * Read-only preflight for a merge into the source repo's current branch. `manifest` from landingManifest.
    * Returns { ok, refusals: [{ id, message, paths? }], targetRef, targetHead, indexPath }.
    */
   async function mergePreflight(facts, { manifest, privateGitDir, resultCommit, expectRef, expectHead }) {
@@ -1058,7 +1058,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   }
 
   /**
-   * §11.3 lock-first landing. `journal(data)` must persist the journal before anything is written (step 3).
+   * Lock-first landing. `journal(data)` must persist the journal before anything is written (step 3).
    * `fault(step)` (tests, probe) may throw to emulate a crash right after a step: the ref transaction is then left to
    * git's own abort (stdin closed), and nothing is cleaned up.
    * Returns { landed: true, resultCommit } or { refused: [...] } (nothing changed).
@@ -1133,7 +1133,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     });
   }
 
-  /** §12.3 classification of an interrupted landing from its journal data. */
+  /** Classification of an interrupted landing from its journal data. */
   async function classifyLanding(facts, data) {
     const profile = await sourceProfile(facts);
     const { targetRef, targetHead, resultCommit, manifest, indexPath, nonce: lockNonce } = data;
@@ -1162,7 +1162,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
   }
 
   /**
-   * Finish or roll back an interrupted landing (§12.3), under the checkout lock. Touches only manifest paths that are
+   * Finish or roll back an interrupted landing, under the checkout lock. Touches only manifest paths that are
    * verified as exactly old or new; refuses (integrity) otherwise.
    */
   async function recoverLanding(facts, data, direction) {
@@ -1196,7 +1196,7 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
 
   // ---- removal ----------------------------------------------------------------------------------------------------
 
-  /** Removes <implRoot>/<runId>/ only if its realpath is under implRoot and its marker names this run (§7.7). */
+  /** Removes <implRoot>/<runId>/ only if its realpath is under implRoot and its marker names this run. */
   function removeRunDir(implRoot, runDir, runId) {
     let realRoot;
     let realDir;

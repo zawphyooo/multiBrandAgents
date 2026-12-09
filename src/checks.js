@@ -1,4 +1,4 @@
-// Gate runner for implement runs (plan §8): policy normalisation and hash, argv tokenizer, redaction at the capture
+// Gate runner for implement runs: policy normalisation and hash, argv tokenizer, redaction at the capture
 // boundary, the constant launch stub, setup per candidate tree (build → record → move → freeze), and one disposable
 // attempt directory per check attempt. Model- or repo-produced text never reaches a shell as script text.
 import { spawn } from 'node:child_process';
@@ -118,7 +118,7 @@ function normalizeRow(row, index, kind, { pathDirs, agentTouched }) {
 }
 
 /**
- * Canonical policy from a draft (§8.1). `pathDirs` resolves bare names; `agentTouched` refuses unjailed rows.
+ * Canonical policy from a draft. `pathDirs` resolves bare names; `agentTouched` refuses unjailed rows.
  * Returns { setup, checks, checkNetwork, setupInputs, lifecycleScripts, hash }.
  */
 export function normalizePolicy(draft = {}, { pathDirs = [], agentTouched = false } = {}) {
@@ -147,7 +147,7 @@ export function normalizePolicy(draft = {}, { pathDirs = [], agentTouched = fals
   return { ...policy, hash: policyHash(policy) };
 }
 
-/** Hash of everything that affects execution (§8.1). */
+/** Hash of everything that affects execution. */
 export function policyHash(policy) {
   const pick = row => ({
     name: row.name, argv: row.argv, executable: row.executable, timeoutMinutes: row.timeoutMinutes, mode: row.mode,
@@ -289,7 +289,7 @@ export function commandEnv({ tmp, pathDirs = [], cache, lifecycleDisabled = fals
 }
 
 /**
- * Runs argv through the constant launch stub (§8.3): spawn → read identity → onStart(info) (the caller saves it)
+ * Runs argv through the constant launch stub: spawn → read identity → onStart(info) (the caller saves it)
  * → write "go". If the caller never writes "go" (server died), the stub exits 125 without running anything.
  * profile: SBPL text, or null for unjailed rows. Returns { exitCode, signal, timedOut, durationMs, log, bytes, truncated, tail }.
  */
@@ -441,7 +441,7 @@ function sizeOf(path) {
 }
 
 /**
- * Setup for one tree (§8.2): reuse a recorded `ready` setup with the same key, else build at a single-use path,
+ * Setup for one tree: reuse a recorded `ready` setup with the same key, else build at a single-use path,
  * record artifacts, move to gate/setup/<key>/<basename>, and remove older frozen setups.
  * ctx: { git, runDir, runId, repo, target, policy, jail, cache, ... }. hooks: { onStep(step), save() }.
  * Returns { setup, reused } or throws with { setupFailed: true, steps }.
@@ -541,7 +541,7 @@ function crossesSymlink(root, rel) {
   return false;
 }
 
-/** Steps 1–3 of §8.3: checkout, add setup artifacts (never replacing, never through a symlink), verify intact. */
+/** The first three gate steps: checkout, add setup artifacts (never replacing, never through a symlink), verify intact. */
 export async function prepareAttempt(ctx, { sha, setup }) {
   const paths = attemptPaths(ctx);
   const id = randomBytes(6).toString('hex');
@@ -620,7 +620,7 @@ export function attemptPassed(a) {
 }
 
 /**
- * Runs every non-user-run check of the policy on the candidate (§8.3, §8.4). User-run rows are returned as
+ * Runs every non-user-run check of the policy on the candidate. User-run rows are returned as
  * `pending` for the runner to hold on. hooks.onResult(gate) is called after each attempt so the run can be saved.
  */
 export async function runChecks(ctx, { gate, sha, setup, signal, onUpdate }) {
@@ -656,7 +656,7 @@ export async function runChecks(ctx, { gate, sha, setup, signal, onUpdate }) {
   return { cancelled: false };
 }
 
-/** Gate state from its results: passed when every required check has a passing attempt (§8.4). */
+/** Gate state from its results: passed when every required check has a passing attempt. */
 export function gateOutcome(gate, policy) {
   const required = policy.checks.filter(row => row.required);
   if (!policy.checks.length) return 'skipped';

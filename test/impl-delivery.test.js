@@ -1,4 +1,4 @@
-// Phases 4, 5 and 7 (plan §19): update onto latest, folder review, in-app merge with lock-first landing and recovery,
+// Update onto latest, folder review, in-app merge with lock-first landing and recovery,
 // apply as uncommitted changes. Throwaway repos only; no provider calls (fake adapters).
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, chmodSync } from 'node:fs';
@@ -168,7 +168,7 @@ test('in-app merge: squash and keep-history land the gated tree; dirty and stage
   }
 });
 
-test('in-app merge: each §11.2 precondition refuses on its own', { skip }, async () => {
+test('in-app merge: each merge precondition refuses on its own', { skip }, async () => {
   const cases = {
     'dirty-overlap': src => writeFileSync(join(src, 'lib/a.js'), 'module.exports = 9;\n'),
     'untracked-overlap': src => writeFileSync(join(src, 'lib/new.js'), 'mine\n'),

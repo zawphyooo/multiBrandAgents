@@ -21,12 +21,12 @@ jobs:
           cp "$(node -p 'process.execPath')" "$test_bin/node"
           PATH="$test_bin:$PATH" node --test
 
-  # Native Windows (plan §0): startup + capability matrix, then every platform-neutral test file. The list is the
-  # set of files that passed on a real Windows 11 machine (Node 24.14.1, Git 2.52.0.windows.1) on 2026-12-09. Files
+  # Native Windows: the startup and capability-matrix smoke test, then every platform-neutral test file. The list is
+  # the set of files that passed on a real Windows 11 machine (Node 24.14.1, Git 2.52.0.windows.1) on 2026-12-09. Files
   # left out depend on POSIX modes, /bin/sh fixtures, process groups, sandbox-exec, or on capabilities that are
-  # intentionally off on Windows (custom/API/CLI providers, implementation). Grow the list with each stage.
-  # win-job-launcher.test.js is the plan §3 containment gate (csc.exe compile, cancel/timeout, crash during launch and
-  # run, nested jobs under the runner's own job).
+  # intentionally off on Windows (custom/API/CLI providers, implementation). Grow the list as features are verified.
+  # win-job-launcher.test.js is the Windows containment gate for CLI providers: it compiles the Job Object launcher
+  # with csc.exe and checks cancel/timeout, crash during launch and run, and nested jobs under the runner's own job.
   windows:
     runs-on: windows-2022
     timeout-minutes: 15

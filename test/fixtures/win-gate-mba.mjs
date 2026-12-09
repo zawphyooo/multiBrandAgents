@@ -1,4 +1,4 @@
-// Stand-in "MBA" process for the Windows §3 crash tests: the test kills this process abruptly and checks that the
+// Stand-in "MBA" process for the Windows crash tests: the test kills this process abruptly and checks that the
 // provider tree inside the job dies with it. Usage:
 //   node win-gate-mba.mjs launch <launcherDir> <fakeProvider> <pidFile>   (stops before resume; prints created pid)
 //   node win-gate-mba.mjs run <launcherDir> <npmShim> <pidFile>           (runProvider, provider tree hangs)

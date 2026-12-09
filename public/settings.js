@@ -11,7 +11,7 @@ const builtinMeta = {
   agy: { name: 'Antigravity (agy)', apiKey: false },
 };
 
-/** Capability matrix table (plan §1): one row per feature with its state and, when off, the server's reason. */
+/** Capability matrix table: one row per feature with its state and, when off, the server's reason. */
 export function platformMatrix(info) {
   const table = el('table', null, 'platform-matrix');
   const head = el('tr');
@@ -931,7 +931,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
       restrictionWarn,
     );
 
-    // Implementation (plan §18): the toggle is always shown; everything else only while the feature is on.
+    // Implementation: the toggle is always shown; everything else only while the feature is on.
     const implSection = section(t('s.impl.title'), t('s.impl.help'), 'implementation');
     const impl = settings.implementation ?? (settings.implementation = { enabled: false, root: '', branchPrefix: 'mba/', checkNetwork: 'loopback', baseline: true, readAllow: [], canaries: [], limits: {} });
     const implBody = el('div');
@@ -958,7 +958,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     );
   }
 
-  // Storage (Phase 7): folders under the implementation root; orphans are listed and removed only on request.
+  // Storage: folders under the implementation root; orphans are listed and removed only on request.
   function storageBlock() {
     const box = el('div', null, 'impl-storage');
     const list = el('div');

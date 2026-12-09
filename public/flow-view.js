@@ -1499,7 +1499,7 @@ export function createFlowView({
     }).observe(canvas);
   }
 
-  // ---- keyboard (§7.2). Esc is handled by the page's single coordinator (escapeTarget). ----
+  // ---- keyboard. Esc is handled by the page's single coordinator (escapeTarget). ----
   canvas.addEventListener('keydown', event => {
     if (!graph || !layout || event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;

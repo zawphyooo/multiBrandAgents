@@ -17,19 +17,19 @@ import {
 import { hasGit } from './helpers/git-fixture.mjs';
 
 const settingsOf = args => JSON.parse(args[args.indexOf('--settings') + 1]);
-const geminiNames = ['read_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'run_command', 'manage_task', 'schedule',
-  'read_url_content', 'open_browser_url', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'run_workflow', 'swarm'];
-const existingNames = ['write_file', 'command', 'read_url', 'execute_url', 'download_url', 'mcp', 'search_web', 'list_dir', 'grep_search', 'find_by_name', 'view_file', 'view_file_outline', 'codebase_search'];
-const fileEditNames = ['read_file', 'edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'];
-const hostNames = ['run_command', 'command', 'manage_task', 'schedule', 'read_url_content', 'open_browser_url', 'invoke_subagent', 'define_subagent', 'manage_subagents',
-  'send_message', 'run_workflow', 'swarm', 'read_url', 'execute_url', 'download_url', 'mcp', 'search_web'];
+// agy 1.5.27 recognises only these permission actions; any other name is logged as an "unknown action" and ignored.
+const agyActions = ['command', 'read_file', 'write_file', 'read_url', 'execute_url', 'download_url', 'mcp'];
+const fileEditNames = ['read_file', 'write_file'];
+const hostNames = ['command', 'read_url', 'execute_url', 'download_url', 'mcp'];
+const onlyValidActions = rulesList => rulesList.every(rule => agyActions.includes(rule.replace(/\(.*\)$/, '')));
 const noEmptyStrings = obj => Object.entries(obj).every(([key, value]) => value !== '' && !['modelProvider', 'agentMode'].includes(key));
 
-test('agy enclosed profile: Gemini\'s full deny list plus the existing names; no empty-string settings; log file only when absolute', () => {
-  for (const name of [...geminiNames, ...existingNames]) assert.ok(agyEnclosedDeny.includes(`${name}(*)`), name);
+test('agy enclosed profile: every valid agy action denied, no unknown action names; no empty-string settings; log file only when absolute', () => {
+  for (const name of agyActions) assert.ok(agyEnclosedDeny.includes(`${name}(*)`), name);
+  assert.ok(onlyValidActions(agyEnclosedDeny), JSON.stringify(agyEnclosedDeny));
   const args = invocation('agy', 'p', '/tmp/f', { profile: 'diff-review', logFile: '/s/agy.log' }).args;
   const settings = settingsOf(args);
-  for (const name of [...geminiNames, ...existingNames]) assert.ok(settings.permissions.deny.includes(`${name}(*)`), name);
+  for (const name of agyActions) assert.ok(settings.permissions.deny.includes(`${name}(*)`), name);
   assert.equal(new Set(settings.permissions.deny).size, settings.permissions.deny.length, 'no duplicate rules');
   assert.ok(noEmptyStrings(settings), JSON.stringify(settings));
   assert.equal(settings.allowNonWorkspaceAccess, false);
@@ -55,6 +55,7 @@ test('enclosed prompts carry the "all context is inline; do not invoke tools" li
 test('agy write profile: file tools allowed, host tools denied, no request-review, --mode accept-edits, --add-dir = the workspace realpath, --log-file', () => {
   for (const name of fileEditNames) assert.ok(!agyWriteSettings.permissions.deny.includes(`${name}(*)`), `${name} stays allowed`);
   for (const name of hostNames) assert.ok(agyWriteSettings.permissions.deny.includes(`${name}(*)`), name);
+  assert.ok(onlyValidActions(agyWriteSettings.permissions.deny));
   assert.equal(agyWriteSettings.toolPermission, 'always-proceed', 'print mode soft-denies confirmations otherwise (verified on agy 1.5.27)');
   assert.ok(noEmptyStrings(agyWriteSettings));
   assert.equal(agyWriteSettings.allowNonWorkspaceAccess, false);
@@ -67,10 +68,9 @@ test('agy write profile: file tools allowed, host tools denied, no request-revie
 });
 
 test('agy folder-review profile: write/edit tools and host tools denied, read tools allowed; no empty strings; --log-file', () => {
-  for (const name of ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', ...hostNames]) {
-    assert.ok(agyFolderSettings.permissions.deny.includes(`${name}(*)`), name);
-  }
-  for (const name of ['read_file', 'view_file', 'list_dir', 'grep_search']) assert.ok(!agyFolderSettings.permissions.deny.includes(`${name}(*)`), `${name} allowed`);
+  for (const name of ['write_file', ...hostNames]) assert.ok(agyFolderSettings.permissions.deny.includes(`${name}(*)`), name);
+  assert.ok(!agyFolderSettings.permissions.deny.includes('read_file(*)'), 'read_file allowed');
+  assert.ok(onlyValidActions(agyFolderSettings.permissions.deny));
   assert.ok(noEmptyStrings(agyFolderSettings));
   const args = invocation('agy', 'p', '/tmp/f', { profile: 'folder-review', reviewExport: '/r/x', logFile: '/s/agy.log' }).args;
   assert.equal(args[args.indexOf('--add-dir') + 1], '/r/x');

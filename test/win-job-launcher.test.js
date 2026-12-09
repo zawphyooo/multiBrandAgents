@@ -1,4 +1,4 @@
-// Plan §3: the native Windows Job Object launcher. The protocol/build tests run everywhere; the containment gate
+// The native Windows Job Object launcher. The protocol/build tests run everywhere; the containment gate
 // (compile with csc.exe, scratch run, cancel, timeout, crash during launch and run, nested job) runs on Windows.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -110,7 +110,7 @@ test('runProvider on Windows fails closed when the launcher cannot be built', { 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// Windows containment gate (plan §3).
+// Windows containment gate.
 
 const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
@@ -161,7 +161,7 @@ async function gateFixture(t) {
   return { dir, bin, launcher, shim, launch, pidFile, run };
 }
 
-test('§3 gate on Windows: launcher version, scratch run, survivors, cancel and timeout', { skip: !windows, timeout: 120_000 }, async t => {
+test('Windows containment gate: launcher version, scratch run, survivors, cancel and timeout', { skip: !windows, timeout: 120_000 }, async t => {
   const fx = await gateFixture(t);
 
   // Version / discovery of the helper itself; inJob shows whether this test already runs under an outer job.
@@ -213,7 +213,7 @@ function startMba(args) {
   return { child, output: () => out, lines: () => out.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line)) };
 }
 
-test('§3 gate on Windows: crash during launch (MBA or the helper killed before resume)', { skip: !windows, timeout: 120_000 }, async t => {
+test('Windows containment gate: crash during launch (MBA or the helper killed before resume)', { skip: !windows, timeout: 120_000 }, async t => {
   const fx = await gateFixture(t);
   for (const victim of ['mba', 'helper']) {
     const pidFile = fx.pidFile();
@@ -229,7 +229,7 @@ test('§3 gate on Windows: crash during launch (MBA or the helper killed before 
   }
 });
 
-test('§3 gate on Windows: crash during a run kills provider, child and grandchild; an unrelated process survives', { skip: !windows, timeout: 120_000 }, async t => {
+test('Windows containment gate: crash during a run kills provider, child and grandchild; an unrelated process survives', { skip: !windows, timeout: 120_000 }, async t => {
   const fx = await gateFixture(t);
   const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
   t.after(() => { try { unrelated.kill('SIGKILL'); } catch {} });
@@ -251,7 +251,7 @@ test('§3 gate on Windows: crash during a run kills provider, child and grandchi
   assert.ok(alive(unrelated.pid), 'an unrelated process survives');
 });
 
-test('§3 gate on Windows: a contained launch works inside another job (nested jobs)', { skip: !windows, timeout: 120_000 }, async t => {
+test('Windows containment gate: a contained launch works inside another job (nested jobs)', { skip: !windows, timeout: 120_000 }, async t => {
   const fx = await gateFixture(t);
   const pidFile = fx.pidFile();
   // Outer: this test's own contained launch of the stand-in MBA; inner: that MBA's contained launch of the provider.

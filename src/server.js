@@ -141,9 +141,9 @@ export async function startServer({
   now = Date.now,
 } = {}) {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  // Windows job launcher (plan §3) is compiled into the data folder on first use.
+  // Windows job launcher is compiled into the data folder on first use.
   if (platform === 'win32') configureLauncher({ dir: join(dataDir, 'bin') });
-  // Platform capability gate (plan §1): every denial is an HTTP 403 with { code, capability, reason, platform }.
+  // Platform capability gate: every denial is an HTTP 403 with { code, capability, reason, platform }.
   const gate = id => assertCapability(id, { platform });
   const platformInfo = () => capabilityMatrix({ platform });
   const settingsStore = createSettingsStore({ dataDir });
@@ -190,21 +190,14 @@ export async function startServer({
   runner.claim();
   await runner.reconcile();
 
-  // Persistent browser/bridge secrets: the session cookie value and the CSRF token. Both survive restarts so a browser
-  // that is already signed in keeps working. The launch ticket is NOT stored: every start makes a fresh one that is
-  // single-use (consumed by a successful sign-in) and expires after LAUNCH_TICKET_TTL_MS.
-  let sessionSecrets;
-  const sessionPath = join(dataDir, 'session.json');
-  try {
-    const saved = JSON.parse(await readFile(sessionPath, 'utf8'));
-    if (typeof saved?.session === 'string' && saved.session && typeof saved?.csrf === 'string' && saved.csrf) {
-      sessionSecrets = { session: saved.session, csrf: saved.csrf };
-    }
-  } catch {}
-  if (!sessionSecrets) sessionSecrets = { session: token(), csrf: token() };
-  // Rewritten every start so an older file that still holds a launch ticket loses it.
-  await writeFile(sessionPath, JSON.stringify(sessionSecrets), { mode: 0o600 }).catch(() => {});
-  const { session, csrf } = sessionSecrets;
+  // Browser/bridge secrets: the session cookie value and the CSRF token. Both are fresh on every start and never reused
+  // from an earlier run, so a process that takes MBA's port while MBA is stopped cannot replay what a browser or the
+  // bridge held before. session.json only hands this run's pair to the same-user CLI/MCP bridge. The launch ticket is
+  // NOT stored: every start makes a fresh one that is single-use (consumed by a successful sign-in) and expires after
+  // LAUNCH_TICKET_TTL_MS. Browsers therefore sign in again with the new link after each restart.
+  const session = token();
+  const csrf = token();
+  await writeFile(join(dataDir, 'session.json'), JSON.stringify({ session, csrf }), { mode: 0o600 }).catch(() => {});
   let launchTicket = token();
   let launchTicketExpires = now() + launchTicketTtlMs;
   // Per-start identity for the CLI/MCP bridge (src/instance.js).
@@ -749,8 +742,7 @@ if (isMain) {
   try {
     const app = await startServer();
     console.log('Command Center is running at ' + app.origin);
-    console.log('  Browser already signed in: just open or refresh ' + app.origin);
-    console.log('  New browser: open this sign-in link (works once, expires in 10 minutes): ' + app.launchUrl);
+    console.log('  Sign in: open this link (works once, expires in 10 minutes; every restart needs the new link): ' + app.launchUrl);
     if (wantsBrowser()) {
       console.log('  Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...');
       openBrowser(app.launchUrl);

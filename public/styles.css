@@ -1565,7 +1565,7 @@ legend.has-tip::after { content: " ⓘ"; color: var(--muted, #8a8f98); font-size
 .local.is-stale { color: var(--amber); }
 .history-rename-actions { display: flex; gap: 4px; margin-top: 4px; }
 
-/* ---------- Phase 6 UI polish: horizontal run preview, Flow drawer/shortcuts, responsive Git Graph ---------- */
+/* ---------- UI polish: horizontal run preview, Flow drawer/shortcuts, responsive Git Graph ---------- */
 .flow-panel-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .flow-help { display: inline-flex; align-items: center; }
 .flow-help > summary { list-style: none; cursor: pointer; min-width: 34px; text-align: center; }
@@ -1637,7 +1637,7 @@ legend.has-tip::after { content: " ⓘ"; color: var(--muted, #8a8f98); font-size
 .gg-row .gg-label-pass-bad { color: var(--warn); }
 .gg-row .gg-label-delivery { color: var(--lime); font-weight: 700; }
 
-/* Settings → Platform capability matrix (plan §1). */
+/* Settings → Platform capability matrix. */
 .platform-matrix { width: 100%; border-collapse: collapse; }
 .platform-matrix th, .platform-matrix td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .platform-matrix .cap-state.ok { font-weight: 600; }

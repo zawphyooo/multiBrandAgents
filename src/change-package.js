@@ -1,4 +1,4 @@
-// Phase 4 (gated, default off): the reviewer "change package" for returning reviewers in round 2+.
+// Gated, default off: the reviewer "change package" for returning reviewers in round 2+.
 // One pure function renders the package, so the runtime, `usage-report.mjs --replay` and `review-ab.mjs` all agree.
 import { computeLineDiff } from '../public/markdown-diff.js';
 

@@ -128,6 +128,51 @@ test('client: clear errors when MBA is not set up or not running', async () => {
   await assert.rejects(down.getRun('x'), /not running/);
 });
 
+test('client: verifies before every credentialed request and never follows redirects', async () => {
+  const dataDir = bridgeDir({ port: 4999 });
+  const calls = [];
+  const identity = identityStub('N', 'I');
+  let redirect = false;
+  const client = createClient({ dataDir, fetchImpl: async (url, init) => {
+    calls.push({ url, init });
+    if (url.includes('/api/identity')) return identity(url);
+    if (redirect) return { ok: false, status: 302, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ id: 'r', state: 'running' }) };
+  } });
+  await client.getRun('r');
+  await client.getRun('r');
+  const kinds = calls.map(c => (c.url.includes('/api/identity') ? 'id' : 'api'));
+  assert.deepEqual(kinds, ['id', 'api', 'id', 'api'], 'no cached verification');
+  assert.ok(calls.every(c => c.init.redirect === 'manual'));
+  redirect = true;
+  await assert.rejects(client.getRun('r'), /redirect/);
+});
+
+test('client: credentials go only over the verified connection; a closed connection is never reopened', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'mba-bound-'));
+  writeFileSync(join(dataDir, 'session.json'), JSON.stringify({ session: 'S', csrf: 'C' }));
+  const { createServer } = await import('node:http');
+  const connections = [];
+  const credentialed = [];
+  // Answers the identity challenge correctly, then drops the connection, as if MBA stopped and something else
+  // took the port before the credentialed request.
+  const server = createServer((req, res) => {
+    if (req.headers.cookie || req.headers['x-csrf-token']) credentialed.push(req.url);
+    const challenge = new URL(req.url, 'http://x').searchParams.get('challenge');
+    res.setHeader('Connection', 'close');
+    res.end(JSON.stringify({ instanceId: 'I', proof: identityProof('N', challenge ?? '') }));
+  });
+  server.on('connection', socket => connections.push(socket));
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  t.after(() => new Promise(done => server.close(done)));
+  const port = server.address().port;
+  writeFileSync(join(dataDir, 'server.json'), JSON.stringify({ origin: `http://127.0.0.1:${port}`, port, instanceId: 'I', nonce: 'N' }));
+  const client = createClient({ dataDir });
+  await assert.rejects(client.getRun('x'), /not running/);
+  assert.deepEqual(credentialed, [], 'no credentials on a second connection');
+  assert.equal(connections.length, 1, 'the bridge opened exactly one connection');
+});
+
 test('client against a real server: discovers its port 0 listener; server.json is 0600 and removed on shutdown', async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'mba-bridge-real-'));
   const app = await startServer({ dataDir, port: 0, secretStore: createSecretStore({ dataDir, backend: null }) });

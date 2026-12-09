@@ -1,4 +1,4 @@
-// Plan §0 portable fixtures and §2 path/launch helpers. Pure cases run everywhere through an injected platform and
+// Portable fixtures and path/launch helpers. Pure cases run everywhere through an injected platform and
 // fake file probes; cases that need the real OS run on the host they describe and are skipped elsewhere.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';

@@ -1,4 +1,4 @@
-// Plan §2 Windows secrets: DPAPI (CurrentUser) through powershell.exe, a current-user-only ACL, no plaintext
+// Windows secrets: DPAPI (CurrentUser) through powershell.exe, a current-user-only ACL, no plaintext
 // fallback, and a verified migration of an old plaintext secrets.json. PowerShell and icacls are faked on every
 // host; the last test uses the real DPAPI on Windows only, inside a scratch folder it removes.
 import assert from 'node:assert/strict';

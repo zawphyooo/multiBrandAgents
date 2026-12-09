@@ -317,7 +317,7 @@ export class Runner extends EventEmitter {
     };
   }
 
-  // ---- run-context folder (change package, Phase 4) ---------------------------------------------------------------
+  // ---- run-context folder (change package) ---------------------------------------------------------------
 
   // <dataDir>/run-context/<runId>/, derived only from a UUID run id. Null for :memory: runners (the plan goes inline).
   #runContextDir(runId) {
@@ -382,7 +382,7 @@ export class Runner extends EventEmitter {
     return { sessionId, prevPlan, diff: buildChangePackage(prevPlan, currentPlan, null) };
   }
 
-  // ---- repository digest (Phase 5) ---------------------------------------------------------------------------------
+  // ---- repository digest ---------------------------------------------------------------------------------
 
   // Enclosed parts for one call with live access: the digest once per folder, then what changed since its baseline.
   async #digestParts(run, ws, co) {
@@ -680,7 +680,7 @@ export class Runner extends EventEmitter {
   }
 
   async reconcile() {
-    // Implement runs: every run with a journal or an unremoved workspace, whatever its state (§12). Works with the toggle off.
+    // Implement runs: every run with a journal or an unremoved workspace, whatever its state. Works with the toggle off.
     for (const entry of this.list().filter(item => item.mode === 'implement' &&
       (['running', 'queued'].includes(item.state) || item.implement?.pending))) {
       const run = this.get(entry.id);

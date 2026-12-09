@@ -389,7 +389,7 @@ function buildDeliveryCard(run, ctx, card) {
 }
 
 /**
- * Delivery options that need the server's read-only preview (§11.2, §11.4): update onto latest when the target moved,
+ * Delivery options that need the server's read-only preview: update onto latest when the target moved,
  * in-app merge with its refusals and acknowledgements, and apply as uncommitted changes.
  */
 function buildMergeSection(run, ctx) {
@@ -514,7 +514,7 @@ export function buildPolicyEditor(ctx, key, initial = {}) {
   return { node, checksInput: checks, read: () => ({ setup: parse(setup.value, 'setup'), checks: parse(checks.value, 'check'), checkNetwork: net.value }) };
 }
 
-// ---- start form (§16.1) -----------------------------------------------------------------------------------------
+// ---- start form -----------------------------------------------------------------------------------------
 
 export function buildStartForm(planRun, ctx) {
   const key = `start:${planRun.id}`;
@@ -623,7 +623,7 @@ export function buildStartForm(planRun, ctx) {
       revLabel.append(box, el('span', choice.provider === 'manual' ? ctx.t('impl.manualPaste') : (choice.label ?? ctx.providerName(choice.provider))));
       rowWrap.append(revLabel);
       if (!choice.ok) rowWrap.append(el('span', choice.reason, 'help'));
-      // Folder access (read-only export) only for a CLI with a passing folder-review canary (§9.1).
+      // Folder access (read-only export) only for a CLI with a passing folder-review canary.
       if (choice.ok && choice.folder) {
         const folderKey = `${key}:folder:${choice.provider}:${choice.model ?? ''}`;
         const folderLabel = el('label', null, 'impl-inline');

@@ -1,11 +1,12 @@
 node_modules/
 .DS_Store
+Thumbs.db
 
-# Generated media (video guide work) stays out of git
+# Generated media stays out of git
 *.mp4
 *.mov
 
-# Video guide working files (kept locally by the video session)
+# Local working files for guide videos
 docs/video/
 
 # Secrets and local MBA runtime data (never commit)
@@ -16,3 +17,5 @@ docs/video/
 session.json
 server.json
 secrets.json
+secrets.dpapi.json
+keychain-index.json

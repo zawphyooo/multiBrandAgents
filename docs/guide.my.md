@@ -36,6 +36,11 @@ interface ကို မြန်မာလို ပြောင်းနို�
 
 ### လိုအပ်ချက်များ
 
+Node.js တစ်ခုတည်းဖြင့် MBA ကို စမ်းကြည့်နိုင်သည်- **manual planning** (အဆင့်တစ်ခုချင်းကြားတွင် Markdown ကို ကိုယ်တိုင်
+paste လုပ်ခြင်း) အတွက် agent CLI (သို့) API key မလိုပါ။ macOS တွင် feature အားလုံး အလုပ်လုပ်သည်။ Native Windows တွင် UI၊
+manual planning၊ API provider များနှင့် Claude Code CLI အလုပ်လုပ်သည် ([အပိုင်း ၁၀](#10-platform-မှတ်စု-windows-နှင့်-linux) ကို ကြည့်ပါ)။
+Linux နှင့် WSL တွင် UI နှင့် manual planning သာ အလုပ်လုပ်သည်။
+
 | အရာ | ဘာအတွက် လိုအပ်သနည်း | မှတ်ချက် |
 |---|---|---|
 | **Node.js 24 နှင့်အထက်** | အားလုံး | MBA တွင် npm dependency မရှိသဖြင့် `npm install` လုပ်ရန် မလိုပါ။ |
@@ -45,7 +50,7 @@ interface ကို မြန်မာလို ပြောင်းနို�
 ### MBA ကို စတင်ခြင်း
 
 ```sh
-git clone <repository-url> multiBrandAgents
+git clone https://github.com/<owner>/multiBrandAgents.git   # GitHub စာမျက်နှာရှိ ဤ repository ၏ URL ကို သုံးပါ
 cd multiBrandAgents
 ./start.sh          # macOS / Linux
 ```
@@ -65,8 +70,7 @@ Terminal တွင် အောက်ပါကဲ့သို့ မြင်ရ
 
 ```text
 Command Center is running at http://127.0.0.1:4310
-  Browser already signed in: just open or refresh http://127.0.0.1:4310
-  New browser: open this sign-in link (works once, expires in 10 minutes): http://127.0.0.1:4310/#ticket=…
+  Sign in: open this link (works once, expires in 10 minutes; every restart needs the new link): http://127.0.0.1:4310/#ticket=…
   Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...
 ```
 
@@ -75,17 +79,21 @@ Command Center is running at http://127.0.0.1:4310
   (Windows PowerShell)။ ထို့နောက် terminal ထဲမှ link ကို ကိုယ်တိုင် copy ယူပါ။
 - MBA ကို ရပ်ရန် ၎င်း run နေသော terminal တွင် **Ctrl+C** ကို နှိပ်ပါ (Windows တွင် window ကို ပိတ်လည်း ရသည်)။
 - `npm start` သည် ထို server ကိုပင် စတင်သော်လည်း browser ကို ဘယ်တော့မှ မဖွင့်ပါ။
-- Server ပြသော address ကို သုံးပါ (port 4310 ကို အခြားတစ်ခုက သုံးနေမှသာ ပြောင်းသည်)။ Browser တစ်ခုတွင် sign in ပြီးသွားလျှင်
-  နောက်ပိုင်း (port တူ restart ပြီးနောက်လည်း) ထို address ကို ဖွင့်ရုံသာ လိုသည်။ အခြား browser တွင် sign in လုပ်ရန် MBA ကို restart လုပ်ပြီး link အသစ်ကို သုံးပါ။
-- Browser အားလုံးကို sign out လုပ်လိုလျှင် MBA ကို ရပ်ပြီး data folder ထဲရှိ `session.json` ကို ဖျက်ပါ။ နောက်တစ်ကြိမ်
-  စတင်ချိန်တွင် link အသစ် ထွက်လာမည်။
+- Server ပြသော address ကို သုံးပါ (port 4310 ကို အခြားတစ်ခုက သုံးနေမှသာ ပြောင်းသည်)။ Browser သည် MBA ရပ်သည်အထိ
+  sign in ဝင်ထားဆဲ ဖြစ်သည်။ စတင်တိုင်း session အသစ် ဖြစ်သဖြင့် restart ပြီးနောက် sign-in link အသစ်ကို ဖွင့်ပါ (launcher
+  များက ဖွင့်ပေးသည်၊ `npm start` ဖြင့်ဆိုလျှင် ပြထားသော link ကို ကိုယ်တိုင် ဖွင့်ပါ)။ အခြား browser တွင် sign in လုပ်ရန် MBA
+  ကို restart လုပ်ပြီး link အသစ်ကို သုံးပါ။
+- Browser အားလုံးကို sign out လုပ်လိုလျှင် MBA ကို ရပ်ပါ။
+- Terminal output ထဲတွင် sign-in link ပါသည်။ စတင်ပြီး ၁၀ မိနစ် မပြည့်သေးသော terminal capture (သို့) log များကို
+  အခြားသူနှင့် မမျှဝေပါနှင့်။
 - အသုံးဝင်သော environment variable များ: `COMMAND_CENTER_PORT` (port)၊ `COMMAND_CENTER_DATA` (data folder၊ မူလ
   `~/.multi-brand-agents`၊ Windows တွင် `%USERPROFILE%\.multi-brand-agents`)၊ `COMMAND_CENTER_CLAUDE_PATH`၊
   `COMMAND_CENTER_CODEX_PATH`၊ `COMMAND_CENTER_AGY_PATH` (CLI တည်နေရာ)။
 
 Sign-in link သည် သင့်ကွန်ပျူတာပေါ်ရှိ အခြား program များ MBA ကို (ထို့ကြောင့် sign in ပြီးသား CLI account များကို)
 သုံးရန် ခက်ခဲစေသည်- session cookie သည် port အလိုက် သီးခြားဖြစ်ပြီး request တိုင်းတွင် sign in ပြီးသား MBA စာမျက်နှာသာ
-ကိုင်ထားသော token လည်း လိုသည်။ သင့်ကိုယ်ပိုင် user account ဖြင့် run နေသော software များကိုမူ မကာကွယ်ပါ။ ထို link ကို
+ကိုင်ထားသော token လည်း လိုသည်။ ၎င်းနှစ်ခုလုံး စတင်တိုင်း အသစ်ဖြစ်သဖြင့် MBA ရပ်ထားစဉ် ၎င်း၏ port ကို ယူသော program
+က ၎င်းတို့ကို ပြန်သုံး၍ မရပါ။ သင့်ကိုယ်ပိုင် user account ဖြင့် run နေသော software များကိုမူ မကာကွယ်ပါ။ ထို link ကို
 အခြားသူကို မပေးပါနှင့်။
 
 ### Setup & sign-in panel
@@ -329,12 +337,22 @@ task အကြံပြုချက်များကိုလည်း ပြ�
 
 **How should agents inspect this codebase?** တွင် အောက်ပါတို့မှ တစ်ခုကို ရွေးပါ။
 
-- **Live Read-Only Repo Access** — agent များက folder ထဲမှ ဖိုင်များကို read-only sandbox ထဲတွင် ကိုယ်တိုင် ဖွင့်ဖတ်သည်
-  (Claude: `Read,Glob,Grep` သာ၊ Codex: `--sandbox read-only`၊ Antigravity: write၊ command နှင့် MCP tool များ ပိတ်ထား)။
-  ရလဒ် အကောင်းဆုံးဖြစ်သော်လည်း token ပိုကုန်သည်။ Live folder တွင် `.agents/hooks.json` ပါလျှင် MBA က
-  ၎င်းကို စစ်ဆေးပြီး ထိုနေရာတွင် Antigravity မ run မီ ယုံကြည်ကြောင်း သီးခြား အတည်ပြုခိုင်းသည်။
+- **Live Read-Only Repo Access** — agent များက folder ထဲမှ ဖိုင်များကို ကိုယ်တိုင် ဖွင့်ဖတ်သည်။ ရလဒ် အကောင်းဆုံးဖြစ်သော်လည်း
+  token ပိုကုန်သည်။ Tool restrictions ဖွင့်ထားလျှင်:
+  - **Claude** သည် `Read,Glob,Grep,Bash` ကို ရသည်။ Read-only command များ run နိုင်ရန် Bash ပါသည်- MBA သည် Claude Code
+    ၏ ကိုယ်ပိုင် read-only command ခွဲခြားစနစ်ကို အားကိုးပြီး read-only ဟု မသတ်မှတ်သော command သည် ခွင့်ပြုချက် လိုသဖြင့်
+    ငြင်းပယ်ခံရသည် (သို့) **Ask me before blocked tools** ဖြင့် သင့်ထံ စောင့်ဆိုင်းသည်။
+  - **Codex** သည် `--sandbox read-only` ဖြင့် run သည်။
+  - **Antigravity** တွင် ဖိုင်ရေးခြင်း၊ MCP နှင့် URL action များကို ပိတ်ထားပြီး read-only command prefix စာရင်း သတ်မှတ်ချက်
+    (ဥပမာ `git status`၊ `git log`၊ `git diff`၊ `ls`၊ `cat`၊ `grep`၊ `rg`) ကိုသာ run ခွင့်ရှိသည်။ အခြား command များကို ပိတ်သည်။
+  - git command များသည် repository ၏ git configuration တွင် သတ်မှတ်ထားသော helper များ (ဥပမာ diff driver (သို့)
+    `core.fsmonitor`) ကို run နိုင်သည်။ git configuration ကို ယုံကြည်ရသော repository များနှင့်သာ live access ကို သုံးပါ။
+  - Live folder တွင် `.agents/hooks.json` ပါလျှင် MBA က ၎င်းကို စစ်ဆေးပြီး ထိုနေရာတွင် Antigravity မ run မီ ယုံကြည်ကြောင်း
+    သီးခြား အတည်ပြုခိုင်းသည်။
 - **Selected Reference Files Only** — agent များသည် scratch folder အလွတ် ထဲတွင် run ပြီး **Pinned reference files** တွင်
-  သင် အမှန်ခြစ်ထားသော ဖိုင်များကိုသာ မြင်ရသည် (မူလ ဖိုင် ၂၅ ခု / 256 KiB၊ ပြောင်းနိုင်သည်)။
+  သင် အမှန်ခြစ်ထားသော ဖိုင်များကို ရသည် (မူလ ဖိုင် ၂၅ ခု / 256 KiB၊ ပြောင်းနိုင်သည်)။ ထိုနေရာတွင် Claude နှင့် Antigravity
+  ၌ ဖိုင်ဖတ်သော tool မရှိပါ။ Codex မူ ၎င်း၏ read-only sandbox အောက်တွင် run ဆဲဖြစ်ပြီး သင့် user account ဖတ်နိုင်သော
+  အခြားဖိုင်များကို ဖတ်နိုင်သဖြင့် Codex အတွက် scratch folder သည် ဖတ်ခြင်းကို တားဆီးသော နယ်နိမိတ် မဟုတ်ပါ။
 
 အခြား option များ:
 
@@ -412,6 +430,25 @@ Implementation သည် **စမ်းသပ်ဆဲ (experimental)** ဖြ�
 
 ![⚙ Settings → Implementation](images/settings-implementation.png)
 
+### Canary များ မှတ်တမ်းတင်ခြင်း (Confined agent နှင့် CLI reviewer များအတွက်)
+
+အသစ်ထည့်သွင်းထားသော MBA တွင် မှတ်တမ်းတင်ထားသော canary မရှိသဖြင့် **Confined agent** implementer နှင့် CLI code reviewer
+များကို အစတွင် သုံး၍ မရပါ ("No passing … canary is recorded")။ CLI တစ်ခုနှင့် CLI version တစ်ခုစီအတွက် canary ကို MBA
+folder မှ စျေးသက်သာသော model ဖြင့် တစ်ကြိမ် မှတ်တမ်းတင်ပါ။ `--data` ကို သင့် data folder (`COMMAND_CENTER_DATA`
+မသတ်မှတ်ထားလျှင် `~/.multi-brand-agents`) သို့ ညွှန်ပါ။ Canary တစ်ခုစီသည် model call အစစ် အနည်းငယ် ခေါ်သည်။
+
+```sh
+# CLI code reviewer များ (enclosed diff review):
+node scripts/implement-canary.mjs --cli claude --model <cheap model> --record --data ~/.multi-brand-agents
+# Confined agent implementer:
+node scripts/provider-spike.mjs --cli claude --profile write --model <cheap model> --record --data ~/.multi-brand-agents
+# Folder access (read-only export) ပါသော reviewer များ:
+node scripts/provider-spike.mjs --cli claude --profile folder-review --model <cheap model> --record --data ~/.multi-brand-agents
+```
+
+အခြား CLI များအတွက် `--cli codex` (သို့) `--cli agy` ကို သုံးပါ။ အောင်မြင်သော ရလဒ်ကိုသာ ထည့်သွင်းထားသော CLI version နှင့်
+ချိတ်၍ မှတ်တမ်းတင်သည်။ CLI ကို update လုပ်ပြီးလျှင် ထပ်မံ မှတ်တမ်းတင်ပါ။ ထို့နောက် **Implement this plan…** ကို ပြန်ဖွင့်ပါ။
+
 ### Implementation ကို စတင်ခြင်း
 
 Settle ဖြစ်သော planning run ကို ဖွင့်ပါ။ **Implement** tab (List view) (သို့) outcome node (Flow view) သို့သွားပြီး
@@ -488,8 +525,9 @@ Implementation run သည် workspace → implement → checks (gate) → diff 
 
 အခြား agent များက run နေသော MBA ထံ settled plan တစ်ခု တောင်းနိုင်သည်။ ထို့နောက် ထို agent ထဲတွင် (သို့) MBA ထဲတွင်
 အကောင်အထည်ဖော်မည်ကို သင် ဆုံးဖြတ်သည်။ MBA run နေရမည်။ Bridge သည် `127.0.0.1` နှင့်သာ ဆက်သွယ်သည်။ MBA ၏ port ကို `<data dir>/server.json` (run နေသော
-server က ရေးပြီး ပိတ်သည့်အခါ ဖျက်သည်၊ `COMMAND_CENTER_PORT` ဖြင့် ပြောင်းနိုင်သည်) မှ ရှာပြီး ထို port ပေါ်ရှိ server သည်
-ထို MBA အမှန်ဖြစ်ကြောင်း စစ်ပြီးမှသာ `<data dir>/session.json` ဖြင့် authenticate လုပ်သည်။ ဖိုင်နှစ်ခုလုံးကို သင့် user
+server က ရေးပြီး ပိတ်သည့်အခါ ဖျက်သည်၊ `COMMAND_CENTER_PORT` ဖြင့် ပြောင်းနိုင်သည်) မှ ရှာသည်။ Request တိုင်းအတွက်
+connection တစ်ခု ဖွင့်ပြီး ထို connection ပေါ်ရှိ server သည် ထို MBA အမှန်ဖြစ်ကြောင်း စစ်ပြီးမှသာ `<data dir>/session.json`
+ထဲမှ secret များကို ထို connection တစ်ခုတည်းဖြင့် ပို့သည်။ Redirect များကို ဘယ်တော့မှ မလိုက်ပါ။ ဖိုင်နှစ်ခုလုံးကို သင့် user
 account တစ်ခုတည်းသာ ဖတ်နိုင်သည်။
 
 ### MCP server
@@ -512,12 +550,37 @@ args = ["/path/to/multiBrandAgents/src/mcp-server.mjs"]
 tool_timeout_sec = 900
 ```
 
+**Claude Desktop** အတွက် `claude_desktop_config.json` (macOS:
+`~/Library/Application Support/Claude/claude_desktop_config.json`၊ Windows: `%APPDATA%\Claude\claude_desktop_config.json`၊
+Windows တွင် path ကို `C:\\path\\to\\multiBrandAgents\\src\\mcp-server.mjs` ဟု ရေးပါ) ထဲသို့ `mcpServers` entry ကို ထည့်ပြီး
+Claude Desktop ကို restart လုပ်ပါ။
+
+```json
+{
+  "mcpServers": {
+    "mba": {
+      "command": "node",
+      "args": ["/path/to/multiBrandAgents/src/mcp-server.mjs"]
+    }
+  }
+}
+```
+
 | Tool | လုပ်ဆောင်ချက် |
 |---|---|
 | `plan_start` | consensus run ကို စတင်သည်: `task`၊ ရွေးချယ်နိုင်သော `folder`၊ `author`၊ `reviewers`၊ `maxRounds` (1–6)၊ `maxModelCalls`၊ `title`၊ `existingPlan`။ Roster မပေးလျှင် အသင့်ဖြစ်နေသော CLI အားလုံးကို သုံးသည်။ |
 | `plan_result` | `waitSeconds` (မူလ 240၊ အများဆုံး 900) အထိ စောင့်ပြီး run settle (သို့) unsettled ဖြစ်လျှင် final plan Markdown ကို ပြန်ပေးသည်။ Run မပြီးသေးလျှင် ထပ်ခေါ်ပါ။ |
 | `plan_accept` | unsettled plan ကို final အဖြစ် လက်ခံသည် (user သဘောတူမှသာ) |
 | `mba_agents` | အသင့်ဖြစ်နေသော provider များနှင့် ၎င်းတို့၏ model များကို စာရင်းပြသည် |
+
+Agent ကို ပေးရန် **ဥပမာ prompt**:
+
+```text
+Use the mba MCP tools to plan <task> for this folder, wait for the settled plan, then show it to me before implementing.
+```
+
+Agent သည် `plan_start` (folder နှင့်အတူ) ကို ခေါ်ပြီး run settle (သို့) unsettled ဖြစ်သည်အထိ `plan_result` ကို ခေါ်ကာ plan
+ကို သင့်အား ပြသည်။ Run unsettled ဖြင့် ပြီးဆုံးလျှင် `plan_accept` မခေါ်မီ သင့်ကို မေးသည်။
 
 တစ်ကြိမ်လျှင် MBA run တစ်ခုသာ active ဖြစ်နိုင်ပြီး run တစ်ခုသည် မကြာခဏ မိနစ် ၁၀–၆၀ ကြာသည်။ Client ကို tool timeout
 ရှည်ရှည် ပေးပါ (Claude Code: `MCP_TOOL_TIMEOUT=900000`၊ ms ဖြင့်)။ Server ကို register လုပ်ပြီးနောက် client အများစုတွင်
@@ -527,12 +590,12 @@ session အသစ် လိုသည်။ MBA သည် မူလမဟုတ�
 ### Command line
 
 ```sh
-node scripts/mba.mjs plan "Add a health endpoint" --folder "$PWD" --rounds 2 --wait --out plan.md
+node scripts/mba.mjs plan "Add a health endpoint" --folder . --rounds 2 --wait --out plan.md
 node scripts/mba.mjs result <runId> --wait
 ```
 
-`plan` တွင် `--title` ကိုလည်း ပေးနိုင်သည်။ `--out` မပေးလျှင် plan ကို standard output သို့ ထုတ်ပေးသည်။ Windows တွင် လက်ရှိ
-folder အတွက် `%CD%` (Command Prompt) (သို့) `$PWD` (PowerShell) ကို သုံးပါ။ `COMMAND_CENTER_DATA` / `COMMAND_CENTER_PORT`
+`plan` တွင် `--title` ကိုလည်း ပေးနိုင်သည်။ `--out` မပေးလျှင် plan ကို standard output သို့ ထုတ်ပေးသည်။ `--folder .` သည် လက်ရှိ
+folder ဖြစ်သည် (relative path များကို absolute သို့ ပြောင်းသည်)။ `COMMAND_CENTER_DATA` / `COMMAND_CENTER_PORT`
 သည် ဤနေရာတွင်လည်း သက်ရောက်သည်။
 
 Run သည် MBA ၏ run history တွင်လည်း ပေါ်လာပြီး Flow view ဖြင့် စောင့်ကြည့်နိုင်သည်။
@@ -542,7 +605,8 @@ Run သည် MBA ၏ run history တွင်လည်း ပေါ်လာပ
 ## 10. Platform မှတ်စု (Windows နှင့် Linux)
 
 macOS သည် စစ်ဆေးအတည်ပြုထားသော platform ဖြစ်ပြီး အားလုံး အလုပ်လုပ်သည်။ Native Windows support ကို အဆင့်လိုက်
-ထည့်နေဆဲ ဖြစ်သည်။ **⚙ Settings → Platform** တွင် ဘာဖွင့်ထားသည်နှင့် ပိတ်ထားသော
+ထည့်နေဆဲ ဖြစ်ပြီး ဖွင့်ထားသော feature များကို macOS နှင့် တူညီသော စစ်ဆေးမှု မရမချင်း Settings → Platform တွင် **ဖွင့်ထားသည် (အတည်မပြုရသေး)** ဟု
+ပြသည်။ **⚙ Settings → Platform** တွင် ဘာဖွင့်ထားသည်နှင့် ပိတ်ထားသော
 feature တစ်ခုချင်း၏ အကြောင်းရင်းကို ပြသည်။
 
 ![⚙ Settings → Platform capability ဇယား (macOS: အားလုံး ဖွင့်ထား)](images/settings-platform.png)
@@ -564,8 +628,7 @@ Windows တွင် ပိတ်ထားဆဲများ: Codex နှင့
 access၊ implementation၊ check များနှင့် delivery။ ပိတ်ထားသော feature တစ်ခုချင်း၏ အကြောင်းရင်းကို **⚙ Settings → Platform** တွင် ကြည့်နိုင်သည်။
 
 **Linux** (နှင့် WSL): `start.sh` run နိုင်ပြီး UI နှင့် manual planning (Paste Markdown) အလုပ်လုပ်သည် (အတည်မပြုရသေး)။ Agent
-CLI များ၊ API provider များ၊ live repository access နှင့် implementation ကို ပိတ်ထားသည်။ သိမ်းထားသော key များကို
-`secrets.json` (mode 0600) တွင် ထားမည် ဖြစ်သည်။
+CLI များ၊ API provider များ၊ live repository access နှင့် implementation ကို ပိတ်ထားသည်။
 
 ---
 
@@ -599,7 +662,9 @@ CLI များ၊ API provider များ၊ live repository access နှ�
 
 Sandbox များသည် agent များ လုပ်နိုင်သည်ကို ကန့်သတ်သော်လည်း အပြည့်အဝ သီးခြားခွဲထားခြင်း မဟုတ်ပါ။ macOS တွင် app jail သည်
 home folder နှင့် `/Volumes` ကို ဖတ်ခွင့် ပိတ်ထားသည် (run တစ်ခု လိုအပ်သော folder များမှအပ)၊ သို့သော် အခြား system path
-များကို ဖတ်နိုင်သေးသည်။ Confined implementer တွင် ယေဘုယျ outbound network ခွင့်ပြုထားသည် (CLI က ၎င်း၏ vendor ကို
+များကို ဖတ်နိုင်သေးသည်။ Agent CLI များ ၎င်းတို့၏ sign-in နှင့် cache ကို သုံးနိုင်ရန် jail သည် `~/Library/Caches` ကို
+ဖတ်/ရေး ခွင့်နှင့် `~/Library/Keychains` ကို ဖတ်ခွင့်၊ CLI တစ်ခုချင်း၏ ကိုယ်ပိုင် state folder ကိုလည်း ခွင့်ပြုသည်။ ထို့ကြောင့်
+jail တစ်ခုတည်းဖြင့် macOS Keychain (MBA က API key များ သိမ်းသည့်နေရာ) ကို jail ထဲရှိ CLI မှ မကွယ်ထားနိုင်ပါ။ Confined implementer တွင် ယေဘုယျ outbound network ခွင့်ပြုထားသည် (CLI က ၎င်း၏ vendor ကို
 ဆက်သွယ်နိုင်ရန်)၊ MBA ၏ port ကိုသာ ပိတ်ထားသည်။ Custom CLI agent များသည် အလွတ် scratch folder ထဲတွင် သင့်ပုံမှန် user
 ခွင့်ပြုချက်ဖြင့် run သဖြင့် ယုံကြည်ရသော command များကိုသာ အတည်ပြုပါ။ Windows တွင် Job Object သည် process သက်တမ်းကို
 ထိန်းချုပ်သည် (run ပြီးလျှင် child process များ ရပ်သည်)၊ လုံခြုံရေး sandbox မဟုတ်ပါ။
