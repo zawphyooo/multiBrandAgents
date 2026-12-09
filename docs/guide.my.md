@@ -50,7 +50,7 @@ Linux နှင့် WSL တွင် UI နှင့် manual planning သာ
 ### MBA ကို စတင်ခြင်း
 
 ```sh
-git clone https://github.com/<owner>/multiBrandAgents.git   # GitHub စာမျက်နှာရှိ ဤ repository ၏ URL ကို သုံးပါ
+git clone https://github.com/zawphyooo/multiBrandAgents.git
 cd multiBrandAgents
 ./start.sh          # macOS / Linux
 ```

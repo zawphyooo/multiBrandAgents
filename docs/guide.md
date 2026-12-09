@@ -44,7 +44,7 @@ CLI (see [section 10](#10-platform-notes-windows-and-linux)); Linux and WSL run 
 ### Start MBA
 
 ```sh
-git clone https://github.com/<owner>/multiBrandAgents.git   # use this repository's URL from its GitHub page
+git clone https://github.com/zawphyooo/multiBrandAgents.git
 cd multiBrandAgents
 ./start.sh          # macOS / Linux
 ```
