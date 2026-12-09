@@ -15,6 +15,7 @@ import { buildDiffViewer, buildImplementTimeline, buildStartForm, renderImplemen
 import { implementBadge } from './impl-model.js';
 import { createGitGraphPanel } from './git-graph-view.js';
 import { confirmDialog } from './confirm-dialog.js';
+import { readCsrf, storeCsrf } from './session.js';
 
 const $ = id => document.getElementById(id);
 const builtinNames = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
@@ -138,7 +139,8 @@ function markStale(on) {
 
 async function api(path, data, method) {
   const verb = method ?? (data === undefined ? 'GET' : 'POST');
-  const response = await fetch('/api' + path, verb === 'GET' ? {} : {
+  // Every API call, reads included, carries the CSRF token: the session cookie alone is not enough.
+  const response = await fetch('/api' + path, verb === 'GET' ? { headers: { 'X-CSRF-Token': csrf || '' } } : {
     method: verb,
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf || '' },
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),
@@ -4039,8 +4041,19 @@ async function init() {
   if (ticket) {
     history.replaceState(null, '', '/');
     ({ csrf } = await api('/login', { ticket }));
+    storeCsrf(csrf);
   } else {
-    ({ csrf } = await api('/session'));
+    csrf = readCsrf();
+    if (!csrf) throw Object.assign(new Error(t('err.notSignedIn')), { status: 401 });
+    try {
+      await api('/session');
+    } catch (error) {
+      if (error?.status === 401 || error?.status === 403) {
+        storeCsrf(null);
+        error.status = 401;
+      }
+      throw error;
+    }
   }
   const [providersList, settings] = await Promise.all([api('/providers'), api('/settings')]);
   capabilities = providersList;
@@ -4061,40 +4074,56 @@ async function init() {
   uiReady = true;
   $('start').disabled = false;
 
-  const stream = new EventSource('/api/events');
-  // A reconnect shares the 140 ms refresh debounce with ordinary update events; the stale marker clears after the data does.
-  // EventSource reconnects by itself within ~1.5 s; only show "Reconnecting" if that does not happen within 3 s.
-  let reconnectTimer = null;
-  let missedWhileDown = false;
-  stream.onopen = () => {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-    setConnection('conn.connected');
-    if (connectionStale || missedWhileDown) scheduleRefresh();
-    missedWhileDown = false;
-  };
-  stream.onerror = () => {
+  connectStream();
+}
+
+// The event stream: EventSource cannot send the CSRF header, so each connection uses a fresh single-use stream token
+// from an authenticated POST. Reconnects are driven here (not by EventSource) so each one gets a new token.
+let reconnectTimer = null;
+let retryTimer = null;
+let missedWhileDown = false;
+function connectStream() {
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  const retry = () => {
     missedWhileDown = true;
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      if (stream.readyState === EventSource.OPEN) return;
-      markStale(true);
-      setConnection('conn.reconnecting');
-    }, 3000);
+    // Only show "Reconnecting" if the stream is not back within 3 s.
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        markStale(true);
+        setConnection('conn.reconnecting');
+      }, 3000);
+    }
+    if (!retryTimer) retryTimer = setTimeout(connectStream, 1500);
   };
-  stream.onmessage = () => scheduleRefresh();
-  stream.addEventListener('stream', event => {
-    try {
-      const data = JSON.parse(event.data);
-      if (!currentRun || data.id !== currentRun.id) return;
-      currentRun.live = currentRun.live || {};
-      currentRun.live[data.target] = data.stream;
-      // DOM writes are coalesced per (run, target) into one animation frame.
-      streamBuffer.set(`${data.id}|${data.target}`, { runId: data.id, target: data.target, stream: data.stream });
-      if (!streamFrame) streamFrame = requestAnimationFrame(flushStreams);
-    } catch {}
-  });
+  api('/events/token', {}).then(({ token }) => {
+    const stream = new EventSource('/api/events?token=' + encodeURIComponent(token));
+    // A reconnect shares the 140 ms refresh debounce with ordinary update events; the stale marker clears after the data does.
+    stream.onopen = () => {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      setConnection('conn.connected');
+      if (connectionStale || missedWhileDown) scheduleRefresh();
+      missedWhileDown = false;
+    };
+    stream.onerror = () => {
+      stream.close();
+      retry();
+    };
+    stream.onmessage = () => scheduleRefresh();
+    stream.addEventListener('stream', event => {
+      try {
+        const data = JSON.parse(event.data);
+        if (!currentRun || data.id !== currentRun.id) return;
+        currentRun.live = currentRun.live || {};
+        currentRun.live[data.target] = data.stream;
+        // DOM writes are coalesced per (run, target) into one animation frame.
+        streamBuffer.set(`${data.id}|${data.target}`, { runId: data.id, target: data.target, stream: data.stream });
+        if (!streamFrame) streamFrame = requestAnimationFrame(flushStreams);
+      } catch {}
+    });
+  }, retry);
 }
 
 void init().catch(error => {

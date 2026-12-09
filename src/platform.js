@@ -1,4 +1,4 @@
-// Platform capability matrix and portable process helpers (plans/native-windows-support-plan.md §1–§2).
+// Platform capability matrix and portable process helpers for native Windows support.
 // Pure module: every function takes the platform, environment and file probes it needs as injectable options, so
 // the Windows paths are unit-tested on macOS. Darwin answers are fixed to today's behaviour: every capability on.
 import { readFileSync, statSync } from 'node:fs';
@@ -8,38 +8,38 @@ import path from 'node:path';
 export const DENIAL_CODE = 'unverified-platform';
 export const WRAPPER_CODE = 'unsupported-wrapper';
 
-/** Every gated feature, in display order. `unlockedBy` names the plan step that enables it on native Windows. */
+/** Every gated feature, in display order. `unlockedBy` names the evidence that turns it on for native Windows. */
 export const CAPABILITIES = [
-  { id: 'ui', unlockedBy: '§2' },
-  { id: 'manual-planning', unlockedBy: '§2' },
-  { id: 'api-planning', unlockedBy: '§2 (native end-to-end API run + credential-storage tests)' },
-  { id: 'cli-planning', unlockedBy: '§3, per provider' },
-  { id: 'custom-cli', unlockedBy: '§3, per provider' },
-  { id: 'live-repo-read', unlockedBy: '§4 (post-v1), per provider' },
-  { id: 'implementation', unlockedBy: '§4 (post-v1)' },
-  { id: 'checks', unlockedBy: '§4 (post-v1)' },
-  { id: 'delivery', unlockedBy: '§4 (post-v1)' },
+  { id: 'ui', unlockedBy: 'the Windows startup smoke test' },
+  { id: 'manual-planning', unlockedBy: 'the Windows startup smoke test' },
+  { id: 'api-planning', unlockedBy: 'a native end-to-end API run and the DPAPI credential-storage tests' },
+  { id: 'cli-planning', unlockedBy: 'the Windows Job Object containment check, per provider' },
+  { id: 'custom-cli', unlockedBy: 'the Windows Job Object containment check, per provider' },
+  { id: 'live-repo-read', unlockedBy: 'an enforced read-only boundary on Windows (later release), per provider' },
+  { id: 'implementation', unlockedBy: 'verified isolation, git and worktree behaviour on Windows (later release)' },
+  { id: 'checks', unlockedBy: 'a verified check-runner contract on Windows (later release)' },
+  { id: 'delivery', unlockedBy: 'verified git and worktree delivery on Windows (later release)' },
 ];
 export const capabilityIds = CAPABILITIES.map(c => c.id);
 
-// Native Windows: on only what §2 unlocked. Turning a row on needs the CI evidence the plan names for it.
+// Native Windows: on only what has Windows evidence. Turning a row on needs the evidence its `unlockedBy` names.
 // api-planning: native end-to-end API run on Windows 11 (Node 24.14, 2026-12-09): env-var key, Anthropic
 // claude-haiku-5-5 draft + review completed through the real server; DPAPI storage tests passed on the same machine.
 const windowsAllowed = new Set(['ui', 'manual-planning', 'api-planning']);
-// Built-in CLIs that passed the §3 gate on a real Windows machine under the Job Object launcher (version/discovery,
+// Built-in CLIs that passed the Job Object containment check on a real Windows machine under the Job Object launcher (version/discovery,
 // launch through the job, cancel/timeout, crash during launch and run, nested job). Grow per provider only with
 // that evidence. claude: Claude Code 2.1.310 on Windows 11, 2026-12-09 (fake-provider gate in
 // test/win-job-launcher.test.js, plus the real claude.exe discovered, versioned and run through the job against a
 // local fake endpoint). codex and agy were not installed on the test machine, so they stay off.
 export const windowsCliProviders = Object.freeze(['claude']);
 const windowsReasons = {
-  'api-planning': 'API planning on Windows stays off until a native end-to-end API run and the DPAPI credential-storage tests pass (plan §2).',
-  'cli-planning': `On Windows only agent CLIs verified under the Job Object launcher are on (plan §3): ${windowsCliProviders.join(', ') || 'none yet'}.`,
-  'custom-cli': 'Custom agent CLIs on Windows stay off: each one needs its own run of the plan §3 containment gate.',
-  'live-repo-read': 'Live repository read on Windows needs an enforced read-only boundary (plan §4, after v1).',
-  implementation: 'Implementation on Windows needs verified isolation, git and worktree behaviour (plan §4, after v1).',
-  checks: 'Checks on Windows need a verified check-runner contract (plan §4, after v1).',
-  delivery: 'Delivery on Windows needs verified git and worktree delivery (plan §4, after v1).',
+  'api-planning': 'API planning on Windows stays off until a native end-to-end API run and the DPAPI credential-storage tests pass.',
+  'cli-planning': `On Windows only agent CLIs verified under the Job Object launcher are on: ${windowsCliProviders.join(', ') || 'none yet'}.`,
+  'custom-cli': 'Custom agent CLIs on Windows stay off: each one needs its own Job Object containment check first.',
+  'live-repo-read': 'Live repository read on Windows stays off until it has an enforced read-only boundary (planned for a later release).',
+  implementation: 'Implementation on Windows stays off until isolation, git and worktree behaviour are verified (planned for a later release).',
+  checks: 'Checks on Windows stay off until the check runner is verified there (planned for a later release).',
+  delivery: 'Delivery on Windows stays off until git and worktree delivery are verified (planned for a later release).',
 };
 // UI and manual planning only start a local web server, so they stay usable on other platforms, unverified.
 const baseAllowed = new Set(['ui', 'manual-planning']);
@@ -73,7 +73,7 @@ export function checkCapability(id, options = {}) {
       const provider = options.provider;
       if (provider && windowsCliProviders.includes(provider)) return { id, allowed: true, verified: false, provider };
       const reason = provider
-        ? `The ${provider} CLI is not yet verified on Windows under the Job Object launcher (plan §3). Verified: ${windowsCliProviders.join(', ') || 'none'}.`
+        ? `The ${provider} CLI is not yet verified on Windows under the Job Object launcher. Verified: ${windowsCliProviders.join(', ') || 'none'}.`
         : windowsReasons[id];
       return { id, allowed: false, verified: false, code: DENIAL_CODE, reason, providers: [...windowsCliProviders] };
     }
@@ -122,7 +122,7 @@ export function providerCapability(id) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Portable environment and path helpers (§2).
+// Portable environment and path helpers.
 
 const pathApi = platform => (platform === 'win32' ? path.win32 : path.posix);
 
@@ -215,7 +215,7 @@ export function findGitExecutable({ env = process.env, platform = process.platfo
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Launch specs (§2): shell:false always; `.exe` directly; a standard npm `.cmd` shim becomes `node <entrypoint>`;
+// Launch specs: shell:false always; `.exe` directly; a standard npm `.cmd` shim becomes `node <entrypoint>`;
 // any other script wrapper is refused with a reason.
 
 const shimLine = /"%_prog%"\s+"%dp0%\\([^"%\r\n]+)"\s+%\*/i;

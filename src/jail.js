@@ -1,4 +1,4 @@
-// App jail for implement runs (plan §5.2): builds macOS `sandbox-exec` (Seatbelt) profiles from a declarative spec.
+// App jail for implement runs: builds macOS `sandbox-exec` (Seatbelt) profiles from a declarative spec.
 // One generator for every profile. Every path is canonicalised with realpath first (/tmp -> /private/tmp).
 // Rule order matters in SBPL: the last matching rule wins, so hard denies are emitted last.
 import { spawnSync } from 'node:child_process';
@@ -14,7 +14,7 @@ export function dataDirSecrets(dataDir) {
   if (!dataDir) return [];
   return [
     'runs.sqlite', 'runs.sqlite-wal', 'runs.sqlite-shm', 'runs.sqlite-journal',
-    'session.json', 'secrets.json', 'keychain-index.json',
+    'session.json', 'server.json', 'secrets.json', 'keychain-index.json',
     'settings.json', 'settings.json.pre-implementation', 'settings.json.bad',
     'artifacts', 'translations',
   ].map(name => join(dataDir, name));
@@ -101,7 +101,7 @@ export function buildProfile(spec = {}) {
   if (network === 'none') {
     lines.push('(deny network-outbound (remote ip))', '(deny network-bind (local ip))');
   } else if (network === 'loopback') {
-    // Spike finding (plans/implement-test-spikes.md): Seatbelt cannot express "allow localhost:* except one port";
+    // Measured on macOS: Seatbelt cannot express "allow localhost:* except one port";
     // a port deny after a localhost:* allow blocks every loopback connect. MBA's port must always be denied, so with
     // a port to protect, loopback mode keeps local listeners (bind) but blocks every outbound connect.
     lines.push('(deny network-outbound (remote ip))');
@@ -152,7 +152,7 @@ function presentPaths(list) {
 }
 
 /**
- * Jail for an enclosed reviewer / translator CLI (plan §5.2 "Enclosed reviewer, translator"): writes only to its scratch
+ * Jail for an enclosed reviewer / translator CLI: writes only to its scratch
  * directory (also exported as per-call TMPDIR) and its writable state paths; CLI config/hook files are write-denied;
  * reads only system locations, toolchains, read-only CLI paths and those state paths; the data dir secrets and `deny`
  * (git data, source toplevels) are unreadable; MBA's port is denied.
@@ -173,7 +173,7 @@ export function enclosedJail({ cli, scratchDir, dataDir, deny = [], mbaPort, hom
   });
 }
 
-/** CLI configuration and hook files a jailed CLI must never write (plan §5.2 hard write-deny). */
+/** CLI configuration and hook files a jailed CLI must never write (hard write-deny). */
 export function cliConfigFiles(home = homedir()) {
   const h = (...p) => join(home, ...p);
   return [h('.claude', 'settings.json'), h('.claude', 'settings.local.json'), h('.claude', 'hooks'), h('.codex', 'config.toml'), h('.codex', 'hooks'),
@@ -181,7 +181,7 @@ export function cliConfigFiles(home = homedir()) {
 }
 
 /**
- * Jail for a folder reviewer (§5.2 "Folder reviewer"): reads scratch, the immutable export and the CLI's state paths;
+ * Jail for a folder reviewer: reads scratch, the immutable export and the CLI's state paths;
  * writes only scratch (per-call TMPDIR) and writable state paths (never the export or ~/.local/bin). Git data, dataDir
  * secrets and source toplevels are unreadable; MBA's port is denied.
  */
@@ -204,10 +204,11 @@ export function folderReviewJail({ cli, scratchDir, exportDir, dataDir, deny = [
 }
 
 /**
- * Jail for the confined implementer (§5.2 "Implementer"): writes the workspace, scratchDir (TMPDIR) and writable CLI
+ * Jail for the confined implementer: writes the workspace, scratchDir (TMPDIR) and writable CLI
  * state; the worktree's `.git` pointer, CLI configuration and hook files are write-denied; reads add only `readAllow`
  * and read-only CLI paths; the private repo (`repo.git`, including the worktree's git dir), dataDir secrets, and the
- * source toplevel are unreadable. Network stays on for the vendor connection only; MBA's port is denied.
+ * source toplevel are unreadable. Outbound network is open (general IP egress: Seatbelt cannot limit it to the vendor's
+ * hosts), so the CLI can reach its vendor and any other host; only MBA's own port is denied.
  */
 export function implementerJail({ cli, workDir, gitPointer, scratchDir, dataDir, deny = [], mbaPort, home = homedir(), readAllow = [] }) {
   if (!workDir) throw new Error('The implementer jail needs the workspace folder.');

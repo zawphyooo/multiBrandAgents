@@ -1,4 +1,4 @@
-// Native Windows job launcher (plans/native-windows-support-plan.md §3).
+// Native Windows job launcher: runs provider CLIs inside a kill-on-close Job Object (process lifetime, not isolation).
 // native/win-job-launcher.cs is compiled once with the .NET Framework 4 csc.exe that ships with Windows into MBA's
 // data folder, keyed by the source SHA-256 (a changed source compiles a new exe). Fails closed with a reason when
 // csc.exe is missing or the compile fails. spawnContained() returns a ChildProcess-like object whose provider runs

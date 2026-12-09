@@ -5,7 +5,8 @@ import { computeLineDiff } from '../public/markdown-diff.js';
 export const PACKAGE_MAX_RATIO = 0.6;
 
 // A provider is eligible only after a one-time hand check that it can read the run-context folder in restricted live
-// mode (see plans/context-window-plan.md, Phase 4). Flip a constant to true only after that check.
+// mode (the reviewer must be able to open the folder; check it by hand with that provider). Flip a constant to true
+// only after that check.
 export const packageProviders = { claude: false, codex: false, agy: false };
 
 const headingPattern = /^(#{1,6})\s+(\S.*?)\s*#*\s*$/;

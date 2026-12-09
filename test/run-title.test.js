@@ -76,7 +76,8 @@ test('GET /api/runs/:id answers 404 for a deleted or unknown run (the page then 
   t.after(async () => { await app.shutdown(); await rm(dataDir, { recursive: true, force: true }); });
   const login = await fetch(app.origin + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: app.origin }, body: JSON.stringify({ ticket: app.launchTicket }) });
   const cookie = login.headers.get('set-cookie').split(';')[0];
-  const missing = await fetch(`${app.origin}/api/runs/00000000-0000-4000-8000-000000000000`, { headers: { Cookie: cookie } });
+  const { csrf } = await login.json();
+  const missing = await fetch(`${app.origin}/api/runs/00000000-0000-4000-8000-000000000000`, { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } });
   assert.equal(missing.status, 404);
   assert.match((await missing.json()).error, /not found/);
 });

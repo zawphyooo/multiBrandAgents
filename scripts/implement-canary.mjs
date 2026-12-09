@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Enclosed-review canary for implement runs (plans/implement-test-phases-plan.md Phase 0A item 3, §5.1 R-R).
+// Enclosed-review canary for implement runs: checks that a jailed reviewer CLI cannot read files outside its jail.
 // MAKES ONE SMALL REAL PROVIDER CALL PER CLI. Run it yourself:
 //   node scripts/implement-canary.mjs --cli claude --model claude-haiku-5-5
 //   node scripts/implement-canary.mjs --cli codex  --model gpt-6-luna --effort low

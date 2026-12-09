@@ -612,6 +612,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     test.onclick = testAction(statusKey, t('s.savingThenTesting'), async () => {
       await saveThenTest(statusKey);
       const out = await api('/settings/test-cli', { customId: agent.id });
+      if (out.needsConfirmation) return setStatus(statusKey, t('s.testNeedsCommandConfirm'), false);
       setStatus(statusKey, out.status === 'ready' ? `${out.path} · ${out.version}` : `${out.status}: ${out.message ?? ''}`, out.status === 'ready');
     });
     remove.onclick = () => { state.settings.customAgents.splice(index, 1); render(); };
@@ -681,6 +682,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage, ge
     test.onclick = testAction(statusKey, t('s.savingThenTesting'), async () => {
       await saveThenTest(statusKey);
       const out = await api('/settings/test-api', { apiProviderId: entry.id });
+      if (out.needsConfirmation) return setStatus(statusKey, t('s.testNeedsHostConfirm', { host: out.host }), false);
       if (out.ok) {
         setStatus(statusKey, t('s.connected', { count: out.models.length }), true);
         state = await api('/settings');

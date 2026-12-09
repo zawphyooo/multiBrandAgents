@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Phase 4 keep test (plans/context-window-plan.md). NOTE: this makes real provider calls through the adapter.
+// Keep test for the reviewer change package. NOTE: this makes real provider calls through the adapter.
 //   node scripts/review-ab.mjs <runId> --round <n> [--db path] [--adapter ./fake.mjs] [--out dir]
 // Takes one stored round of a finished run (previous plan, current plan, prior reviews, resolution notes). For each returning
 // reviewer it sends two calls with the same provider, model, effort and restrictions ON: one with the inline plan and one

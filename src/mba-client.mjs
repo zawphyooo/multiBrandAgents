@@ -1,9 +1,12 @@
 // Client for a running MBA server, used by the MCP server (src/mcp-server.mjs) and the CLI (scripts/mba.mjs) so other
-// AI agents can ask MBA for a settled plan. It talks only to 127.0.0.1 and authenticates with the session secrets the
-// server keeps in <dataDir>/session.json (mode 0600, same user), exactly like the signed-in browser does.
+// AI agents can ask MBA for a settled plan. It talks only to 127.0.0.1. It finds the server's port in
+// <dataDir>/server.json (written by the running server; COMMAND_CENTER_PORT overrides the port), proves it is talking
+// to that MBA instance with a challenge answered from the file's per-start nonce (src/instance.js), and only then
+// authenticates with the session secrets from <dataDir>/session.json (mode 0600, same user).
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { newChallenge, proofMatches, readInstanceFile, sessionCookieName } from './instance.js';
 
 export const terminalStates = ['completed', 'unsettled', 'failed', 'cancelled', 'interrupted', 'held', 'waiting', 'budget-reached'];
 const finishedStates = ['completed', 'unsettled'];
@@ -20,11 +23,12 @@ export function bridgeError(data, status) {
 
 export function createClient({
   dataDir = process.env.COMMAND_CENTER_DATA ?? join(homedir(), '.multi-brand-agents'),
-  port = Number(process.env.COMMAND_CENTER_PORT || 4310),
+  port = process.env.COMMAND_CENTER_PORT ? Number(process.env.COMMAND_CENTER_PORT) : undefined,
   fetchImpl = globalThis.fetch,
 } = {}) {
-  const origin = `http://127.0.0.1:${port}`;
   let secrets;
+  let verified = null; // { origin, port } once the identity check passed
+  const notRunning = () => new Error('MBA is not running. Start it with "npm start" in the MBA folder.');
   async function auth() {
     if (secrets) return secrets;
     try {
@@ -34,13 +38,35 @@ export function createClient({
     }
     return secrets;
   }
+  /** Finds the running instance and checks it answers the challenge with the nonce from server.json. */
+  async function locate() {
+    if (verified) return verified;
+    const record = await readInstanceFile(dataDir);
+    if (!record) throw notRunning();
+    const target = Number.isInteger(port) && port > 0 ? port : record.port;
+    const origin = `http://127.0.0.1:${target}`;
+    const challenge = newChallenge();
+    let data;
+    try {
+      const response = await fetchImpl(`${origin}/api/identity?challenge=${challenge}`, { method: 'GET' });
+      data = await response.json();
+    } catch {
+      throw new Error(`MBA is not running at ${origin}. Start it with "npm start" in the MBA folder.`);
+    }
+    if (data?.instanceId !== record.instanceId || !proofMatches(record.nonce, challenge, data?.proof)) {
+      throw new Error(`The service at ${origin} is not the MBA instance recorded in ${join(dataDir, 'server.json')}. No credentials were sent. Restart MBA, or set COMMAND_CENTER_PORT to the port it prints.`);
+    }
+    verified = { origin, port: target };
+    return verified;
+  }
   async function api(method, path, body, retried = false) {
+    const { origin, port: target } = await locate();
     const { session, csrf } = await auth();
     let response;
     try {
       response = await fetchImpl(origin + path, {
         method,
-        headers: { cookie: `command_center=${session}`, origin, 'x-csrf-token': csrf, 'content-type': 'application/json' },
+        headers: { cookie: `${sessionCookieName(target)}=${session}`, origin, 'x-csrf-token': csrf, 'content-type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch {
@@ -48,6 +74,7 @@ export function createClient({
     }
     if (response.status === 401 && !retried) {
       secrets = null;
+      verified = null;
       return api(method, path, body, true);
     }
     const data = await response.json().catch(() => ({}));
@@ -120,7 +147,7 @@ export function createClient({
     return run;
   }
 
-  return { origin, api, providers, denied, platform: () => api('GET', '/api/platform'), startPlan, getRun, waitRun, finalize: id => api('POST', `/api/runs/${encodeURIComponent(id)}/finalize`, {}) };
+  return { get origin() { return verified?.origin ?? (Number.isInteger(port) ? `http://127.0.0.1:${port}` : 'MBA'); }, locate, api, providers, denied, platform: () => api('GET', '/api/platform'), startPlan, getRun, waitRun, finalize: id => api('POST', `/api/runs/${encodeURIComponent(id)}/finalize`, {}) };
 }
 
 /** A compact, model-readable status for one run. */

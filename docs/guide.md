@@ -54,14 +54,14 @@ The launcher does the following:
 1. Checks that Node.js is version 24 or newer. If it is older or missing, the launcher stops and shows the download link.
 2. Checks for git. If git is missing, it prints a note and continues.
 3. Starts the server on `127.0.0.1` (port 4310, or a free port if 4310 is taken).
-4. Opens the one-time sign-in link in your default browser.
+4. Opens the sign-in link in your default browser. The link works once and expires after 10 minutes.
 
 The terminal shows something like this:
 
 ```text
 Command Center is running at http://127.0.0.1:4310
   Browser already signed in: just open or refresh http://127.0.0.1:4310
-  First time in a new browser, open this one-time sign-in link: http://127.0.0.1:4310/#ticket=…
+  New browser: open this sign-in link (works once, expires in 10 minutes): http://127.0.0.1:4310/#ticket=…
   Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...
 ```
 
@@ -70,15 +70,17 @@ Command Center is running at http://127.0.0.1:4310
   (Windows PowerShell). Then copy the link from the terminal yourself.
 - To stop MBA, press **Ctrl+C** in the terminal where it runs (on Windows you can also close the window).
 - `npm start` starts the same server but never opens a browser.
-- Once a browser is signed in, `http://127.0.0.1:4310` is enough, also after restarts.
+- Use the address the server prints (4310 unless that port was taken). Once a browser is signed in, that address is
+  enough, also after restarts on the same port. To sign in another browser, restart MBA and use the new link.
 - To sign out every browser, stop MBA and delete `session.json` in the data folder. MBA creates a new link the next time
   it starts.
 - Useful environment variables: `COMMAND_CENTER_PORT` (port), `COMMAND_CENTER_DATA` (data folder, default
   `~/.multi-brand-agents`, which is `%USERPROFILE%\.multi-brand-agents` on Windows), and `COMMAND_CENTER_CLAUDE_PATH`, `COMMAND_CENTER_CODEX_PATH`, `COMMAND_CENTER_AGY_PATH`
   (CLI locations).
 
-The sign-in link keeps other programs and other user accounts on your computer from using MBA, and with it your
-signed-in CLI accounts. Do not share the link.
+The sign-in link makes it harder for other programs on your computer to use MBA, and with it your signed-in CLI
+accounts: the session cookie is specific to the port, and every request also needs a token that only the signed-in MBA
+page holds. It does not protect against software running as your own user account. Do not share the link.
 
 ### Setup & sign-in panel
 
@@ -470,8 +472,9 @@ At **READY TO MERGE**, choose one of these:
 ## 9. Call MBA from another agent (MCP and CLI)
 
 Other agents can ask a running MBA for a settled plan. You then decide whether to implement it in that agent or in MBA.
-MBA must be running. The bridge talks only to `127.0.0.1` and authenticates with `<data dir>/session.json`, which only
-your user account can read.
+MBA must be running. The bridge talks only to `127.0.0.1`. It finds MBA's port in `<data dir>/server.json` (written by
+the running server, removed on shutdown; `COMMAND_CENTER_PORT` overrides it), checks that the listener really is that
+MBA instance, and only then authenticates with `<data dir>/session.json`. Only your user account can read both files.
 
 ### MCP server
 
@@ -561,8 +564,8 @@ providers, live repository access and implementation are off. Stored keys would 
 
 ### What stays local
 
-- MBA accepts connections on `127.0.0.1` only. Every request needs the sign-in cookie. Requests from other websites are blocked by
-  Host, Origin and CSRF checks.
+- MBA accepts connections on `127.0.0.1` only. Every request needs the sign-in cookie and the page's request token.
+  Requests from other websites are blocked by Host, Origin and CSRF checks.
 - Runs, plans, reviews, settings and artifacts are stored in your data folder (`~/.multi-brand-agents` by default, `%USERPROFILE%\.multi-brand-agents` on
   Windows).
   MBA itself sends no usage data anywhere.
@@ -570,6 +573,14 @@ providers, live repository access and implementation are off. Stored keys would 
   warning in the UI. For environment-variable keys, only the variable name is stored.
 - Implementation works in a private workspace copy. Your repository changes only when you choose Keep as branch, Merge,
   or Apply (or auto-delivery does it for you).
+
+### Security boundaries
+
+The sandboxes limit what agents can do; they are not full isolation. On macOS, the app jail denies reads of your home
+folder and `/Volumes` (except the folders a run needs), but other system paths stay readable. The confined implementer
+keeps general outbound network access (so its CLI can reach its vendor); only MBA's own port is blocked. Custom CLI
+agents run with your normal user permissions in an empty scratch folder, so confirm only commands you trust. On Windows,
+the Job Object controls process lifetime (child processes end with the run); it is not a security sandbox.
 
 ### What leaves your computer
 

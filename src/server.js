@@ -21,6 +21,7 @@ import { envKeyStatuses, buildPrerequisites } from './prerequisites.js';
 import { builtinEnvDefaults, missingEnvMessage, presetEnvDefaults, readEnvKey } from './env-keys.js';
 import { configureLauncher } from './win-launcher.js';
 import { openBrowser, wantsBrowser } from './open-browser.js';
+import { challengePattern, identityProof, removeInstanceFile, sessionCookieName, writeInstanceFile } from './instance.js';
 import {
   API_PRESETS,
   builtinProviders,
@@ -59,10 +60,12 @@ const assets = {
   '/run-preview.js': ['run-preview.js', 'application/javascript; charset=utf-8'],
   '/prereq-view.js': ['prereq-view.js', 'application/javascript; charset=utf-8'],
   '/settings.js': ['settings.js', 'application/javascript; charset=utf-8'],
+  '/session.js': ['session.js', 'application/javascript; charset=utf-8'],
   '/brand.svg': ['brand.svg', 'image/svg+xml'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
 };
 const baseRequest = 2 * 1024 * 1024;
+export const LAUNCH_TICKET_TTL_MS = 10 * 60 * 1000;
 const token = () => randomBytes(32).toString('base64url');
 
 function same(a, b) {
@@ -134,6 +137,8 @@ export async function startServer({
   fetchImpl = globalThis.fetch,
   platform = process.platform,
   env = process.env,
+  launchTicketTtlMs = LAUNCH_TICKET_TTL_MS,
+  now = Date.now,
 } = {}) {
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   // Windows job launcher (plan §3) is compiled into the data folder on first use.
@@ -185,17 +190,29 @@ export async function startServer({
   runner.claim();
   await runner.reconcile();
 
+  // Persistent browser/bridge secrets: the session cookie value and the CSRF token. Both survive restarts so a browser
+  // that is already signed in keeps working. The launch ticket is NOT stored: every start makes a fresh one that is
+  // single-use (consumed by a successful sign-in) and expires after LAUNCH_TICKET_TTL_MS.
   let sessionSecrets;
   const sessionPath = join(dataDir, 'session.json');
   try {
     const saved = JSON.parse(await readFile(sessionPath, 'utf8'));
-    if (saved?.launchTicket && saved?.session && saved?.csrf) sessionSecrets = saved;
+    if (typeof saved?.session === 'string' && saved.session && typeof saved?.csrf === 'string' && saved.csrf) {
+      sessionSecrets = { session: saved.session, csrf: saved.csrf };
+    }
   } catch {}
-  if (!sessionSecrets) {
-    sessionSecrets = { launchTicket: token(), session: token(), csrf: token() };
-    await writeFile(sessionPath, JSON.stringify(sessionSecrets), { mode: 0o600 }).catch(() => {});
-  }
-  const { launchTicket, session, csrf } = sessionSecrets;
+  if (!sessionSecrets) sessionSecrets = { session: token(), csrf: token() };
+  // Rewritten every start so an older file that still holds a launch ticket loses it.
+  await writeFile(sessionPath, JSON.stringify(sessionSecrets), { mode: 0o600 }).catch(() => {});
+  const { session, csrf } = sessionSecrets;
+  let launchTicket = token();
+  let launchTicketExpires = now() + launchTicketTtlMs;
+  // Per-start identity for the CLI/MCP bridge (src/instance.js).
+  const instanceId = token();
+  const instanceNonce = token();
+  // Short-lived, single-use tokens that let a signed-in tab open the event stream (EventSource cannot send headers).
+  const streamTokens = new Map(); // token -> expiry (ms)
+  const STREAM_TOKEN_TTL_MS = 60_000;
 
   async function settingsPayload() {
     const settings = settingsStore.get();
@@ -246,6 +263,10 @@ export async function startServer({
       }
       const agent = typeof input.customId === 'string' && current.customAgents.find(item => item.id === input.customId);
       if (!agent) throw new Error('Choose a built-in provider or a saved custom agent to test.');
+      // Testing runs the binary, so it needs the same confirmation as a run.
+      if (agent.confirmedCommandHash !== commandHash(agent)) {
+        return json(response, 200, { status: 'needs-confirmation', needsConfirmation: true, message: 'Review and confirm this exact command below before testing it. Testing runs the program.' });
+      }
       return json(response, 200, await probeCustom(agent));
     }
     if (method === 'POST' && path === '/api/settings/confirm') {
@@ -310,6 +331,10 @@ export async function startServer({
       const input = await readBody(request);
       const entry = settingsStore.get().apiProviders.find(item => item.id === input.apiProviderId);
       if (!entry) throw new Error('Unknown API provider.');
+      // Testing sends the API key to the host, so it needs the same confirmation as a run.
+      if (entry.confirmedHost !== hostOf(entry.baseUrl)) {
+        return json(response, 200, { ok: false, needsConfirmation: true, host: hostOf(entry.baseUrl), error: `Allow sending to ${hostOf(entry.baseUrl)} below before testing. Testing sends your API key there.` });
+      }
       let apiKey = null;
       if (entry.apiKeySource === 'env') {
         apiKey = readEnvKey(entry.apiKeyEnv, { env, platform });
@@ -331,6 +356,7 @@ export async function startServer({
   }
   let origin;
   let host;
+  let cookieName;
   const streams = new Map(); // response -> cleanup()
 
   const closeStream = stream => {
@@ -407,42 +433,44 @@ export async function startServer({
           return json(response, error.status ?? 400, { error: error.message });
         }
       }
+      // Unauthenticated identity check for the CLI/MCP bridge: proves this listener knows the per-start nonce from
+      // <dataDir>/server.json before the bridge sends any credential. Reveals nothing secret.
+      if (method === 'GET' && path === '/api/identity') {
+        const challenge = new URL(request.url, origin).searchParams.get('challenge');
+        if (!challenge || !challengePattern.test(challenge)) return json(response, 400, { error: 'Invalid challenge.' });
+        return json(response, 200, { app: 'multi-brand-agents', instanceId, proof: identityProof(instanceNonce, challenge) });
+      }
       const mutating = method !== 'GET' && method !== 'HEAD';
       if (mutating && request.headers.origin !== origin) {
         return json(response, 403, { error: 'Unexpected origin.' });
       }
       if (method === 'POST' && path === '/api/login') {
         const input = await readBody(request);
-        if (!same(input.ticket, launchTicket)) {
-          return json(response, 401, { error: 'Invalid launch link. Open the current launch URL printed in the terminal.' });
+        if (!launchTicket || now() > launchTicketExpires || !same(input.ticket, launchTicket)) {
+          return json(response, 401, { error: 'This sign-in link is used or expired. Restart MBA and open the new sign-in link it prints.' });
         }
-        response.setHeader('Set-Cookie', 'command_center=' + session + '; Path=/; HttpOnly; SameSite=Strict');
+        launchTicket = null; // single use
+        response.setHeader('Set-Cookie', cookieName + '=' + session + '; Path=/; HttpOnly; SameSite=Strict');
         return json(response, 200, { csrf });
       }
       const cookie = request.headers.cookie
         ?.split(';')
         .map(part => part.trim())
-        .find(part => part.startsWith('command_center='))
-        ?.slice('command_center='.length);
+        .find(part => part.startsWith(cookieName + '='))
+        ?.slice(cookieName.length + 1);
       if (!same(cookie, session)) {
         return json(response, 401, { error: 'Open the launch URL printed by the server.' });
       }
-      if (mutating && !same(request.headers['x-csrf-token'], csrf)) {
-        return json(response, 403, { error: 'Invalid request token.' });
-      }
-      if (method === 'GET' && path === '/api/session') return json(response, 200, { csrf });
-      if (method === 'GET' && path === '/api/platform') return json(response, 200, platformInfo());
-      if (method === 'GET' && path === '/api/prerequisites') {
-        return json(response, 200, await buildPrerequisites({ settings: settingsStore.get(), platform, env, providerRows: await registry.list() }));
-      }
-      if (method === 'GET' && path === '/api/providers') {
-        return json(response, 200, await registry.list());
-      }
-      if (path?.startsWith('/api/settings')) {
-        const handled = await handleSettings(method, path, request, response);
-        if (handled !== false) return;
-      }
+      // The event stream is the one route EventSource opens without custom headers: it takes a single-use stream token
+      // that a signed-in tab obtained through an authenticated POST.
       if (method === 'GET' && path === '/api/events') {
+        const streamToken = new URL(request.url, origin).searchParams.get('token');
+        const expires = typeof streamToken === 'string' ? streamTokens.get(streamToken) : undefined;
+        if (expires === undefined || now() > expires) {
+          if (streamToken) streamTokens.delete(streamToken);
+          return json(response, 403, { error: 'Invalid stream token.' });
+        }
+        streamTokens.delete(streamToken);
         if (streams.size >= 16) return json(response, 429, { error: 'Too many open tabs.' });
         response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
         const heartbeat = setInterval(() => {
@@ -455,6 +483,31 @@ export async function startServer({
         response.on('error', () => closeStream(response));
         sseWrite(response, 'retry: 1500\ndata: {}\n\n');
         return;
+      }
+      // Every other API request, reads included, needs the CSRF token as well as the cookie. The page keeps the token
+      // in origin-bound storage, so a cookie sent to some other 127.0.0.1 port is not enough to read data or get it.
+      if (!same(request.headers['x-csrf-token'], csrf)) {
+        return json(response, 403, { error: 'Invalid request token.' });
+      }
+      if (method === 'GET' && path === '/api/session') return json(response, 200, { ok: true });
+      if (method === 'POST' && path === '/api/events/token') {
+        const issued = token();
+        const at = now();
+        for (const [key, expires] of streamTokens) if (at > expires) streamTokens.delete(key);
+        if (streamTokens.size >= 64) return json(response, 429, { error: 'Too many pending stream tokens.' });
+        streamTokens.set(issued, at + STREAM_TOKEN_TTL_MS);
+        return json(response, 200, { token: issued });
+      }
+      if (method === 'GET' && path === '/api/platform') return json(response, 200, platformInfo());
+      if (method === 'GET' && path === '/api/prerequisites') {
+        return json(response, 200, await buildPrerequisites({ settings: settingsStore.get(), platform, env, providerRows: await registry.list() }));
+      }
+      if (method === 'GET' && path === '/api/providers') {
+        return json(response, 200, await registry.list());
+      }
+      if (path?.startsWith('/api/settings')) {
+        const handled = await handleSettings(method, path, request, response);
+        if (handled !== false) return;
       }
       if (method === 'GET' && path === '/api/runs') return json(response, 200, runner.list());
       if (method === 'POST' && (path === '/api/translate' || path === '/api/translate/preview')) {
@@ -660,8 +713,11 @@ export async function startServer({
   host = '127.0.0.1:' + server.address().port;
   listeningPort = server.address().port;
   origin = 'http://' + host;
+  cookieName = sessionCookieName(listeningPort);
   runner.approvals.baseUrl = origin;
-  const launchUrl = origin + '/#ticket=' + launchTicket;
+  const firstTicket = launchTicket;
+  const launchUrl = origin + '/#ticket=' + firstTicket;
+  await writeInstanceFile(dataDir, { origin, port: listeningPort, instanceId, nonce: instanceNonce }).catch(() => {});
 
   let closing = false;
   async function shutdown() {
@@ -681,10 +737,11 @@ export async function startServer({
       while (runner.active && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     }
     await stopped;
+    await removeInstanceFile(dataDir, instanceId);
     runner.close();
   }
 
-  return { server, runner, origin, host, launchTicket, launchUrl, shutdown };
+  return { server, runner, origin, host, launchTicket: firstTicket, launchUrl, cookieName, instanceId, shutdown };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
@@ -693,7 +750,7 @@ if (isMain) {
     const app = await startServer();
     console.log('Command Center is running at ' + app.origin);
     console.log('  Browser already signed in: just open or refresh ' + app.origin);
-    console.log('  First time in a new browser, open this one-time sign-in link: ' + app.launchUrl);
+    console.log('  New browser: open this sign-in link (works once, expires in 10 minutes): ' + app.launchUrl);
     if (wantsBrowser()) {
       console.log('  Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...');
       openBrowser(app.launchUrl);

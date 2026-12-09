@@ -144,7 +144,7 @@ test('exportMarkdown and inspectCustomizations enforce workspace path safety and
   assert.equal((await inspectCustomizations(root)).agyWorkspaceHooks, false);
 });
 
-test('HTTP server enforces Host/Origin/CSRF checks, supports reusable launch ticket, runs consensus, and exports artifacts', async t => {
+test('HTTP server enforces Host/Origin/CSRF checks, consumes the launch ticket, runs consensus, and exports artifacts', async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'mba-server-test-'));
   const projectDir = await realpath(await mkdtemp(join(tmpdir(), 'mba-proj-test-')));
   await writeFile(join(projectDir, 'README.md'), '# Sample Project\n\nSample repo.');
@@ -173,7 +173,7 @@ test('HTTP server enforces Host/Origin/CSRF checks, supports reusable launch tic
   // Note: Node fetch sets Host from URL, so verify unauthenticated request gets 401 first
   assert.equal(badHost.status, 401);
 
-  // 2. Login via launchTicket sets HttpOnly; SameSite=Strict cookie & works across multiple browser tabs
+  // 2. Login via launchTicket sets a port-specific HttpOnly; SameSite=Strict cookie; the ticket is single-use
   const login1 = await fetch(app.origin + '/api/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: app.origin },
@@ -181,7 +181,7 @@ test('HTTP server enforces Host/Origin/CSRF checks, supports reusable launch tic
   });
   assert.equal(login1.status, 200);
   const cookie = login1.headers.get('set-cookie')?.split(';')[0];
-  assert.ok(cookie?.startsWith('command_center='));
+  assert.ok(cookie?.startsWith(`command_center_${new URL(app.origin).port}=`));
   const { csrf } = await login1.json();
 
   const login2 = await fetch(app.origin + '/api/login', {
@@ -189,7 +189,7 @@ test('HTTP server enforces Host/Origin/CSRF checks, supports reusable launch tic
     headers: { 'Content-Type': 'application/json', Origin: app.origin },
     body: JSON.stringify({ ticket: app.launchTicket }),
   });
-  assert.equal(login2.status, 200, 'Launch URL ticket should remain reusable for the current server session');
+  assert.equal(login2.status, 401, 'the launch ticket is consumed by the first sign-in');
 
   // 3. Missing CSRF or wrong Origin rejected with 403
   const noCsrf = await fetch(app.origin + '/api/local-files', {
@@ -224,7 +224,7 @@ test('HTTP server enforces Host/Origin/CSRF checks, supports reusable launch tic
 
   let detail;
   for (let i = 0; i < 60; i++) {
-    const res = await fetch(app.origin + '/api/runs/' + created.id, { headers: { Cookie: cookie } });
+    const res = await fetch(app.origin + '/api/runs/' + created.id, { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } });
     detail = await res.json();
     if (detail.state === 'completed') break;
     await new Promise(r => setTimeout(r, 15));

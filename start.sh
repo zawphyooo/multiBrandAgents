@@ -1,6 +1,6 @@
 #!/bin/sh
 # Start MultiBrand Agents on macOS (or any POSIX shell). Usage: ./start.sh   (double-click works if renamed to start.command)
-# Opens the one-time sign-in link in your default browser; set MBA_NO_BROWSER=1 to skip that.
+# Opens the single-use sign-in link in your default browser; set MBA_NO_BROWSER=1 to skip that.
 set -eu
 cd "$(dirname "$0")"
 if ! command -v node >/dev/null 2>&1; then

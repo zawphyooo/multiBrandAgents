@@ -7,3 +7,12 @@ node_modules/
 
 # Video guide working files (kept locally by the video session)
 docs/video/
+
+# Secrets and local MBA runtime data (never commit)
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+session.json
+server.json
+secrets.json

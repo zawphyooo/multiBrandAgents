@@ -1,6 +1,7 @@
 // DOM builders for implement runs: start form, action card (snapshot, holds, review paste, delivery), gate panel,
 // diff viewer and the round timeline. Model-, repo- and log-produced text is only ever set with textContent.
 // ctx: { api(path, data), t, tn, stateLabel, refresh(), copyText(button, text), show(id), drafts: Map, providerName(id) }
+import { authFetch, openAuthed } from './session.js';
 import { decisionKeys, estimateImplement, fileGroup, gateBadge, holdKeys, LARGE_FILE_LINES, latestOf, parseUnifiedDiff, passKeys, unsettledKeys, warningKeys } from './impl-model.js';
 
 function el(tag, text, className) {
@@ -58,6 +59,15 @@ async function act(ctx, run, action, payload) {
 }
 
 const blobUrl = (run, ref, download = false) => `/api/runs/${run.id}/blobs/${ref.hash}${download ? '?download=1' : ''}`;
+// Blob reads need the CSRF header, so a click fetches the file and opens it through an object URL.
+function authedLink(link, url, download) {
+  link.href = url;
+  link.onclick = event => {
+    event.preventDefault();
+    void openAuthed(url, { download }).catch(() => {});
+  };
+  return link;
+}
 
 // ---- summaries ----------------------------------------------------------------------------------------------------
 
@@ -106,11 +116,7 @@ function buildSetupSteps(setup, run, ctx) {
     row.append(el('strong', step.name), el('span', ctx.stateLabel(step.state === 'passed' ? 'completed' : step.state), 'pill'));
     if (step.durationMs !== undefined) row.append(el('span', `${Math.round(step.durationMs / 100) / 10}s`, 'help'));
     if (step.log?.hash) {
-      const link = el('a', ctx.t('impl.fullLog'));
-      link.href = blobUrl(run, step.log);
-      link.target = '_blank';
-      link.rel = 'noopener';
-      row.append(link);
+      row.append(authedLink(el('a', ctx.t('impl.fullLog')), blobUrl(run, step.log)));
     }
     wrap.append(row);
     if (step.tail && step.state !== 'passed') wrap.append(pre(step.tail));
@@ -136,11 +142,7 @@ export function buildGateResults(gate, run, ctx) {
       row.append(el('span', ctx.t('impl.gate.attempt', { n: result.attempts.length, exit: last.exitCode ?? '—', ms: last.durationMs ?? 0 }), 'help'));
       if (last.failure) row.append(el('span', ctx.t(last.failure === 'modified-tracked' ? 'impl.fail.modifiedTracked' : 'impl.fail.artifactOverlap'), 'pill pill-warn'));
       if (last.log?.hash) {
-        const link = el('a', ctx.t('impl.fullLog'));
-        link.href = blobUrl(run, last.log);
-        link.target = '_blank';
-        link.rel = 'noopener';
-        row.append(link);
+        row.append(authedLink(el('a', ctx.t('impl.fullLog')), blobUrl(run, last.log)));
       }
     }
     wrap.append(row);
@@ -276,9 +278,7 @@ export function buildActionCard(run, ctx) {
 
 function patchLink(run, diff, ctx) {
   const a = el('a', ctx.t('impl.delivery.patch'), 'button-link');
-  a.href = blobUrl(run, diff.exportPatch, true);
-  a.download = `${impl8(run)}.patch`;
-  return a;
+  return authedLink(a, blobUrl(run, diff.exportPatch, true), `${impl8(run)}.patch`);
 }
 
 const impl8 = run => `mba-${String(run.id).slice(0, 8)}`;
@@ -770,7 +770,7 @@ export function buildDiffViewer(run, ctx) {
     body.replaceChildren(el('p', ctx.t('impl.diff.loading'), 'help'));
     let text;
     try {
-      const response = await fetch(blobUrl(run, ref), { signal: activeFetch.signal });
+      const response = await authFetch(blobUrl(run, ref), { signal: activeFetch.signal });
       if (!response.ok) throw new Error(String(response.status));
       text = await response.text();
     } catch (error) {

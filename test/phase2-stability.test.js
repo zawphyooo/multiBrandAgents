@@ -37,7 +37,10 @@ test('A4: server shutdown with open SSE client and active run completes cleanly 
 
     // Open SSE stream
     const sseAbort = new AbortController();
-    const sseRes = await fetch(app.origin + '/api/events', {
+    const { token: streamToken } = await (await fetch(app.origin + '/api/events/token', {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: app.origin, cookie, 'x-csrf-token': csrf }, body: '{}',
+    })).json();
+    const sseRes = await fetch(app.origin + '/api/events?token=' + streamToken, {
       headers: { cookie },
       signal: sseAbort.signal,
     });

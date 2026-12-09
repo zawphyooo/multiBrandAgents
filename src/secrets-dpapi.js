@@ -1,6 +1,6 @@
-// Windows secret store (plans/native-windows-support-plan.md §2): DPAPI, CurrentUser scope, through
-// `powershell.exe -NoProfile -NonInteractive` and [System.Security.Cryptography.ProtectedData]. Deviation from the
-// plan (owner decision): no native module; PowerShell ships with every supported Windows. Secret bytes travel on
+// Windows secret store: DPAPI, CurrentUser scope, through
+// `powershell.exe -NoProfile -NonInteractive` and [System.Security.Cryptography.ProtectedData]. By design there is
+// no native module; PowerShell ships with every supported Windows. Secret bytes travel on
 // stdin and stdout only, never in argv. Ciphertext lives under %LOCALAPPDATA%\MBA, whose ACL is reset to the current
 // user only with icacls. There is no plaintext fallback: when DPAPI or the ACL is unavailable every secret operation
 // fails closed with a reason. An existing plaintext secrets.json is imported, read back, and only then deleted.

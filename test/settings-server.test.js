@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -149,15 +150,15 @@ test('API provider: test-connection, host confirmation, then a consensus run ove
     apiProviders: [{ id: 'gw', name: 'My Gateway', preset: 'custom-openai', baseUrl: 'https://gw.example.com/v1', apiKey: { ref }, defaultModel: 'model-a' }],
   });
 
-  const tested = await (await call('POST', '/api/settings/test-api', { apiProviderId: 'gw' })).json();
-  assert.deepEqual(tested, { ok: true, models: ['model-a', 'model-b'] });
-  assert.equal(requests[0].init.method, 'GET');
-  assert.equal(requests[0].init.headers.Authorization, `Bearer ${KEY}`);
-  assert.deepEqual((await get('/api/settings')).settings.apiProviders[0].models, ['model-a', 'model-b']);
+  // Testing before the host is confirmed sends nothing anywhere.
+  const early = await (await call('POST', '/api/settings/test-api', { apiProviderId: 'gw' })).json();
+  assert.equal(early.ok, false);
+  assert.equal(early.needsConfirmation, true);
+  assert.equal(early.host, 'gw.example.com');
+  assert.equal(requests.length, 0, 'the key is not sent to an unconfirmed host');
   const listed = (await get('/api/providers')).find(p => p.provider === 'api:gw');
   assert.equal(listed.unverified, true, 'custom presets carry the Unverified badge');
   assert.equal(listed.confirmed, false);
-  assert.deepEqual(listed.models.map(m => m.id), ['model-a', 'model-b']);
 
   const runBody = {
     mode: 'consensus', prompt: 'Plan a thing', maxRounds: 1,
@@ -172,6 +173,12 @@ test('API provider: test-connection, host confirmation, then a consensus run ove
   assert.equal((await call('POST', '/api/settings/confirm', { kind: 'api', id: 'gw', host: 'other.example.com' })).status, 400);
   assert.equal((await call('POST', '/api/settings/confirm', { kind: 'api', id: 'gw', host: 'gw.example.com' })).status, 200);
   assert.equal((await get('/api/providers')).find(p => p.provider === 'api:gw').confirmed, true);
+  const tested = await (await call('POST', '/api/settings/test-api', { apiProviderId: 'gw' })).json();
+  assert.deepEqual(tested, { ok: true, models: ['model-a', 'model-b'] });
+  assert.equal(requests[0].init.method, 'GET');
+  assert.equal(requests[0].init.headers.Authorization, `Bearer ${KEY}`);
+  assert.deepEqual((await get('/api/settings')).settings.apiProviders[0].models, ['model-a', 'model-b']);
+  assert.deepEqual((await get('/api/providers')).find(p => p.provider === 'api:gw').models.map(m => m.id), ['model-a', 'model-b']);
 
   const created = await call('POST', '/api/runs', runBody);
   assert.equal(created.status, 201);
@@ -262,8 +269,20 @@ test('test-cli probes a custom agent version and rejects unknown targets', async
   await call('PUT', '/api/settings', {
     customAgents: [{ id: 'v', name: 'V', executable: process.execPath, versionArgs: ['-e', 'console.log("agent 9.9.9")'], args: [fixture] }],
   });
+  const marker = join(await mkdtemp(join(tmpdir(), 'mba-testcli-')), 'ran');
+  await call('PUT', '/api/settings', {
+    customAgents: [{ id: 'v', name: 'V', executable: process.execPath, versionArgs: ['-e', `require("fs").writeFileSync(${JSON.stringify(marker)}, "x"); console.log("agent 9.9.9")`], args: [fixture] }],
+  });
+  // An unconfirmed command is not executed by the test button.
+  const early = await (await call('POST', '/api/settings/test-cli', { customId: 'v' })).json();
+  assert.equal(early.status, 'needs-confirmation');
+  assert.equal(early.needsConfirmation, true);
+  assert.equal(existsSync(marker), false, 'the unconfirmed binary did not run');
+  const { derived } = await (await call('GET', '/api/settings')).json();
+  assert.equal((await call('POST', '/api/settings/confirm', { kind: 'custom', id: 'v', hash: derived.customAgents.v.commandHash })).status, 200);
   const ok = await (await call('POST', '/api/settings/test-cli', { customId: 'v' })).json();
   assert.equal(ok.status, 'ready');
+  assert.equal(existsSync(marker), true);
   assert.equal(ok.version, 'agent 9.9.9');
   assert.equal((await call('POST', '/api/settings/test-cli', { customId: 'nope' })).status, 400);
   assert.equal((await call('POST', '/api/settings/test-cli', { provider: 'gemini' })).status, 400);

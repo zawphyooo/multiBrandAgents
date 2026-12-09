@@ -16,6 +16,7 @@ import { discover, probeBuiltin, probeCustom } from '../src/providers.js';
 import { startServer } from '../src/server.js';
 import { createSecretStore } from '../src/secrets.js';
 import { createSettingsStore } from '../src/settings.js';
+import { identityProof } from '../src/instance.js';
 
 const ids = CAPABILITIES.map(c => c.id);
 
@@ -32,7 +33,8 @@ test('native Windows: UI, manual planning and API planning are on; the rest is u
   assert.deepEqual(on, ['ui', 'manual-planning', 'api-planning']);
   for (const cap of matrix.capabilities.filter(c => !c.allowed)) {
     assert.equal(cap.code, DENIAL_CODE, cap.id);
-    assert.match(cap.reason, /plan §[234]/, cap.id);
+    assert.match(cap.reason, /Windows/, cap.id);
+    assert.doesNotMatch(cap.reason, /plan §|plans\//, cap.id);
     assert.ok(cap.unlockedBy, cap.id);
   }
   assert.match(checkCapability('cli-planning', { platform: 'win32' }).reason, /Job Object/);
@@ -227,11 +229,15 @@ test('bridge: denials keep the code and reason; the roster and mba_agents name t
 
   const dataDir = mkdtempSync(join(tmpdir(), 'mba-cap-'));
   writeFileSync(join(dataDir, 'session.json'), JSON.stringify({ session: 's', csrf: 'c' }));
+  writeFileSync(join(dataDir, 'server.json'), JSON.stringify({ port: 1, instanceId: 'i', nonce: 'n' }));
   const rows = [
     { provider: 'claude', name: 'Claude', status: DENIAL_CODE, code: DENIAL_CODE, reason },
     { provider: 'manual', name: 'Paste Markdown', status: 'ready' },
   ];
   const fetchImpl = async (url, init) => {
+    if (url.includes('/api/identity?challenge=')) {
+      return new Response(JSON.stringify({ instanceId: 'i', proof: identityProof('n', new URL(url).searchParams.get('challenge')) }), { status: 200 });
+    }
     if (url.endsWith('/api/providers')) return new Response(JSON.stringify(rows), { status: 200 });
     if (url.endsWith('/api/platform')) return new Response(JSON.stringify(capabilityMatrix({ platform: 'win32' })), { status: 200 });
     if (url.endsWith('/api/runs') && init.method === 'POST') {

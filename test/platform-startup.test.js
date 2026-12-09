@@ -47,7 +47,8 @@ test('localhost startup, sign-in and provider availability in a data path with s
   });
   assert.equal(login.status, 200);
   const cookie = login.headers.get('set-cookie').split(';')[0];
-  const response = await fetch(url, { headers: { Cookie: cookie } });
+  const { csrf } = await login.json();
+  const response = await fetch(url, { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } });
   assert.equal(response.status, 200);
   const providers = await response.json();
   assert.equal(providers.find(p => p.provider === 'manual')?.status, 'ready');
@@ -65,11 +66,11 @@ test('localhost startup, sign-in and provider availability in a data path with s
       assert.equal(row.launch?.ok, true, `${provider}: node.exe resolves to a direct .exe launch`);
     }
   }
-  const matrix = await (await fetch(app.origin + '/api/platform', { headers: { Cookie: cookie } })).json();
+  const matrix = await (await fetch(app.origin + '/api/platform', { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } })).json();
   assert.deepEqual(matrix, capabilityMatrix());
   if (process.platform === 'win32') {
     assert.deepEqual(matrix.capabilities.filter(c => c.allowed).map(c => c.id), ['ui', 'manual-planning']);
-    const settings = await (await fetch(app.origin + '/api/settings', { headers: { Cookie: cookie } })).json();
+    const settings = await (await fetch(app.origin + '/api/settings', { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } })).json();
     assert.equal(settings.secretStore.backend, 'dpapi');
     assert.equal(settings.secretStore.unavailable, false, settings.secretStore.message);
   }

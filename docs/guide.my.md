@@ -59,14 +59,14 @@ Launcher သည် အောက်ပါအတိုင်း လုပ်ဆေ
 1. Node.js version 24 နှင့်အထက် ဟုတ်မဟုတ် စစ်သည်။ မရှိလျှင် (သို့) version နိမ့်လျှင် download link ကိုပြ၍ ရပ်သည်။
 2. git ရှိမရှိ စစ်သည်။ မရှိလျှင် မှတ်ချက်တစ်ကြောင်း ပြပြီး ဆက်လုပ်သည်။
 3. Server ကို `127.0.0.1` ပေါ်တွင် စတင်သည် (port 4310၊ အသုံးပြုနေပါက လွတ်နေသော port တစ်ခု)။
-4. တစ်ကြိမ်သုံး sign-in link ကို default browser တွင် ဖွင့်ပေးသည်။
+4. Sign-in link ကို default browser တွင် ဖွင့်ပေးသည်။ ထို link ကို တစ်ကြိမ်သာ သုံးနိုင်ပြီး ၁၀ မိနစ်အကြာတွင် သက်တမ်းကုန်သည်။
 
 Terminal တွင် အောက်ပါကဲ့သို့ မြင်ရမည်။
 
 ```text
 Command Center is running at http://127.0.0.1:4310
   Browser already signed in: just open or refresh http://127.0.0.1:4310
-  First time in a new browser, open this one-time sign-in link: http://127.0.0.1:4310/#ticket=…
+  New browser: open this sign-in link (works once, expires in 10 minutes): http://127.0.0.1:4310/#ticket=…
   Opening the sign-in link in your default browser (set MBA_NO_BROWSER=1 to skip)...
 ```
 
@@ -75,15 +75,18 @@ Command Center is running at http://127.0.0.1:4310
   (Windows PowerShell)။ ထို့နောက် terminal ထဲမှ link ကို ကိုယ်တိုင် copy ယူပါ။
 - MBA ကို ရပ်ရန် ၎င်း run နေသော terminal တွင် **Ctrl+C** ကို နှိပ်ပါ (Windows တွင် window ကို ပိတ်လည်း ရသည်)။
 - `npm start` သည် ထို server ကိုပင် စတင်သော်လည်း browser ကို ဘယ်တော့မှ မဖွင့်ပါ။
-- Browser တစ်ခုတွင် sign in ပြီးသွားလျှင် နောက်ပိုင်း (restart ပြီးနောက်လည်း) `http://127.0.0.1:4310` ကို ဖွင့်ရုံသာ လိုသည်။
+- Server ပြသော address ကို သုံးပါ (port 4310 ကို အခြားတစ်ခုက သုံးနေမှသာ ပြောင်းသည်)။ Browser တစ်ခုတွင် sign in ပြီးသွားလျှင်
+  နောက်ပိုင်း (port တူ restart ပြီးနောက်လည်း) ထို address ကို ဖွင့်ရုံသာ လိုသည်။ အခြား browser တွင် sign in လုပ်ရန် MBA ကို restart လုပ်ပြီး link အသစ်ကို သုံးပါ။
 - Browser အားလုံးကို sign out လုပ်လိုလျှင် MBA ကို ရပ်ပြီး data folder ထဲရှိ `session.json` ကို ဖျက်ပါ။ နောက်တစ်ကြိမ်
   စတင်ချိန်တွင် link အသစ် ထွက်လာမည်။
 - အသုံးဝင်သော environment variable များ: `COMMAND_CENTER_PORT` (port)၊ `COMMAND_CENTER_DATA` (data folder၊ မူလ
   `~/.multi-brand-agents`၊ Windows တွင် `%USERPROFILE%\.multi-brand-agents`)၊ `COMMAND_CENTER_CLAUDE_PATH`၊
   `COMMAND_CENTER_CODEX_PATH`၊ `COMMAND_CENTER_AGY_PATH` (CLI တည်နေရာ)။
 
-Sign-in link သည် သင့်ကွန်ပျူတာပေါ်ရှိ အခြား program များနှင့် အခြား user account များ MBA ကို (ထို့ကြောင့် sign in
-ပြီးသား CLI account များကို) မသုံးနိုင်အောင် ကာကွယ်ပေးသည်။ ထို link ကို အခြားသူကို မပေးပါနှင့်။
+Sign-in link သည် သင့်ကွန်ပျူတာပေါ်ရှိ အခြား program များ MBA ကို (ထို့ကြောင့် sign in ပြီးသား CLI account များကို)
+သုံးရန် ခက်ခဲစေသည်- session cookie သည် port အလိုက် သီးခြားဖြစ်ပြီး request တိုင်းတွင် sign in ပြီးသား MBA စာမျက်နှာသာ
+ကိုင်ထားသော token လည်း လိုသည်။ သင့်ကိုယ်ပိုင် user account ဖြင့် run နေသော software များကိုမူ မကာကွယ်ပါ။ ထို link ကို
+အခြားသူကို မပေးပါနှင့်။
 
 ### Setup & sign-in panel
 
@@ -484,8 +487,10 @@ Implementation run သည် workspace → implement → checks (gate) → diff 
 ## 9. အခြား agent မှ MBA ကို ခေါ်သုံးခြင်း (MCP နှင့် CLI)
 
 အခြား agent များက run နေသော MBA ထံ settled plan တစ်ခု တောင်းနိုင်သည်။ ထို့နောက် ထို agent ထဲတွင် (သို့) MBA ထဲတွင်
-အကောင်အထည်ဖော်မည်ကို သင် ဆုံးဖြတ်သည်။ MBA run နေရမည်။ Bridge သည် `127.0.0.1` နှင့်သာ ဆက်သွယ်ပြီး သင့် user account
-တစ်ခုတည်းသာ ဖတ်နိုင်သော `<data dir>/session.json` ဖြင့် authenticate လုပ်သည်။
+အကောင်အထည်ဖော်မည်ကို သင် ဆုံးဖြတ်သည်။ MBA run နေရမည်။ Bridge သည် `127.0.0.1` နှင့်သာ ဆက်သွယ်သည်။ MBA ၏ port ကို `<data dir>/server.json` (run နေသော
+server က ရေးပြီး ပိတ်သည့်အခါ ဖျက်သည်၊ `COMMAND_CENTER_PORT` ဖြင့် ပြောင်းနိုင်သည်) မှ ရှာပြီး ထို port ပေါ်ရှိ server သည်
+ထို MBA အမှန်ဖြစ်ကြောင်း စစ်ပြီးမှသာ `<data dir>/session.json` ဖြင့် authenticate လုပ်သည်။ ဖိုင်နှစ်ခုလုံးကို သင့် user
+account တစ်ခုတည်းသာ ဖတ်နိုင်သည်။
 
 ### MCP server
 
@@ -581,7 +586,7 @@ CLI များ၊ API provider များ၊ live repository access နှ�
 
 ### Local တွင်သာ ကျန်သည်များ
 
-- MBA သည် `127.0.0.1` ပေါ်တွင်သာ ချိတ်ဆက်မှု လက်ခံသည်။ Request တိုင်းတွင် sign-in cookie လိုသည်။ အခြား website များမှ
+- MBA သည် `127.0.0.1` ပေါ်တွင်သာ ချိတ်ဆက်မှု လက်ခံသည်။ Request တိုင်းတွင် sign-in cookie နှင့် စာမျက်နှာ၏ request token လိုသည်။ အခြား website များမှ
   request များကို Host၊ Origin နှင့် CSRF စစ်ဆေးမှုများဖြင့် ပိတ်ဆို့သည်။
 - Run များ၊ plan များ၊ review များ၊ settings နှင့် artifact များကို သင့် data folder (မူလ `~/.multi-brand-agents`၊ Windows တွင်
   `%USERPROFILE%\.multi-brand-agents`) တွင် သိမ်းသည်။ MBA ကိုယ်တိုင်က အသုံးပြုမှုဒေတာများကို မည်သည့်နေရာသို့မျှ မပို့ပါ။
@@ -589,6 +594,15 @@ CLI များ၊ API provider များ၊ live repository access နှ�
   (mode 0600) တွင် ထားသည်။ Environment variable key များအတွက် variable အမည်ကိုသာ သိမ်းသည်။
 - Implementation သည် သီးသန့် workspace မိတ္တူထဲတွင် အလုပ်လုပ်သည်။ Keep as branch၊ Merge (သို့) Apply ကို သင်ရွေးမှ
   (သို့) auto-delivery က လုပ်မှသာ သင့် repository ပြောင်းလဲသည်။
+
+### လုံခြုံရေး နယ်နိမိတ်များ
+
+Sandbox များသည် agent များ လုပ်နိုင်သည်ကို ကန့်သတ်သော်လည်း အပြည့်အဝ သီးခြားခွဲထားခြင်း မဟုတ်ပါ။ macOS တွင် app jail သည်
+home folder နှင့် `/Volumes` ကို ဖတ်ခွင့် ပိတ်ထားသည် (run တစ်ခု လိုအပ်သော folder များမှအပ)၊ သို့သော် အခြား system path
+များကို ဖတ်နိုင်သေးသည်။ Confined implementer တွင် ယေဘုယျ outbound network ခွင့်ပြုထားသည် (CLI က ၎င်း၏ vendor ကို
+ဆက်သွယ်နိုင်ရန်)၊ MBA ၏ port ကိုသာ ပိတ်ထားသည်။ Custom CLI agent များသည် အလွတ် scratch folder ထဲတွင် သင့်ပုံမှန် user
+ခွင့်ပြုချက်ဖြင့် run သဖြင့် ယုံကြည်ရသော command များကိုသာ အတည်ပြုပါ။ Windows တွင် Job Object သည် process သက်တမ်းကို
+ထိန်းချုပ်သည် (run ပြီးလျှင် child process များ ရပ်သည်)၊ လုံခြုံရေး sandbox မဟုတ်ပါ။
 
 ### သင့်ကွန်ပျူတာမှ ထွက်သွားသည်များ
 

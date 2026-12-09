@@ -35,7 +35,7 @@ export const runLimitSpecs = {
   // Soft target only: shapes prompt wording and warnings, never blocks a run.
   planTargetKiB: { min: 8, max: 512, default: 48, label: 'Plan target (KiB)' },
 };
-// Implement-run limits (plan §18). A separate export: not part of runLimitSpecs, so Settings → Limits is untouched.
+// Implement-run limits. A separate export: not part of runLimitSpecs, so Settings → Limits is untouched.
 export const implLimitSpecs = {
   implRoundsCeiling: { min: 1, max: 10, default: 4, label: 'Implement rounds ceiling' },
   implMaxRounds: { min: 1, max: 10, default: 3, label: 'Implement rounds' },
@@ -550,7 +550,7 @@ export function validateRunOverrides(input, limits = defaultLimits()) {
     if (typeof input.toolRestrictions !== 'boolean') fail('Tool restrictions must be true or false.');
     out.toolRestrictions = input.toolRestrictions;
   }
-  // Gated experiments (both off unless a run asks for them; see plans/context-window-plan.md Phases 4 and 5).
+  // Gated experiments (off unless a run asks for them): reviewer change package, repository digest, resumed reviewers.
   for (const [key, label] of [['changePackage', 'Reviewer change package'], ['digest', 'Repository digest'], ['resumeReviewers', 'Resume reviewer sessions']]) {
     if (input[key] === undefined || input[key] === null) continue;
     if (typeof input[key] !== 'boolean') fail(`${label} must be true or false.`);
@@ -573,7 +573,7 @@ async function atomicWrite(file, content) {
 
 export { atomicWrite };
 
-// Downgrade safety (§18): the implementation block is omitted while it equals its defaults; the first write that
+// Downgrade safety: the implementation block is omitted while it equals its defaults; the first write that
 // includes it makes a one-time copy settings.json.pre-implementation (mode 0600).
 function serializeSettings(settings, secrets) {
   const { implementation, ...rest } = settings;

@@ -1,4 +1,4 @@
-// Opens the one-time sign-in link in the default browser when the launchers ask for it (MBA_OPEN_BROWSER=1, set by
+// Opens the single-use sign-in link in the default browser when the launchers ask for it (MBA_OPEN_BROWSER=1, set by
 // start.sh / start.cmd unless MBA_NO_BROWSER=1). `npm start` never opens a browser. The link is passed straight to
 // the OS opener and is never written to a file.
 import { spawn } from 'node:child_process';

@@ -10,24 +10,29 @@ A localhost AI agent command center for **Claude Code**, **Codex**, and **Antigr
 
 ## Quick Start
 
-Requires Node.js 24+ (no `npm install` needed: MBA has no dependencies).
+Requires Node.js 24+ (no `npm install` needed: MBA has no dependencies). You do not need any agent CLI or API key to try it: manual planning (pasting Markdown between steps) works without a provider.
+
+1. Get the code: `git clone` this repository, or download it as a ZIP from GitHub and unzip it.
+2. In that folder, start the server:
 
 ```sh
 ./start.sh        # macOS / Linux; on Windows double-click start.cmd
 # or: npm start   (same server, never opens a browser)
 ```
 
-The first time in a browser, open the one-time sign-in link printed in your terminal (`http://127.0.0.1:4310/#ticket=...`). After that, `http://127.0.0.1:4310` is enough, also after restarts.
+3. Use the address the server prints. It is usually `http://127.0.0.1:4310`, but MBA picks a free port when 4310 is taken, so always go by the printed one.
 
-The sign-in step keeps other programs on your computer (scripts, other apps, other user accounts) from using the app, and with it your logged-in Claude/Codex/Antigravity accounts and your plans. Cross-site requests from web pages are blocked separately by Host/Origin/CSRF checks. To sign out every browser, stop the server and delete `~/.multi-brand-agents/session.json`.
+**Signing in.** Each start prints a fresh sign-in link (`http://127.0.0.1:<port>/#ticket=...`). The link works once and expires after 10 minutes; the launchers open it in your default browser for you. After that the browser stays signed in, also after restarts on the same port: just open or refresh `http://127.0.0.1:<port>`. To sign in another browser, restart MBA and use the new link it prints.
 
-**Launchers:** `./start.sh` (macOS) or double-click `start.cmd` (Windows) check for Node.js 24+, warn if git is missing (only implementation runs and the git history panel need it), start the server, and open the one-time sign-in link in your default browser. Set `MBA_NO_BROWSER=1` to skip the browser. The launchers pass `MBA_OPEN_BROWSER=1` to the server, which hands the link straight to `open` / `start` / `xdg-open` and never writes it to a file. On Windows, manual planning and the Claude Code CLI (scratch mode, inside a Job Object) work; Codex, Antigravity and custom agent CLIs stay off until each passes the Windows containment gate, and API providers work with a DPAPI-stored key or an environment variable (for example `ANTHROPIC_API_KEY` set with `scripts\set-api-key.cmd`). Settings → Platform shows the capability matrix with the reason for each feature that is off.
+The sign-in step makes it harder for other programs on your computer to use the app, and with it your logged-in Claude/Codex/Antigravity accounts and your plans. The session cookie is specific to the port, and every API request also needs a token that only the signed-in MBA page holds, so the cookie alone is not enough. Cross-site requests from web pages are blocked separately by Host/Origin/CSRF checks. MBA does not protect against other software running as your own user account, which can read your data folder. To sign out every browser, stop the server and delete `~/.multi-brand-agents/session.json`.
+
+**Launchers:** `./start.sh` (macOS) or double-click `start.cmd` (Windows) check for Node.js 24+, warn if git is missing (only implementation runs and the git history panel need it), start the server, and open the single-use sign-in link in your default browser. Set `MBA_NO_BROWSER=1` to skip the browser. The launchers pass `MBA_OPEN_BROWSER=1` to the server, which hands the link straight to `open` / `start` / `xdg-open` and never writes it to a file. On Windows, manual planning and the Claude Code CLI (scratch mode, inside a Job Object) work; Codex, Antigravity and custom agent CLIs stay off until each passes the Windows containment gate, and API providers work with a DPAPI-stored key or an environment variable (for example `ANTHROPIC_API_KEY` set with `scripts\set-api-key.cmd`). Settings → Platform shows the capability matrix with the reason for each feature that is off.
 
 ## Platform support
 
-macOS is the fully verified platform. On native Windows (10 22H2+ / 11, x64, Node 24): the UI, manual planning, API providers and the Claude Code CLI work (Claude runs inside a Windows Job Object); Codex, Antigravity and custom CLIs, live repository access, implementation, checks and delivery stay off until each passes its Windows check. Linux and WSL run the UI and manual planning only. See **⚙ Settings → Platform** and the guide's *Known limitations* section.
+macOS is the fully verified platform. Native Windows support is verified on Windows 11 (x64, Node 24); Windows 10 22H2 is expected to work but is untested. On native Windows: the UI, manual planning, API providers and the Claude Code CLI work (Claude runs inside a Windows Job Object); Codex, Antigravity and custom CLIs, live repository access, implementation, checks and delivery stay off until each passes its Windows check. Linux and WSL run the UI and manual planning only. See **⚙ Settings → Platform** and the guide's *Known limitations* section.
 
-The startup and sign-in smoke test passed on a native Windows homeserver with Node 24.14.1. This test uses a temporary data directory and exercises provider discovery without running a model.
+The startup and sign-in smoke test passed on a Windows 11 test machine with Node 24.14.1. This test uses a temporary data directory and exercises provider discovery without running a model.
 
 The macOS CI job runs the full suite on Node 24. The Windows CI job runs the same smoke test on a random loopback port. To run that check on a Windows machine with Node 24 installed, open PowerShell in the repository and run:
 
@@ -68,7 +73,7 @@ Run data and content-addressed Markdown artifacts are stored locally under `~/.m
 
 ## Call MBA from another AI agent (MCP server and CLI)
 
-Any agent that speaks MCP (Claude Code, Codex, Antigravity, …) can ask a running MBA for a settled plan, then the user decides whether to implement it in that agent or in MBA. MBA must be running (`npm start`); the bridge talks only to `127.0.0.1` and authenticates with the session secrets in `<data dir>/session.json` (same user, mode 0600).
+Any agent that speaks MCP (Claude Code, Codex, Antigravity, …) can ask a running MBA for a settled plan, then the user decides whether to implement it in that agent or in MBA. MBA must be running (`npm start`). The bridge talks only to `127.0.0.1`. It finds the port in `<data dir>/server.json`, which the running server writes (mode 0600) and removes on shutdown; `COMMAND_CENTER_PORT` overrides the port. Before sending any credential it checks that the listener answers a challenge with the per-start secret from that file, so it never hands the session secrets from `<data dir>/session.json` (same user, mode 0600) to some other local service.
 
 Register the MCP server (stdio, no dependencies):
 
@@ -101,7 +106,7 @@ Open **⚙ Settings** in the header. Settings live in `<data dir>/settings.json`
 
 - **Built-in agents**: enable/disable, CLI path (overrides the `COMMAND_CENTER_<P>_PATH` env var), default model/effort, timeout (1-60 min), whether live read-only repo access is allowed, and auth mode. `login` keeps the minimal environment; `apiKey` passes the stored key only to that CLI's process (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`, plus `*_BASE_URL` when set; the Codex base URL is best-effort). `agy` is login-only.
 - **Custom CLI agents (Unverified)**: an absolute executable plus `args`. `{model}` and `{effort}` must each be a whole argument; when the value is empty that argument and the one before it (the flag) are dropped. Input is `stdin-text` or `stdin-json` (`{"prompt": "..."}`); output is `stdout-text` or `jsonl` with `finalField` (dot path read from the last JSON line that has it). They always run in an empty scratch folder with the minimal environment, never in your repository. The exact resolved command must be confirmed in the UI before first use and again whenever it changes.
-- **API providers**: direct HTTP (OpenAI-compatible or Anthropic format) from vendor presets or a custom base URL (https only; http for localhost). Keys are stored in the macOS Keychain (via `security -i`, never in argv); on other platforms, or if the Keychain fails, `<data dir>/secrets.json` (0600) is used and the UI warns. Before first use you must confirm that plan content will be sent to the host. API providers have no repository access: in live-repo mode they receive only the pinned reference files, like scratch mode.
+- **API providers**: direct HTTP (OpenAI-compatible or Anthropic format) from vendor presets or a custom base URL (https only; http for localhost). On macOS, keys are stored in the Keychain (via `security -i`, never in argv); if the Keychain fails, `<data dir>/secrets.json` (0600) is used and the UI warns. On native Windows, keys are encrypted with DPAPI (current user) and there is no plaintext fallback. On Linux, `<data dir>/secrets.json` (0600) is used and the UI warns. You can also read a key from an environment variable instead of storing it. Before first use you must confirm that plan content will be sent to the host. API providers have no repository access: in live-repo mode they receive only the pinned reference files, like scratch mode.
 - The run form shows **Up to N model calls** and flags providers billed per token (API providers and `apiKey` auth mode); starting such a run asks for confirmation.
 
 ## Limits

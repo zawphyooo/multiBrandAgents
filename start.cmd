@@ -1,6 +1,6 @@
 @echo off
 rem Start MultiBrand Agents on Windows. Double-click or run: start.cmd
-rem Opens the one-time sign-in link in your default browser; set MBA_NO_BROWSER=1 to skip that.
+rem Opens the single-use sign-in link in your default browser; set MBA_NO_BROWSER=1 to skip that.
 setlocal
 cd /d "%~dp0"
 where node >nul 2>nul

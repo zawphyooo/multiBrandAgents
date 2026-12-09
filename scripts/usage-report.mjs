@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Read-only usage report over recorded runs (plans/context-window-plan.md, Phase 1).
+// Read-only usage report over recorded runs.
 //   node scripts/usage-report.mjs --runs 3d74c507,74d8e36b   (id prefixes)   |  --all
 //   node scripts/usage-report.mjs --replay 74d8e36b [--assume-restricted]
 // Options: --db <path> (default ~/.multi-brand-agents/runs.sqlite, opened with { readOnly: true }). No provider calls.

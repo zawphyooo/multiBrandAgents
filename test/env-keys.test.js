@@ -146,6 +146,11 @@ test('server: the value is never persisted or shown; Settings and prerequisites 
   assert.equal(settings.envKeys.ANTHROPIC_API_KEY, true);
   assert.equal(settings.settings.apiProviders[0].apiKeyEnv, 'ANTHROPIC_API_KEY');
   assert.equal(settings.envDefaults.presets.anthropic, 'ANTHROPIC_API_KEY');
+  const unconfirmed = await (await call('POST', '/api/settings/test-api', { apiProviderId: 'anthropic-1' })).json();
+  assert.equal(unconfirmed.needsConfirmation, true);
+  assert.equal(seen.length, 0, 'nothing is sent before the host is confirmed');
+  const host = settings.derived.apiProviders['anthropic-1'].host;
+  assert.equal((await call('POST', '/api/settings/confirm', { kind: 'api', id: 'anthropic-1', host })).status, 200);
   const tested = await (await call('POST', '/api/settings/test-api', { apiProviderId: 'anthropic-1' })).json();
   assert.equal(tested.ok, true, JSON.stringify(tested));
   assert.equal(seen.at(-1).auth, secretValue, 'the key went only to the configured (local fake) endpoint');

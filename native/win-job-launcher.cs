@@ -1,4 +1,4 @@
-// MBA native Windows job launcher (plans/native-windows-support-plan.md §3).
+// MBA native Windows job launcher: a kill-on-close Job Object that manages process lifetime (not a security sandbox).
 //
 // MBA compiles this file once with the .NET Framework 4 C# compiler (csc.exe, shipped with Windows) into its data
 // folder, keyed by the SHA-256 of this source. It is never run through a shell.
