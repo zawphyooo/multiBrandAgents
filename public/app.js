@@ -741,10 +741,17 @@ function fieldError(message, field) {
 
 // Throws the first problem so the user sees it before the server round-trip.
 function validatedRunSettings() {
-  const errors = runSettingsErrors(readRunSettings(), appSettings);
+  const values = readRunSettings();
+  const isConsensus = selectedStrategy() === 'consensus';
+  const errors = runSettingsErrors(values, appSettings);
+  if (!isConsensus) {
+    delete errors.maxRounds;
+    delete errors.clarifyTurns;
+    delete errors.maxModelCalls;
+  }
   const [firstKey, first] = Object.entries(errors)[0] ?? [];
   if (first) throw fieldError(first, runSettingFields[firstKey]);
-  const base = buildOverrides(readRunSettings(), runDefaults);
+  const base = buildOverrides(values, runDefaults);
   let tools;
   try {
     tools = toolOverrides({ allowText: $('run-allow-tools').value, askTools: $('run-ask-tools').checked, toolRestrictions: $('run-tool-restrictions').checked }, appSettings);
@@ -773,7 +780,6 @@ $('run-save-default').onclick = async () => {
     const saved = await api('/settings', settingsWithRunValues(fresh, values), 'PUT');
     appSettings = saved.settings;
     appDefaults = saved.settings.defaults;
-    implEnabled = Boolean(saved.settings.implementation?.enabled);
     appLimits = saved.settings.limits ?? appLimits;
     implEnabled = Boolean(saved.settings.implementation?.enabled);
     runDefaults = defaultRunSettings(appSettings);
@@ -787,13 +793,14 @@ $('run-save-default').onclick = async () => {
 for (const id of ['run-timeout', 'run-ref-files', 'run-ref-kib', 'run-live', 'run-allow-tools', 'run-ask-tools', 'run-tool-restrictions']) $(id).onchange = () => setRunSettingsStatus();
 $('run-tool-restrictions').addEventListener('change', () => { $('run-tool-restrictions-warn').hidden = $('run-tool-restrictions').checked; });
 
-async function refreshCapabilities() {
+async function refreshCapabilities({ preserveForm = false } = {}) {
   const [providersList, settings] = await Promise.all([api('/providers'), api('/settings')]);
   capabilities = providersList;
   appSettings = settings.settings;
   appDefaults = settings.settings.defaults;
   appLimits = settings.settings.limits ?? appLimits;
   implEnabled = Boolean(settings.settings.implementation?.enabled);
+  if (preserveForm) return;
   renderProviders();
   applyDefaults();
   applyComposerMode();
@@ -883,7 +890,7 @@ function runningItems(run) {
       for (const pass of round.passes ?? []) if (pass.state === 'running') items.push({ key: pass.id, who: label(pass), what: t('impl.work.implement', { round: round.round }), startedAt: pass.startedAt });
       for (const gate of round.gates ?? []) if (gate.state === 'running') items.push({ key: `round-${round.round}-gate`, who: t('impl.work.app'), what: t('impl.work.checks', { round: round.round }), startedAt: gate.startedAt });
       for (const batch of round.batches ?? []) for (const review of batch.reviews ?? []) {
-        if (review.state === 'running') items.push({ key: `round-${round.round}-${review.slotId}`, who: review.label ?? label(review), what: t('impl.work.review', { round: round.round }), startedAt: review.startedAt });
+        if (review.state === 'running') items.push({ key: `${batch.id}-${review.slotId}`, who: review.label ?? label(review), what: t('impl.work.review', { round: round.round }), startedAt: review.startedAt });
       }
     }
     return items;
@@ -951,7 +958,13 @@ function renderWorkingBar(run) {
     const jump = el('button', t('work.jump'), 'link-btn working-jump');
     jump.type = 'button';
     jump.onclick = () => {
-      const target = document.querySelector(`[data-stream-text="${item.key}"]`);
+      const liveTab = currentRun?.mode === 'implement' ? 'impl' : currentRun?.mode === 'consensus' ? 'timeline' : 'steps';
+      if (activeTab !== liveTab) {
+        activeTab = liveTab;
+        userPickedTab = true;
+        renderRun(currentRun);
+      }
+      const target = document.querySelector(`[data-stream-text="${CSS.escape(item.key)}"]`);
       if (!target) return;
       target.closest('details')?.setAttribute('open', '');
       target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -2938,10 +2951,12 @@ function renderRun(run) {
       return b;
     }));
     const ctx = implCtx();
-    // The diff viewer loads its patch over the network; rebuild it only when the diff itself changes.
-    const sig = activeTab === 'code-diff' ? `diff|${run.id}|${impl.rounds.map(r => r.diff?.patch?.hash ?? '').join(',')}|${getLanguage()}` : null;
-    if (!sig || contentEl.dataset.sig !== sig) {
-      contentEl.dataset.sig = sig ?? '';
+    // Gate rebuilds on a content signature so unrelated SSE refreshes never wipe merge previews, inputs, or diff fetches.
+    const sig = activeTab === 'code-diff'
+      ? `diff|${run.id}|${impl.rounds.map(r => r.diff?.patch?.hash ?? '').join(',')}|${getLanguage()}`
+      : `impl|${activeTab}|${run.id}|${hashText(JSON.stringify({ state: run.state, impl, callsUsed: run.callsUsed, maxModelCalls: run.maxModelCalls }))}|${getLanguage()}`;
+    if (contentEl.dataset.sig !== sig) {
+      contentEl.dataset.sig = sig;
       if (activeTab === 'code-diff') contentEl.replaceChildren(buildDiffViewer(run, ctx));
       else if (activeTab === 'impl-plan') contentEl.replaceChildren(buildDocumentViewer({ key: `${run.id}:impl-plan`, kind: 'plan', title: t('plan.finalTitle', { version: impl.plan?.version ?? '' }), subtitle: `sha256:${String(impl.plan?.hash ?? '').slice(0, 10)}`, text: impl.plan?.text ?? '', filename: 'settled-plan.md' }));
       else if (activeTab === 'impl-report') contentEl.replaceChildren(buildDocumentViewer({ key: `${run.id}:impl-report`, kind: 'report', title: t('impl.report'), text: impl.report, filename: 'implementation-report.md', exportSpec: { kind: 'implementation-report', defaultFile: 'implementation-report.md', heading: t('impl.report') } }));
@@ -2949,7 +2964,7 @@ function renderRun(run) {
     }
     return;
   }
-  contentEl.dataset.sig = '';
+  const runSig = hashText(JSON.stringify({ ...run, live: undefined }));
   if (run.mode === 'consensus' && run.consensus) {
     const c = run.consensus;
     const hasPlans = c.plans.length > 0;
@@ -2994,6 +3009,14 @@ function renderRun(run) {
       }),
     );
 
+    const consensusSig = activeTab === 'implement'
+      ? `implement|${run.id}|${c.settledPlan?.hash ?? ''}|${implDrafts.get(`entry:${run.id}`) ? 1 : 0}|${implEnabled ? 1 : 0}|${lastRuns.filter(r => r.planOf === run.id).map(r => `${r.id}:${r.state}`).join(',')}|${getLanguage()}`
+      : `consensus|${activeTab}|${run.id}|${activeTab === 'plan' ? (selectedPlanVersion ?? '') : ''}|${runSig}|${getLanguage()}`;
+    if (contentEl.dataset.sig === consensusSig) {
+      scrollToFocus(run);
+      return;
+    }
+    contentEl.dataset.sig = consensusSig;
     contentEl.replaceChildren();
     if (activeTab === 'plan' && hasPlans) {
       const targetVer = selectedPlanVersion && c.plans.some(p => p.version === selectedPlanVersion)
@@ -3092,7 +3115,11 @@ function renderRun(run) {
         return b;
       }),
     );
-    contentEl.replaceChildren(activeTab === 'diff' ? buildDiffPanel(run) : buildClassicStepsView(run));
+    const classicSig = `classic|${activeTab}|${run.id}|${runSig}|${getLanguage()}`;
+    if (contentEl.dataset.sig !== classicSig) {
+      contentEl.dataset.sig = classicSig;
+      contentEl.replaceChildren(activeTab === 'diff' ? buildDiffPanel(run) : buildClassicStepsView(run));
+    }
   }
   scrollToFocus(run);
 }
@@ -3409,7 +3436,14 @@ $('create').addEventListener('change', () => updateEstimate());
 $('stop').onclick = () => void mutate('/stop');
 $('add-round-btn').onclick = () => void addRound();
 for (const button of document.querySelectorAll('.jump-outcome')) {
-  button.onclick = () => document.getElementById('list-outcome-actions')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  button.onclick = () => {
+    if (currentRun?.mode === 'consensus' && activeTab !== 'timeline') {
+      activeTab = 'timeline';
+      userPickedTab = true;
+      renderRun(currentRun);
+    }
+    document.getElementById('list-outcome-actions')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
 }
 $('finalize-btn').onclick = () => void acceptFinal();
 $('budget-accept-btn').onclick = () => void acceptBudget();
@@ -3859,7 +3893,7 @@ $('create').onsubmit = async event => {
     const unconfirmed = capabilities.filter(c => chosenIds.has(c.provider) && ['custom', 'api'].includes(c.kind) && c.confirmed === false);
     if (unconfirmed.length) {
       if (!(await confirmUnverified(api, unconfirmed))) return;
-      await refreshCapabilities();
+      await refreshCapabilities({ preserveForm: true });
     }
     const estimate = updateEstimate();
     if (estimate.perToken && !confirm(t('confirm.startRun', { estimate: describeEstimate(estimate, id => names[id] ?? id) }))) return;

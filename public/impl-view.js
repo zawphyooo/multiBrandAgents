@@ -151,12 +151,24 @@ export function buildGateResults(gate, run, ctx) {
   return wrap;
 }
 
-function buildReviewItem(review, ctx) {
+function liveStreamBox(run, streamKey, ctx) {
+  const wrap = el('div', null, 'live-box');
+  const live = run?.live?.[streamKey];
+  const actEl = el('div', live?.activity || ctx.t('live.starting'), 'help');
+  actEl.dataset.streamActivity = streamKey;
+  const streamPre = el('pre', live?.liveText || '', 'live-stream');
+  streamPre.dataset.streamText = streamKey;
+  wrap.append(actEl, streamPre);
+  return wrap;
+}
+
+function buildReviewItem(review, ctx, { run, batch } = {}) {
   const card = el('div', null, `impl-review st-${review.state}`);
   const head = el('div', null, 'impl-gate-head');
   head.append(el('strong', review.label), el('span', review.verdict ?? ctx.stateLabel(review.state), `pill ${review.settled ? 'pill-lime' : review.verdict ? 'pill-amber' : ''}`));
   if (review.coverage?.level && review.coverage.level !== 'full') head.append(el('span', ctx.t('impl.coverage', { level: review.coverage.level }), 'pill'));
   card.append(head);
+  if (review.state === 'running' && run && batch) card.append(liveStreamBox(run, `${batch.id}-${review.slotId}`, ctx));
   if (review.summary) card.append(el('p', review.summary));
   if (review.blockingSection && !review.settled) card.append(pre(review.blockingSection, 'impl-md'));
   if (review.message) card.append(el('p', review.message, 'help impl-warn'));
@@ -585,34 +597,41 @@ export function buildStartForm(planRun, ctx) {
     implNote.textContent = implSel.value === 'confined' ? ctx.t('impl.confined.note')
       : agent?.available ? ctx.t('impl.agent.unconfinedNote')
         : ctx.t('impl.agent.unavailable', { reason: confinedOpt?.available ? '' : (confinedOpt?.reason ?? agent?.reason ?? '') });
-    if (!reviewersBox.childNodes.length) {
-      const seen = new Set();
-      for (const choice of [...pre.reviewerChoices, { provider: 'manual', ok: true }]) {
-        if (seen.has(choice.provider + (choice.model ?? ''))) continue;
-        seen.add(choice.provider + (choice.model ?? ''));
-        const wrap = el('label', null, 'impl-inline');
-        const box = el('input');
-        box.type = 'checkbox';
-        box.value = choice.provider;
-        box.dataset.role = 'reviewer';
-        if (choice.model) box.dataset.model = choice.model;
-        box.disabled = !choice.ok;
-        box.checked = choice.ok && (choice.provider !== 'manual' || !pre.reviewerChoices.some(c => c.ok));
-        wrap.append(box, el('span', choice.provider === 'manual' ? ctx.t('impl.manualPaste') : (choice.label ?? ctx.providerName(choice.provider))));
-        if (!choice.ok) wrap.append(el('span', choice.reason, 'help'));
-        // Folder access (read-only export) only for a CLI with a passing folder-review canary (§9.1).
-        if (choice.ok && choice.folder) {
-          const folderKey = `${key}:folder:${choice.provider}:${choice.model ?? ''}`;
-          const fbox = el('input');
-          fbox.type = 'checkbox';
-          fbox.disabled = !choice.folder.ok;
-          fbox.checked = Boolean(choice.folder.ok && ctx.drafts.get(folderKey));
-          fbox.onchange = () => ctx.drafts.set(folderKey, fbox.checked);
-          wrap.append(fbox, el('span', ctx.t('impl.start.folderAccess'), 'help'));
-          if (!choice.folder.ok) wrap.append(el('span', choice.folder.reason, 'help'));
-        }
-        reviewersBox.append(wrap);
+    reviewersBox.replaceChildren();
+    const seen = new Set();
+    for (const choice of [...pre.reviewerChoices, { provider: 'manual', ok: true }]) {
+      const revId = choice.provider + (choice.model ?? '');
+      if (seen.has(revId)) continue;
+      seen.add(revId);
+      const revDraftKey = `${key}:rev:${choice.provider}:${choice.model ?? ''}`;
+      const rowWrap = el('div', null, 'impl-inline');
+      const revLabel = el('label', null, 'impl-inline');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.value = choice.provider;
+      box.dataset.role = 'reviewer';
+      if (choice.model) box.dataset.model = choice.model;
+      box.disabled = !choice.ok;
+      const savedChecked = ctx.drafts.get(revDraftKey);
+      box.checked = choice.ok && (savedChecked !== undefined ? Boolean(savedChecked) : (choice.provider !== 'manual' || !pre.reviewerChoices.some(c => c.ok)));
+      box.onchange = () => ctx.drafts.set(revDraftKey, box.checked);
+      revLabel.append(box, el('span', choice.provider === 'manual' ? ctx.t('impl.manualPaste') : (choice.label ?? ctx.providerName(choice.provider))));
+      rowWrap.append(revLabel);
+      if (!choice.ok) rowWrap.append(el('span', choice.reason, 'help'));
+      // Folder access (read-only export) only for a CLI with a passing folder-review canary (§9.1).
+      if (choice.ok && choice.folder) {
+        const folderKey = `${key}:folder:${choice.provider}:${choice.model ?? ''}`;
+        const folderLabel = el('label', null, 'impl-inline');
+        const fbox = el('input');
+        fbox.type = 'checkbox';
+        fbox.disabled = !choice.folder.ok;
+        fbox.checked = Boolean(choice.folder.ok && ctx.drafts.get(folderKey));
+        fbox.onchange = () => ctx.drafts.set(folderKey, fbox.checked);
+        folderLabel.append(fbox, el('span', ctx.t('impl.start.folderAccess'), 'help'));
+        rowWrap.append(folderLabel);
+        if (!choice.folder.ok) rowWrap.append(el('span', choice.folder.reason, 'help'));
       }
+      reviewersBox.append(rowWrap);
     }
     result.replaceChildren();
     for (const r of pre.refusals ?? []) result.append(el('p', r.message, 'help impl-warn'));
@@ -713,7 +732,12 @@ export function buildDiffViewer(run, ctx) {
   controls.append(roundSel, modeSel, stat);
   const body = el('div', null, 'impl-diff-body');
   card.append(controls, body);
+  let renderSeq = 0;
+  let activeFetch = null;
   const render = async () => {
+    const seq = ++renderSeq;
+    activeFetch?.abort();
+    activeFetch = new AbortController();
     ctx.drafts.set(`${run.id}:diffRound`, roundSel.value);
     ctx.drafts.set(`${run.id}:diffMode`, modeSel.value);
     const round = rounds.find(r => String(r.round) === roundSel.value) ?? rounds.at(-1);
@@ -722,13 +746,15 @@ export function buildDiffViewer(run, ctx) {
     body.replaceChildren(el('p', ctx.t('impl.diff.loading'), 'help'));
     let text;
     try {
-      const response = await fetch(blobUrl(run, ref));
+      const response = await fetch(blobUrl(run, ref), { signal: activeFetch.signal });
       if (!response.ok) throw new Error(String(response.status));
       text = await response.text();
-    } catch {
+    } catch (error) {
+      if (error?.name === 'AbortError' || seq !== renderSeq) return;
       body.replaceChildren(el('p', ctx.t('impl.diff.loadFailed'), 'help impl-warn'));
       return;
     }
+    if (seq !== renderSeq) return;
     body.replaceChildren(renderParsedDiff(parseUnifiedDiff(text), round.diff.warnings ?? [], ctx));
   };
   roundSel.onchange = render;
@@ -794,6 +820,7 @@ export function buildImplementTimeline(run, ctx) {
         el('span', ctx.stateLabel(pass.state), 'pill'), el('span', pass.manual ? ctx.t('impl.manual') : (ctx.providerName(pass.provider) ?? pass.provider), 'help'));
       if (pass.sha) row.append(el('code', pass.sha.slice(0, 12), 'impl-code'));
       card.append(row);
+      if (pass.state === 'running') card.append(liveStreamBox(run, pass.id, ctx));
       if (pass.notes?.text) {
         const d = el('details');
         d.append(el('summary', ctx.t('impl.pass.notes')), pre(pass.notes.text, 'impl-md'));
@@ -805,7 +832,7 @@ export function buildImplementTimeline(run, ctx) {
     for (const gate of round.gates ?? []) card.append(buildGateResults(gate, run, ctx));
     for (const batch of round.batches ?? []) {
       card.append(el('h4', ctx.t('impl.batch.title', { id: batch.id, kind: batch.kind })));
-      for (const review of batch.reviews ?? []) card.append(buildReviewItem(review, ctx));
+      for (const review of batch.reviews ?? []) card.append(buildReviewItem(review, ctx, { run, batch }));
     }
     wrap.append(card);
   }
@@ -849,6 +876,7 @@ export function renderImplementDetails(view, run, host, ctx) {
   } else if (kind === 'implement' && round) {
     for (const pass of round.passes ?? []) {
       host.append(el('h4', `${ctx.t(passKeys[pass.kind] ?? 'impl.pass.fixUser')} · ${ctx.stateLabel(pass.state)}${pass.sha ? ` · ${pass.sha.slice(0, 12)}` : ''}`));
+      if (pass.state === 'running') host.append(liveStreamBox(run, pass.id, ctx));
       if (pass.notes?.text) host.append(pre(pass.notes.text, 'impl-md'));
       if (pass.message) host.append(el('p', pass.message, 'help impl-warn'));
       for (const w of pass.warnings ?? []) host.append(el('p', `${ctx.t(warningKeys[w.id] ?? w.id)}: ${(w.paths ?? []).join(', ')}`, 'help'));
@@ -864,7 +892,7 @@ export function renderImplementDetails(view, run, host, ctx) {
     for (const batch of [...(round.batches ?? [])].reverse()) {
       const review = batch.reviews.find(r => r.slotId === slot);
       if (!review) continue;
-      host.append(el('h4', ctx.t('impl.batch.title', { id: batch.id, kind: batch.kind })), buildReviewItem(review, ctx));
+      host.append(el('h4', ctx.t('impl.batch.title', { id: batch.id, kind: batch.kind })), buildReviewItem(review, ctx, { run, batch }));
       if (review.artifact?.text) {
         const d = el('details');
         d.append(el('summary', ctx.t('impl.review.full')), pre(review.artifact.text, 'impl-md'));

@@ -333,6 +333,7 @@ export function createFlowView({
     const titleSlot = slot('flow-slot-title', icon, h('span', 'flow-title', title));
     const line = modelLine(node);
     const sub = slot('flow-slot-sub');
+    const streamKey = node.streamKey ?? node.id;
     if (line) {
       sub.title = line.text;
       sub.append(document.createTextNode(line.provider));
@@ -340,7 +341,7 @@ export function createFlowView({
         const model = h('span', 'flow-model', line.model);
         // A node that was not told a model shows the one the provider reports while it streams (patched by the page).
         if (node.state === 'running' && line.info && line.info.source !== 'chosen') {
-          model.dataset.streamModel = node.id;
+          model.dataset.streamModel = streamKey;
           model.dataset.provider = node.provider;
         }
         sub.append(document.createTextNode(' · '), model);
@@ -351,8 +352,8 @@ export function createFlowView({
     if (node.state === 'running') {
       const timer = h('span', 'flow-timer');
       if (node.startedAt) timer.dataset.elapsedSince = node.startedAt;
-      const activity = h('span', 'flow-activity', run?.live?.[node.id]?.activity || t('live.starting'));
-      activity.dataset.streamActivity = node.id;
+      const activity = h('span', 'flow-activity', run?.live?.[streamKey]?.activity || t('live.starting'));
+      activity.dataset.streamActivity = streamKey;
       meta.append(timer, activity);
     } else if (tel && (typeof tel.durationMs === 'number' || tel.tokens || tel.input !== null)) {
       const span = h('span', 'flow-duration', metaParts(tel, formatDuration).join(' · '));

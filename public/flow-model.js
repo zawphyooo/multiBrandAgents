@@ -196,7 +196,7 @@ function makeNode(fields) {
     titleKey: '', titleParams: null,
     provider: null, model: null, effort: null,
     state: 'pending', tone: 'muted', variant: null, badge: null,
-    needsDecision: false, itemKey: null, meta: null,
+    needsDecision: false, itemKey: null, streamKey: null, meta: null,
     startedAt: null, telemetry: null,
     ref: { path: [] }, planVersion: null,
     ...fields,
@@ -456,7 +456,7 @@ function buildImplement(run) {
       ...itemFields(pass ?? {}), provider: pass?.manual ? 'manual' : pass?.provider ?? null,
       state: passState, tone: toneFor(passState),
       badge: fixes ? { key: tk('flow.badge.fixes'), params: { count: fixes, max: impl.config?.maxGateFixes ?? 0 } } : stateBadge(passState),
-      itemKey: implId, ref: { path: ['implement', 'rounds', ri, 'passes', Math.max(0, (round.passes?.length ?? 1) - 1)] },
+      itemKey: implId, streamKey: pass?.id ?? null, ref: { path: ['implement', 'rounds', ri, 'passes', Math.max(0, (round.passes?.length ?? 1) - 1)] },
     }));
     const gates = round.gates ?? [];
     const gate = gates.at(-1);
@@ -488,7 +488,7 @@ function buildImplement(run) {
               ? { key: tk('flow.badge.settled'), shortKey: tk('flow.badge.settledShort'), params: null, verdict: 'settled' }
               : { key: tk('flow.badge.needsRevision'), shortKey: tk('flow.badge.needsRevisionShort'), params: { count: review.blockingCount ?? '?' }, verdict: 'needs-revision' })
           : (round.batches.length > 1 ? { key: tk('flow.badge.reReview'), params: null } : stateBadge(state)),
-        itemKey: id, ref: { path: ['implement', 'rounds', ri, 'batches', round.batches.length - 1, 'reviews', index] },
+        itemKey: id, streamKey: batch ? `${batch.id}-${review.slotId}` : null, ref: { path: ['implement', 'rounds', ri, 'batches', round.batches.length - 1, 'reviews', index] },
       }));
       reviewIds.push(id);
     });
@@ -764,7 +764,8 @@ export function buildFlowGraph(run) {
   for (const node of graph.nodes) {
     if (!node.itemKey) continue;
     const owned = node.kind === 'draft' || node.kind === 'revision' || node.kind === 'plan';
-    node.telemetry = compactTelemetry(itemOf(source, node), attempts.get(node.itemKey) ?? [], { planVersion: owned ? node.planVersion : null, planWarn });
+    const attemptList = (node.streamKey ? attempts.get(node.streamKey) : null) ?? attempts.get(node.itemKey) ?? [];
+    node.telemetry = compactTelemetry(itemOf(source, node), attemptList, { planVersion: owned ? node.planVersion : null, planWarn });
   }
   const decisions = decisionNodeIds(graph, source);
   for (const node of graph.nodes) node.needsDecision = decisions.includes(node.id);

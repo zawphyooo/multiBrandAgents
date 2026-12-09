@@ -8,46 +8,62 @@ export function escapeHtml(value) {
 }
 
 function safeHref(rawUrl) {
-  const decoded = String(rawUrl ?? '').trim().replace(/&amp;/g, '&');
-  if (/^(?:https?:\/\/|mailto:)/i.test(decoded) && !/[\u0000-\u001f\s<>"]/.test(decoded)) {
-    return escapeHtml(decoded);
+  const trimmed = String(rawUrl ?? '').trim();
+  if (/^(?:https?:\/\/|mailto:)/i.test(trimmed) && !/[\u0000-\u001f\s<>"]/.test(trimmed)) {
+    return escapeHtml(trimmed);
   }
   return null;
 }
 
 function renderInline(rawText) {
-  const codeSpans = [];
-  const withTokens = String(rawText ?? '').replace(/(`+)([\s\S]*?)\1/g, (_, ticks, code) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code>${escapeHtml(code.trim() || code)}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
+  const tokens = [];
+  const stash = html => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000TOK${idx}\u0000`;
+  };
 
-  let escaped = escapeHtml(withTokens);
+  // Strip any NUL bytes so user text can never forge token placeholders.
+  let text = String(rawText ?? '').replace(/\u0000/g, '');
 
-  // Images -> render safely as static text badge (no automatic remote asset loading)
-  escaped = escaped.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, alt, url) => {
+  // 1. Inline code spans first (their contents are literal).
+  text = text.replace(/(`+)([\s\S]*?)\1/g, (_, _ticks, code) => stash(`<code>${escapeHtml(code.trim() || code)}</code>`));
+
+  // 2. Images -> safe static badge (tokenized before inline emphasis so URLs with ** or ~~ stay intact).
+  text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => {
     const href = safeHref(url);
-    const label = alt || 'image';
-    return href
-      ? `<a href="${href}" target="_blank" rel="noopener noreferrer" class="md-image-link">[Image: ${label}]</a>`
-      : `<span class="md-image-blocked">[Image: ${label}]</span>`;
+    const label = escapeHtml(alt || 'image');
+    return stash(
+      href
+        ? `<a href="${href}" target="_blank" rel="noopener noreferrer" class="md-image-link">[Image: ${label}]</a>`
+        : `<span class="md-image-blocked">[Image: ${label}]</span>`,
+    );
   });
 
-  // Links -> allow only http/https/mailto
-  escaped = escaped.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, url) => {
+  // 3. Links -> allow only http/https/mailto (tokenized so emphasis cannot corrupt href).
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => {
     const href = safeHref(url);
-    return href
-      ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`
-      : `<span class="md-unsafe-link">${label}</span>`;
+    const safeLabel = escapeHtml(label)
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+      .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+    return stash(
+      href
+        ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`
+        : `<span class="md-unsafe-link">${safeLabel}</span>`,
+    );
   });
 
-  escaped = escaped
+  let escaped = escapeHtml(text)
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/~~([^~]+)~~/g, '<del>$1</del>')
     .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
 
-  return escaped.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] ?? '');
+  // Restore tokens (a link label may contain a code-span token, so restore up to 2 passes).
+  for (let pass = 0; pass < 2 && escaped.includes('\u0000TOK'); pass += 1) {
+    escaped = escaped.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] ?? '');
+  }
+  return escaped;
 }
 
 function isTableDivider(line) {
@@ -184,16 +200,22 @@ export function renderMarkdownSafe(markdown) {
     }
 
     // Paragraph
+    const prevI = i;
     const para = [];
     while (
       i < lines.length &&
       lines[i].trim() &&
       !/^(\s*)(`{3,}|~{3,})/.test(lines[i]) &&
-      !/^\s*#{1,6}\s+/.test(lines[i]) &&
+      !/^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(lines[i]) &&
+      !/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
-      !/^(\s*)([-*+]|\d+\.)\s+/.test(lines[i]) &&
+      !LIST_ITEM.test(lines[i]) &&
       !(lines[i].includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1]))
     ) {
+      para.push(lines[i].trim());
+      i += 1;
+    }
+    if (i === prevI) {
       para.push(lines[i].trim());
       i += 1;
     }
