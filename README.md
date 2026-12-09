@@ -43,6 +43,35 @@ Link any local project folder to inspect it in either of two modes:
 
 Run data and content-addressed Markdown artifacts are stored locally under `~/.multi-brand-agents/` (override via `COMMAND_CENTER_DATA`; override port via `COMMAND_CENTER_PORT`; override CLI paths via `COMMAND_CENTER_CLAUDE_PATH`, `COMMAND_CENTER_CODEX_PATH`, `COMMAND_CENTER_AGY_PATH`).
 
+## Call MBA from another AI agent (MCP server and CLI)
+
+Any agent that speaks MCP (Claude Code, Codex, Antigravity, …) can ask a running MBA for a settled plan, then the user decides whether to implement it in that agent or in MBA. MBA must be running (`npm start`); the bridge talks only to `127.0.0.1` and authenticates with the session secrets in `<data dir>/session.json` (same user, mode 0600).
+
+Register the MCP server (stdio, no dependencies):
+
+```sh
+claude mcp add mba -- node /path/to/multiBrandAgents/src/mcp-server.mjs
+agy mcp add mba node /path/to/multiBrandAgents/src/mcp-server.mjs
+```
+
+For Codex, add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.mba]
+command = "node"
+args = ["/path/to/multiBrandAgents/src/mcp-server.mjs"]
+tool_timeout_sec = 900
+```
+
+Tools: `plan_start` (task, optional folder, author, reviewers, maxRounds, maxModelCalls, title, existingPlan; omitted roster = every ready CLI), `plan_result` (waits up to `waitSeconds`, max 900, and returns the final plan Markdown once the run is settled or unsettled), `plan_accept` (accept an unsettled plan as final), `mba_agents` (ready providers and models). Only one MBA run can be active at a time. Give the client a long tool timeout (Claude Code: `MCP_TOOL_TIMEOUT`, in ms).
+
+Command line for scripts:
+
+```sh
+node scripts/mba.mjs plan "Add a health endpoint" --folder "$PWD" --rounds 2 --wait --out plan.md
+node scripts/mba.mjs result <runId> --wait
+```
+
 ## Settings, custom agents, and API providers
 
 Open **⚙ Settings** in the header. Settings live in `<data dir>/settings.json` (mode 0600, validated server-side).

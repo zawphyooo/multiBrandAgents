@@ -5,8 +5,8 @@ import test from 'node:test';
 const publicDir = new URL('../public/', import.meta.url);
 
 test('flow modules never use innerHTML, inline styles, eval or inline event handlers', async () => {
-  const files = (await readdir(publicDir)).filter(name => /^flow-.*\.js$/.test(name));
-  assert.deepEqual(files.sort(), ['flow-layout.js', 'flow-model.js', 'flow-view.js', 'flow-viewport.js']);
+  const files = (await readdir(publicDir)).filter(name => /^(flow|impl)-.*\.js$/.test(name));
+  assert.deepEqual(files.sort(), ['flow-layout.js', 'flow-model.js', 'flow-telemetry.js', 'flow-view.js', 'flow-viewport.js', 'impl-model.js', 'impl-view.js']);
   const forbidden = [
     [/innerHTML/, 'innerHTML'],
     [/insertAdjacentHTML/, 'insertAdjacentHTML'],

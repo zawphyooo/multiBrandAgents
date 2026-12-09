@@ -31,7 +31,73 @@ export const runLimitSpecs = {
   referenceContextKiB: { min: 16, max: 4096, default: 256, label: 'Reference context (KiB)' },
   contextKiB: { min: 16, max: 4096, default: 256, label: 'Project notes (KiB)' },
   artifactMaxKiB: { min: 64, max: 8192, default: 1024, label: 'Artifact size (KiB)' },
+  // Soft target only: shapes prompt wording and warnings, never blocks a run.
+  planTargetKiB: { min: 8, max: 512, default: 48, label: 'Plan target (KiB)' },
 };
+// Implement-run limits (plan §18). A separate export: not part of runLimitSpecs, so Settings → Limits is untouched.
+export const implLimitSpecs = {
+  implRoundsCeiling: { min: 1, max: 10, default: 4, label: 'Implement rounds ceiling' },
+  implMaxRounds: { min: 1, max: 10, default: 3, label: 'Implement rounds' },
+  implGateFixes: { min: 0, max: 5, default: 2, label: 'Gate-fix passes per round' },
+  implGateFixCeiling: { min: 0, max: 20, default: 6, label: 'Gate-fix passes per run' },
+  implAuthorTimeoutMinutes: { min: 1, max: 180, default: 45, label: 'Implementer timeout (minutes)' },
+  checkTimeoutMinutes: { min: 1, max: 120, default: 15, label: 'Check timeout (minutes)' },
+  checkOutputKiB: { min: 64, max: 8192, default: 1024, label: 'Check log size (KiB)' },
+  reviewInputKiB: { min: 64, max: 4096, default: 512, label: 'Review request size (KiB)' },
+  promptLogKiB: { min: 4, max: 256, default: 32, label: 'Log tails in reviews (KiB)' },
+  diffMaxFiles: { min: 10, max: 2000, default: 300, label: 'Diff file limit' },
+};
+export const implCaps = { readAllow: 20, canaries: 50 };
+
+export function defaultImplementation() {
+  return {
+    enabled: false,
+    root: '',
+    branchPrefix: 'mba/',
+    checkNetwork: 'loopback',
+    baseline: true,
+    readAllow: [],
+    canaries: [],
+    limits: Object.fromEntries(Object.entries(implLimitSpecs).map(([key, spec]) => [key, spec.default])),
+  };
+}
+
+function validateImplementation(input) {
+  const value = plainObject(input ?? {}, 'implementation', ['enabled', 'root', 'branchPrefix', 'checkNetwork', 'baseline', 'readAllow', 'canaries', 'limits']);
+  const prefix = text(value.branchPrefix ?? 'mba/', 'implementation.branchPrefix', { max: 40 });
+  if (!/^[a-z0-9][a-z0-9._-]*\/$/.test(prefix) || prefix.includes('..')) fail('implementation.branchPrefix must look like "mba/".');
+  const checkNetwork = value.checkNetwork ?? 'loopback';
+  if (!['none', 'loopback', 'full'].includes(checkNetwork)) fail('implementation.checkNetwork must be none, loopback or full.');
+  const readAllow = value.readAllow ?? [];
+  if (!Array.isArray(readAllow) || readAllow.length > implCaps.readAllow) fail(`implementation.readAllow must be a list of at most ${implCaps.readAllow} paths.`);
+  const canaries = value.canaries ?? [];
+  if (!Array.isArray(canaries) || canaries.length > implCaps.canaries) fail('implementation.canaries is too long.');
+  const limitsIn = plainObject(value.limits ?? {}, 'implementation.limits', Object.keys(implLimitSpecs));
+  const implLimits = {};
+  for (const [key, spec] of Object.entries(implLimitSpecs)) {
+    implLimits[key] = integer(limitsIn[key], `implementation.limits.${key}`, spec.min, spec.max, spec.default);
+  }
+  if (implLimits.implMaxRounds > implLimits.implRoundsCeiling) fail('implementation.limits.implMaxRounds must not exceed implRoundsCeiling.');
+  if (implLimits.implGateFixes > implLimits.implGateFixCeiling) fail('implementation.limits.implGateFixes must not exceed implGateFixCeiling.');
+  return {
+    enabled: bool(value.enabled, 'implementation.enabled', false),
+    root: absolutePath(value.root, 'implementation.root'),
+    branchPrefix: prefix,
+    checkNetwork,
+    baseline: bool(value.baseline, 'implementation.baseline', true),
+    readAllow: readAllow.map((p, i) => absolutePath(p, `implementation.readAllow[${i}]`, true)),
+    canaries: canaries.map((c, i) => {
+      plainObject(c, `implementation.canaries[${i}]`, ['cli', 'version', 'profile', 'write', 'read', 'noNetwork', 'at']);
+      return {
+        cli: text(c.cli, 'canary cli', { max: 40 }), version: text(c.version, 'canary version', { max: 80 }),
+        profile: text(c.profile, 'canary profile', { max: 40 }), write: bool(c.write, 'canary write', false),
+        read: bool(c.read, 'canary read', false), noNetwork: bool(c.noNetwork, 'canary noNetwork', false), at: text(c.at, 'canary at', { max: 40 }),
+      };
+    }),
+    limits: implLimits,
+  };
+}
+
 // A paused run's budget may be raised by the user up to this many calls in total.
 export const runBudgetHardCap = 2000;
 
@@ -77,6 +143,7 @@ export function defaultSettings() {
     apiProviders: [],
     defaults: { maxRounds: 3, reviewerCount: 3, clarifyDefault: true, toolRestrictions: true, uiLanguage: 'en', translationProvider: '', translationModel: '' },
     limits: defaultLimits(),
+    implementation: defaultImplementation(),
   };
 }
 
@@ -352,7 +419,7 @@ function validateApi(input, index, existingById, registry) {
  * `existing` supplies server-owned confirmation fields. Returns a normalized settings object.
  */
 export function validateSettings(input, { secrets = [], existing = defaultSettings() } = {}) {
-  plainObject(input, 'settings', ['providers', 'customAgents', 'apiProviders', 'defaults', 'limits']);
+  plainObject(input, 'settings', ['providers', 'customAgents', 'apiProviders', 'defaults', 'limits', 'implementation']);
   const registry = new Map(secrets.map(entry => [entry.ref, entry]));
   const registryHas = { has: ref => registry.has(ref), get: ref => registry.get(ref) };
   const providersInput = input.providers ?? {};
@@ -403,7 +470,8 @@ export function validateSettings(input, { secrets = [], existing = defaultSettin
       patternMessage: 'defaults.translationModel is not a valid model identifier.',
     }),
   };
-  return { providers, customAgents, apiProviders, defaults, limits: runLimits };
+  const implementation = validateImplementation(input.implementation);
+  return { providers, customAgents, apiProviders, defaults, limits: runLimits, implementation };
 }
 
 export const runTimeoutBounds = { min: 1, max: 60 };
@@ -416,7 +484,7 @@ export const runTimeoutBounds = { min: 1, max: 60 };
 export function validateRunOverrides(input, limits = defaultLimits()) {
   if (input === undefined || input === null) return undefined;
   if (typeof input !== 'object' || Array.isArray(input)) fail('Run settings must be an object.');
-  const allowed = ['timeoutMinutes', 'liveRepo', 'referenceFilesMax', 'referenceContextKiB', 'allowTools', 'askTools', 'toolRestrictions'];
+  const allowed = ['timeoutMinutes', 'liveRepo', 'referenceFilesMax', 'referenceContextKiB', 'allowTools', 'askTools', 'toolRestrictions', 'changePackage', 'digest', 'resumeReviewers'];
   for (const key of Object.keys(input)) if (!allowed.includes(key)) fail(`Unknown run setting "${key}".`);
   const out = {};
   const whole = (key, min, max, hint) => {
@@ -452,6 +520,12 @@ export function validateRunOverrides(input, limits = defaultLimits()) {
     if (typeof input.toolRestrictions !== 'boolean') fail('Tool restrictions must be true or false.');
     out.toolRestrictions = input.toolRestrictions;
   }
+  // Gated experiments (both off unless a run asks for them; see plans/context-window-plan.md Phases 4 and 5).
+  for (const [key, label] of [['changePackage', 'Reviewer change package'], ['digest', 'Repository digest'], ['resumeReviewers', 'Resume reviewer sessions']]) {
+    if (input[key] === undefined || input[key] === null) continue;
+    if (typeof input[key] !== 'boolean') fail(`${label} must be true or false.`);
+    if (input[key]) out[key] = true;
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -468,6 +542,26 @@ async function atomicWrite(file, content) {
 }
 
 export { atomicWrite };
+
+// Downgrade safety (§18): the implementation block is omitted while it equals its defaults; the first write that
+// includes it makes a one-time copy settings.json.pre-implementation (mode 0600).
+function serializeSettings(settings, secrets) {
+  const { implementation, ...rest } = settings;
+  const isDefault = JSON.stringify(implementation ?? defaultImplementation()) === JSON.stringify(defaultImplementation());
+  return { content: JSON.stringify({ version: 1, ...rest, ...(isDefault ? {} : { implementation }), secrets }, null, 2) + '\n', withImpl: !isDefault };
+}
+
+async function writeSettingsFile(file, settings, secrets) {
+  const { content, withImpl } = serializeSettings(settings, secrets);
+  if (withImpl) {
+    const backup = file + '.pre-implementation';
+    try {
+      const previous = await readFile(file, 'utf8');
+      if (!/"implementation"\s*:/.test(previous)) await writeFile(backup, previous, { mode: 0o600, flag: 'wx' }).catch(() => {});
+    } catch {}
+  }
+  await atomicWrite(file, content);
+}
 
 /** File-backed store. `get()` is synchronous after `load()`; writes are serialized. */
 export function createSettingsStore({ dataDir }) {
@@ -520,7 +614,7 @@ export function createSettingsStore({ dataDir }) {
     save(input) {
       return serialize(async () => {
         const next = validateSettings(input, { secrets, existing: settings });
-        await atomicWrite(file, JSON.stringify({ version: 1, ...next, secrets }, null, 2) + '\n');
+        await writeSettingsFile(file, next, secrets);
         settings = next;
         return structuredClone(settings);
       });
@@ -530,7 +624,7 @@ export function createSettingsStore({ dataDir }) {
       return serialize(async () => {
         const draft = structuredClone({ settings, secrets });
         const result = fn(draft);
-        await atomicWrite(file, JSON.stringify({ version: 1, ...draft.settings, secrets: draft.secrets }, null, 2) + '\n');
+        await writeSettingsFile(file, draft.settings, draft.secrets);
         settings = draft.settings;
         secrets = draft.secrets;
         return result;

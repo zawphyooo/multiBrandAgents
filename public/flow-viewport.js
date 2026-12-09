@@ -77,6 +77,29 @@ export function mapLane(index, from, to) {
 }
 
 /**
+ * Narrow layout: arrows follow the visual rows (nodes sharing a top edge form a row). Up/Down step to the nearest row that
+ * holds a real node (a ghost-only row is skipped) and land on the nearest horizontal lane; Left/Right move inside the row.
+ */
+function visualNeighbor(graph, layout, id, key) {
+  const real = layout.order.filter(other => graph.index.get(other)?.kind !== 'ghost' || layout.groupNodes.some(group => group.id === other));
+  const rows = [];
+  for (const other of real) {
+    const rect = layout.positions.get(other);
+    const row = rows.find(candidate => Math.abs(candidate.y - rect.y) < 1);
+    if (row) row.ids.push(other);
+    else rows.push({ y: rect.y, ids: [other] });
+  }
+  rows.sort((a, b) => a.y - b.y);
+  for (const row of rows) row.ids.sort((a, b) => layout.positions.get(a).x - layout.positions.get(b).x);
+  const at = rows.findIndex(row => row.ids.includes(id));
+  if (at < 0) return null;
+  if (key === 'ArrowLeft' || key === 'ArrowRight') return rows[at].ids[rows[at].ids.indexOf(id) + (key === 'ArrowRight' ? 1 : -1)] ?? null;
+  if (key !== 'ArrowUp' && key !== 'ArrowDown') return null;
+  const next = rows[at + (key === 'ArrowDown' ? 1 : -1)];
+  return next ? nearest(layout, next.ids, id, 'x') : null;
+}
+
+/**
  * Keyboard neighbour of visible node `id` for `key` (ArrowLeft/Right/Up/Down, Home, End, '[' , ']').
  * Returns a visible id, or null when there is nothing in that direction. Never returns a ghost node.
  *
@@ -102,15 +125,12 @@ export function neighbor(graph, layout, id, key, orientation = 'horizontal') {
     if (current < 0) return key === ']' ? (anchors[0]?.id ?? null) : null;
     return anchors[current + (key === ']' ? 1 : -1)]?.id ?? null;
   }
+  if (orientation === 'vertical') return visualNeighbor(graph, layout, id, key);
   const inColumn = col => layout.order.filter(other => layout.cells.get(other).col === col && !isGhost(other));
-  const horizontal = orientation !== 'vertical';
+  const horizontal = true;
   const stepStage = key === (horizontal ? 'ArrowRight' : 'ArrowDown') ? 1 : key === (horizontal ? 'ArrowLeft' : 'ArrowUp') ? -1 : 0;
   const stepLane = key === (horizontal ? 'ArrowDown' : 'ArrowRight') ? 1 : key === (horizontal ? 'ArrowUp' : 'ArrowLeft') ? -1 : 0;
   if (stepStage) {
-    if (!horizontal) {
-      const next = inColumn(cell.col + stepStage);
-      return next.length ? nearest(layout, next, id, 'x') : null;
-    }
     const columns = [...new Set(layout.order.map(other => layout.cells.get(other).col))].sort((a, b) => a - b);
     for (let at = columns.indexOf(cell.col) + stepStage; at >= 0 && at < columns.length; at += stepStage) {
       const next = inColumn(columns[at]);
@@ -130,23 +150,82 @@ export function neighbor(graph, layout, id, key, orientation = 'horizontal') {
 // ---- Viewport policy (pure; flow-view.js performs the returned action) ----------------------------------------------
 
 /**
- * One row of the viewport event table. `event`: 'manual' (user scroll, drag, zoom, round chip), 'fit' (Fit button or 0),
- * 'follow' (Follow button or f), 'relayout' (topology, collapse or canvas size changed), 'focus-change' (the focus target
- * moved), 'select' (selection, Go to it, keyboard focus), 'terminal' (the run ended).
- * Returns { autoFit, follow, action }, action 'refit' | 'reveal' | 'none'. A graph that fits never reveals (no scrolling).
- * After a 'refit' the caller asks again with event 'focus-change' to decide whether a reveal is still needed.
+ * One row of the desktop viewport event table. `fitMode` is 'readable' (default), 'overview' (Fit) or 'manual' (the user
+ * scrolled, dragged or zoomed). `event`: 'first-entry', 'relayout' (topology, collapse or an actual canvas resize with the
+ * details closed), 'panel' (the drawer opened or closed), 'open-update' (SSE topology or a size observation while the drawer
+ * is open), 'fit' (Fit button or 0), 'manual', 'follow', 'focus-change' (the focus target moved), 'select', 'terminal'.
+ * Returns { fitMode, follow, action }. Actions: 'place' (readable placement at the start or the live target), 'restore' (saved
+ * view), 'rebuild' (recompute for the mode, keep the visible anchor), 'refit' (one overview fit), 'rewrap' (fixed-scale
+ * rewrap for the new canvas width, keep the anchor), 'pin' (keep scale and wrap budget, update within them, keep the anchor),
+ * 'reveal' (scroll the focus target in when it is not visible), 'none'. A graph that fits never reveals.
  */
-export function viewportAction({ event, autoFit, follow, graphFits = false, focusVisible = false } = {}) {
+export function viewportAction({ event, fitMode = 'readable', follow = true, graphFits = false, focusVisible = false } = {}) {
   const needsReveal = !graphFits && !focusVisible;
+  const keep = { fitMode, follow };
   switch (event) {
-    case 'manual': return { autoFit: false, follow: false, action: 'none' };
-    case 'fit': return { autoFit: true, follow, action: 'refit' };
-    case 'follow': return { autoFit, follow: true, action: autoFit ? 'refit' : (needsReveal ? 'reveal' : 'none') };
-    case 'relayout': return { autoFit, follow, action: autoFit ? 'refit' : (follow && needsReveal ? 'reveal' : 'none') };
-    case 'focus-change': return { autoFit, follow, action: follow && needsReveal ? 'reveal' : 'none' };
-    case 'select': return { autoFit, follow, action: needsReveal ? 'reveal' : 'none' };
-    default: return { autoFit, follow, action: 'none' }; // 'terminal' and anything unknown
+    case 'first-entry': return { ...keep, action: fitMode === 'readable' ? 'place' : 'restore' };
+    case 'relayout': return { ...keep, action: fitMode === 'readable' ? 'rebuild' : fitMode === 'overview' ? 'refit' : 'pin' };
+    case 'panel': return { ...keep, action: fitMode === 'manual' ? 'pin' : 'rewrap' };
+    case 'open-update': return { ...keep, action: 'pin' };
+    case 'fit': return { fitMode: 'overview', follow, action: 'refit' };
+    case 'manual': return { fitMode: 'manual', follow: false, action: 'none' };
+    case 'follow': return { ...keep, follow: true, action: needsReveal ? 'reveal' : 'none' };
+    case 'focus-change': return { ...keep, action: follow && needsReveal ? 'reveal' : 'none' };
+    case 'select': return { ...keep, action: needsReveal ? 'reveal' : 'none' };
+    default: return { ...keep, action: 'none' }; // 'terminal' and anything unknown
   }
+}
+
+// ---- Scroll-based zoom and anchors ---------------------------------------------------------------------------------
+// The desktop canvas centres a smaller graph (auto margins) and scrolls a larger one, so the view translation is
+// (sizer offset - scroll), not a free x/y. These helpers keep the world point under the pointer, or a node, fixed.
+
+/** Centring offset of the sizer for graph size `content` ({w,h} at scale k) inside `canvas` ({w,h}). */
+export const sizerOffset = (content, k, canvas) => ({ x: Math.max(0, (canvas.w - content.w * k) / 2), y: Math.max(0, (canvas.h - content.h * k) / 2) });
+
+/** The scroll position that makes `scroll` valid for the sizer at scale `k`. */
+export const clampScroll = (scroll, content, k, canvas) => ({
+  left: Math.min(Math.max(0, scroll.left), Math.max(0, content.w * k - canvas.w)),
+  top: Math.min(Math.max(0, scroll.top), Math.max(0, content.h * k - canvas.h)),
+});
+
+/**
+ * Scroll target after zooming from `k` to `nextK` about `point` (canvas-relative CSS px) so the world point under the pointer
+ * stays put, including the transition between a centred and an overflowing graph. Returns { k, left, top }.
+ */
+export function zoomScrollTarget({ scroll, content, k, nextK, point, canvas }) {
+  const offset = sizerOffset(content, k, canvas);
+  const view = { k, x: offset.x - scroll.left, y: offset.y - scroll.top };
+  const next = zoomAt(view, nextK, point);
+  const nextOffset = sizerOffset(content, next.k, canvas);
+  return { k: next.k, ...clampScroll({ left: nextOffset.x - next.x, top: nextOffset.y - next.y }, content, next.k, canvas) };
+}
+
+/** Two-finger pinch version of zoomScrollTarget: `start` and `now` are [p0, p1] canvas-relative points. */
+export function pinchScrollTarget({ scroll, content, k, start, now, canvas }) {
+  const offset = sizerOffset(content, k, canvas);
+  const next = pinchZoom({ k, x: offset.x - scroll.left, y: offset.y - scroll.top }, start, now);
+  const nextOffset = sizerOffset(content, next.k, canvas);
+  return { k: next.k, ...clampScroll({ left: nextOffset.x - next.x, top: nextOffset.y - next.y }, content, next.k, canvas) };
+}
+
+/** The first node (in layout order) whose box intersects the canvas viewport: { id, dx, dy } = its offset from the viewport's top-left. */
+export function pickAnchor({ positions, order, scroll, k, canvas, content }) {
+  const offset = sizerOffset(content, k, canvas);
+  for (const id of order) {
+    const rect = positions.get(id);
+    if (!rect) continue;
+    const left = rect.x * k + offset.x - scroll.left;
+    const top = rect.y * k + offset.y - scroll.top;
+    if (left + rect.w * k > 0 && top + rect.h * k > 0 && left < canvas.w && top < canvas.h) return { id, dx: left, dy: top };
+  }
+  return null;
+}
+
+/** Scroll that puts the anchor node back at the same viewport offset under the new layout, scale and canvas size. */
+export function scrollForAnchor({ rect, anchor, content, k, canvas }) {
+  const offset = sizerOffset(content, k, canvas);
+  return clampScroll({ left: rect.x * k + offset.x - anchor.dx, top: rect.y * k + offset.y - anchor.dy }, content, k, canvas);
 }
 
 /**

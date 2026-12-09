@@ -18,22 +18,28 @@
       </div>
       <button id="open-settings" type="button" class="small-btn" data-i18n-title="nav.settings" title="Settings"><span aria-hidden="true">⚙</span> <span data-i18n="nav.settings">Settings</span></button>
       <span id="busy-indicator" class="busy-indicator" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text" data-i18n="busy.working">Working…</span></span>
-      <span class="local" id="connection" data-i18n="conn.connecting">Connecting…</span>
+      <span class="local" id="connection" role="status" data-i18n="conn.connecting">Connecting…</span>
     </div>
   </header>
   <main>
-    <aside>
-      <div class="aside-title">
-        <h2 data-i18n="history.title">Run history</h2>
-        <button id="new-run" type="button" class="small-btn" data-i18n="history.newRun">+ New run</button>
-      </div>
-      <nav id="history" data-i18n-aria-label="history.title" aria-label="Run history"></nav>
-      <div class="providers">
+    <aside id="nav">
+      <div class="nav-bar">
         <div class="aside-title">
-          <h2 data-i18n="providers.title">Providers</h2>
-          <button id="refresh-providers" type="button" class="icon-btn" data-i18n-title="providers.recheck" title="Re-check local CLIs">↻</button>
+          <h2 data-i18n="history.title">Run history</h2>
+          <button id="new-run" type="button" class="small-btn" data-i18n="history.newRun">+ New run</button>
         </div>
-        <div id="providers"></div>
+        <button id="nav-toggle" type="button" class="small-btn nav-toggle" aria-expanded="false" aria-controls="nav-body"><span data-i18n="nav.toggle">Runs &amp; providers</span> <span aria-hidden="true">▾</span></button>
+      </div>
+      <div id="nav-body" class="nav-body">
+        <nav id="history" data-i18n-aria-label="history.title" aria-label="Run history"></nav>
+        <div class="providers">
+          <div class="aside-title">
+            <h2 data-i18n="providers.title">Providers</h2>
+            <button id="refresh-providers" type="button" class="icon-btn" data-i18n-title="providers.recheck" title="Re-check local CLIs">↻</button>
+          </div>
+          <div id="providers"></div>
+        <p id="providers-none" class="history-empty" role="status" hidden><span data-i18n="providers.none">No usable agents found. Add or fix one in Settings, or choose Paste Markdown to run manually.</span></p>
+        </div>
       </div>
     </aside>
 
@@ -77,7 +83,7 @@
               <span class="help" data-i18n="suggest.help">Suggested from the folder (free, no model call):</span>
               <div id="prompt-chips" class="prompt-chips"></div>
             </div>
-            <label id="clarify-option" class="inline-check">
+            <label data-i18n-title="tip.clarify.option" title="" id="clarify-option" class="has-tip inline-check">
               <input id="clarify-first" type="checkbox" checked> <span data-i18n="clarify.option">Discuss requirements first (the Lead Author asks clarifying questions before drafting)</span>
             </label>
           </div>
@@ -144,6 +150,7 @@
             <div class="buttons">
               <button type="button" id="add-folder" class="small-btn" data-i18n="folders.add">+ Add another folder</button>
             </div>
+            <div id="form-git-graph" class="git-graph-panel gg-inline" role="complementary" data-i18n-aria-label="gg.title" aria-label="Git history" hidden></div>
           </details>
 
           <details class="advanced" id="output-folder">
@@ -191,6 +198,7 @@
             </div>
           </section>
 
+          <p id="call-summary" class="call-summary" aria-hidden="true"></p>
           <section id="classic-config" hidden>
             <label id="revise-option" class="inline-check" hidden>
               <input id="revise-after-review" type="checkbox" checked> <span data-i18n="classic.revise">Revise plan after review</span>
@@ -199,38 +207,38 @@
           </section>
 
           <section id="run-settings" class="config-panel run-settings" aria-labelledby="run-settings-title">
-            <div class="config-header">
-              <div>
-                <h2 id="run-settings-title" data-i18n="rs.title">Run settings</h2>
-                <p class="help" data-i18n="rs.help">Prefilled from Settings. Changes apply to this run only unless you save them as defaults.</p>
-              </div>
-            </div>
+            <details id="run-settings-details" class="run-settings-details">
+            <summary class="run-settings-summary">
+              <span id="run-settings-title" class="run-settings-heading" data-i18n="rs.title">Run settings</span>
+              <span class="help" data-i18n="rs.collapsedHint">Prefilled from Settings — open to change for this run</span>
+            </summary>
+            <p class="help" data-i18n="rs.help">Prefilled from Settings. Changes apply to this run only unless you save them as defaults.</p>
             <div class="run-settings-grid">
               <div id="run-settings-consensus" class="run-settings-group">
-                <label for="max-rounds"><span data-i18n="rs.maxRounds">Max rounds</span> <span id="max-rounds-range" class="help"></span></label>
+                <label class="has-tip" data-i18n-title="tip.rs.maxRounds" title="" for="max-rounds"><span data-i18n="rs.maxRounds">Max rounds</span> <span id="max-rounds-range" class="help"></span></label>
                 <input id="max-rounds" type="number" min="1" max="6" step="1" value="3" inputmode="numeric">
-                <label for="clarify-turns" id="clarify-turns-label"><span data-i18n="rs.clarifyTurns">Clarify turns</span> <span id="clarify-turns-range" class="help"></span></label>
+                <label class="has-tip" data-i18n-title="tip.rs.clarifyTurns" title="" for="clarify-turns" id="clarify-turns-label"><span data-i18n="rs.clarifyTurns">Clarify turns</span> <span id="clarify-turns-range" class="help"></span></label>
                 <input id="clarify-turns" type="number" min="1" max="5" step="1" value="5" inputmode="numeric">
-                <label for="model-call-budget"><span data-i18n="rs.budget">Model call budget</span> <span class="help" data-i18n="rs.budgetHint">(blank = settings default)</span></label>
+                <label class="has-tip" data-i18n-title="tip.rs.budget" title="" for="model-call-budget"><span data-i18n="rs.budget">Model call budget</span> <span class="help" data-i18n="rs.budgetHint">(blank = settings default)</span></label>
                 <input id="model-call-budget" type="number" min="0" max="500" step="1" inputmode="numeric" placeholder="Settings default">
               </div>
               <div class="run-settings-group">
-                <label for="run-timeout"><span data-i18n="rs.timeout">Timeout per call (minutes)</span> <span id="run-timeout-range" class="help">(1–60)</span></label>
+                <label class="has-tip" data-i18n-title="tip.rs.timeout" title="" for="run-timeout"><span data-i18n="rs.timeout">Timeout per call (minutes)</span> <span id="run-timeout-range" class="help">(1–60)</span></label>
                 <input id="run-timeout" type="number" min="1" max="60" step="1" inputmode="numeric" data-i18n-placeholder="rs.timeoutPlaceholder" placeholder="Each provider's setting">
-                <label for="run-ref-files"><span data-i18n="rs.refFiles">Reference files</span> <span id="run-ref-files-range" class="help"></span></label>
+                <label class="has-tip" data-i18n-title="tip.rs.refFiles" title="" for="run-ref-files"><span data-i18n="rs.refFiles">Reference files</span> <span id="run-ref-files-range" class="help"></span></label>
                 <input id="run-ref-files" type="number" min="1" max="200" step="1" inputmode="numeric">
-                <label for="run-ref-kib"><span data-i18n="rs.refKib">Reference context KiB</span> <span id="run-ref-kib-range" class="help"></span></label>
+                <label class="has-tip" data-i18n-title="tip.rs.refKib" title="" for="run-ref-kib"><span data-i18n="rs.refKib">Reference context KiB</span> <span id="run-ref-kib-range" class="help"></span></label>
                 <input id="run-ref-kib" type="number" min="16" max="4096" step="1" inputmode="numeric">
-                <label id="run-live-label" class="inline-check" for="run-live">
+                <label data-i18n-title="tip.rs.live" title="" id="run-live-label" class="has-tip inline-check" for="run-live">
                   <input id="run-live" type="checkbox" checked> <span data-i18n="rs.live">Allow live read-only repo access</span>
                 </label>
-                <label for="run-allow-tools" data-i18n="rs.allowTools">Allow tools for this run (comma list)</label>
+                <label class="has-tip" data-i18n-title="tip.rs.allowTools" title="" for="run-allow-tools" data-i18n="rs.allowTools">Allow tools for this run (comma list)</label>
                 <input id="run-allow-tools" type="text" maxlength="200" autocomplete="off" placeholder="WebFetch, read_url">
                 <p class="help" data-i18n="rs.allowToolsHelp">Opt-in, default blocked.</p>
-                <label id="run-ask-label" class="inline-check" for="run-ask-tools">
+                <label data-i18n-title="tip.rs.askTools" title="" id="run-ask-label" class="has-tip inline-check" for="run-ask-tools">
                   <input id="run-ask-tools" type="checkbox"> <span data-i18n="rs.askTools">Ask me before blocked tools (Claude)</span>
                 </label>
-                <label id="run-tool-restrictions-label" class="inline-check" for="run-tool-restrictions">
+                <label data-i18n-title="tip.rs.toolRestrictions" title="" id="run-tool-restrictions-label" class="has-tip inline-check" for="run-tool-restrictions">
                   <input id="run-tool-restrictions" type="checkbox" checked> <span data-i18n="rs.toolRestrictions">Tool restrictions</span>
                 </label>
                 <p id="run-tool-restrictions-warn" class="help tool-warn" data-i18n="tr.warn" hidden>Agents can edit or delete files in your study folders and run any command (including network). Use only with folders you have backed up / under Git.</p>
@@ -241,22 +249,26 @@
               <button id="run-save-default" type="button" class="small-btn" data-i18n="rs.saveDefault">Save as default</button>
               <button id="run-reset" type="button" class="small-btn" data-i18n="rs.reset">Reset to defaults</button>
             </div>
+            </details>
           </section>
 
           <div id="model-datalists"></div>
 
-          <p id="call-estimate" class="help call-estimate" role="status"></p>
-
-          <button id="start" class="primary" type="submit" disabled>
-            <span id="start-label">Start consensus loop</span> <span aria-hidden="true">→</span>
-          </button>
+          </div>
+          <div class="create-footer">
+            <div id="run-preview" class="run-preview" aria-labelledby="run-preview-title"></div>
+            <p id="call-estimate" class="help call-estimate" role="status"></p>
+            <p id="start-feedback" class="field-error" role="alert" hidden></p>
+            <button id="start" class="primary" type="submit" disabled>
+              <span id="start-label">Start consensus loop</span> <span aria-hidden="true">→</span>
+            </button>
           </div>
         </form>
       </section>
 
       <section id="detail" hidden>
         <div id="flow-titlebar" class="flow-titlebar">
-          <strong id="flow-titlebar-title" class="flow-titlebar-title"></strong>
+          <button id="flow-titlebar-title" type="button" class="flow-titlebar-title" aria-expanded="false" data-i18n-title="run.titleShowFull" title="Show the full title"></button>
           <span id="flow-titlebar-badge" class="pill"></span>
           <span class="flow-titlebar-actions">
             <button id="flow-stop" type="button" class="danger small-btn" data-i18n="run.stop" hidden>Stop run</button>
@@ -265,25 +277,42 @@
           </span>
         </div>
         <div class="detail-top">
-          <div>
+          <div class="detail-main">
             <p id="detail-eyebrow" class="eyebrow">Workflow run</p>
-            <h1 id="run-title"></h1>
+            <div class="run-title-row">
+              <h1 id="run-title" class="run-title" tabindex="-1"></h1>
+              <button id="rename-run" type="button" class="icon-btn" data-i18n-title="run.rename" data-i18n-aria-label="run.rename" title="Rename run" aria-label="Rename run"><span aria-hidden="true">✎</span></button>
+              <button id="run-details-toggle" type="button" class="small-btn" aria-expanded="false" aria-controls="run-details"><span data-i18n="run.details">Details</span> <span aria-hidden="true">▾</span></button>
+            </div>
+            <form id="rename-form" class="rename-form" hidden>
+              <label for="rename-input" class="rename-label" data-i18n="run.renameLabel">Run name</label>
+              <input id="rename-input" type="text" maxlength="120" autocomplete="off">
+              <p id="rename-feedback" class="field-error" role="alert" hidden></p>
+              <span class="buttons">
+                <button type="submit" class="primary small-btn" data-i18n="common.save">Save</button>
+                <button id="rename-cancel" type="button" class="small-btn" data-i18n="common.cancel">Cancel</button>
+              </span>
+            </form>
             <div class="status-bar">
+              <span id="run-mode-badge" class="pill"></span>
               <span id="run-badge" class="pill"></span>
               <span id="run-unrestricted-badge" class="pill pill-warn" data-i18n="tr.badge" hidden>Tool restrictions: off</span>
               <span id="run-status" class="sub-inline"></span>
+            </div>
+            <div id="run-details" class="run-details" hidden>
+              <p id="run-full-title" class="run-full-title"></p>
+              <p id="run-full-prompt" class="run-full-prompt"></p>
               <span id="linked-folder" class="git-badge" hidden></span>
             </div>
           </div>
           <div class="detail-buttons">
+            <div id="view-toggle" class="view-toggle" role="group" data-i18n-aria-label="flow.toggle.label" aria-label="Run view">
+            <button id="view-list" type="button" class="seg-btn" data-i18n="flow.view.list" aria-pressed="false">List</button>
+            <button id="view-flow" type="button" class="seg-btn" data-i18n="flow.view.flow" aria-pressed="true">Flow</button>
+            </div>
             <button id="stop" class="danger" type="button" data-i18n="run.stop" hidden>Stop run</button>
             <button id="delete-run" class="ghost-danger" type="button" data-i18n="run.delete" hidden>Delete</button>
           </div>
-        </div>
-
-        <div id="view-toggle" class="view-toggle" role="group" data-i18n-aria-label="flow.toggle.label" aria-label="Run view">
-          <button id="view-list" type="button" class="seg-btn" data-i18n="flow.view.list" aria-pressed="false">List</button>
-          <button id="view-flow" type="button" class="seg-btn" data-i18n="flow.view.flow" aria-pressed="true">Flow</button>
         </div>
 
         <section id="unsettled-banner" class="banner-warn" hidden>
@@ -292,6 +321,7 @@
             <p id="unsettled-desc" class="help" data-i18n="unsettled.desc">Inspect the Findings &amp; Settlement Report to review remaining disagreements, run an extra settlement round, or accept the current plan version as final.</p>
           </div>
           <div class="buttons">
+            <button type="button" class="small-btn jump-outcome" data-i18n="list.outcome.jump">↓ Go to the decision</button>
             <button id="add-round-btn" class="primary" type="button" data-i18n="unsettled.addRound">+1 Settlement Round (Revise &amp; Re-verify)</button>
             <button id="finalize-btn" type="button" data-i18n="unsettled.finalize">Accept Current Plan as Final</button>
           </div>
@@ -303,6 +333,7 @@
             <p id="budget-desc" class="help"></p>
           </div>
           <div class="buttons">
+            <button type="button" class="small-btn jump-outcome" data-i18n="list.outcome.jump">↓ Go to the decision</button>
             <label for="budget-raise" class="help" data-i18n="budget.raiseBy">Raise by</label>
             <input id="budget-raise" type="number" min="1" max="500" step="1" value="10" inputmode="numeric" class="budget-raise-input">
             <button id="budget-continue-btn" class="primary" type="button" data-i18n="budget.continue">Raise budget &amp; continue</button>
@@ -326,22 +357,27 @@
 
         <div id="detail-tabs" class="tabs" role="tablist"></div>
 
-        <section id="flow-root" class="flow-root" hidden></section>
+        <div id="run-body" class="run-body">
+          <div class="run-main">
+          <section id="flow-root" class="flow-root" hidden></section>
 
-        <section id="export-modal" class="export-bar" hidden>
-          <form id="export-form" class="export-form">
-            <strong id="export-heading" data-i18n="export.heading">Save to project folder</strong>
-            <div class="export-inputs">
-              <input type="text" id="export-root" placeholder="/absolute/path/to/project" required>
-              <input type="text" id="export-file" placeholder="settled-plan.md" required>
-              <button type="submit" class="primary small-btn" data-i18n="export.save">Save file</button>
-              <button type="button" id="export-cancel" class="small-btn" data-i18n="common.cancel">Cancel</button>
-            </div>
-            <p id="export-feedback" class="help" role="status" hidden></p>
-          </form>
-        </section>
+          <section id="export-modal" class="export-bar" hidden>
+            <form id="export-form" class="export-form">
+              <strong id="export-heading" data-i18n="export.heading">Save to project folder</strong>
+              <div class="export-inputs">
+                <input type="text" id="export-root" placeholder="/absolute/path/to/project" required>
+                <input type="text" id="export-file" placeholder="settled-plan.md" required>
+                <button type="submit" class="primary small-btn" data-i18n="export.save">Save file</button>
+                <button type="button" id="export-cancel" class="small-btn" data-i18n="common.cancel">Cancel</button>
+              </div>
+              <p id="export-feedback" class="help" role="status" hidden></p>
+            </form>
+          </section>
 
-        <div id="tab-content"></div>
+          <div id="tab-content"></div>
+          </div>
+          <div id="git-graph-panel" class="git-graph-panel" role="complementary" data-i18n-aria-label="gg.title" aria-label="Git history" hidden></div>
+        </div>
       </section>
     </section>
   </main>

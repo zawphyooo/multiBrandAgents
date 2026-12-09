@@ -411,3 +411,34 @@ test('diffAnnouncements: transitions only, never the first graph, never stream d
   assert.deepEqual(diffAnnouncements(buildFlowGraph(queued), buildFlowGraph(failedRun)).map(e => e.kind), ['runFailed']);
   assert.deepEqual(diffAnnouncements(graphA, buildFlowGraph({ ...before, id: 'other' })), [], 'another run is never compared');
 });
+
+test('cards carry relevant metadata: the task shows mode, source and folders; the outcome shows rounds, calls and the artifact', () => {
+  const run = { ...clone(fixtures['consensus-settled-r1']), projects: [{ root: '/a' }, { root: '/b' }], callsUsed: 7 };
+  const graph = buildFlowGraph(run);
+  const task = graph.index.get('task');
+  assert.deepEqual(task.meta.a.map(item => item.key), ['flow.meta.mode.consensus', 'flow.meta.source.task']);
+  assert.deepEqual(task.meta.b, [{ key: 'flow.meta.folders', params: { count: 2 }, plural: true }]);
+  const outcome = graph.index.get('outcome');
+  assert.equal(outcome.meta.a[0].params.count, 1, 'rounds');
+  assert.ok(outcome.meta.b.some(item => item.params?.count === 7), 'calls used');
+  assert.ok(outcome.meta.b.some(item => item.key === 'flow.meta.artifact'), 'artifact available');
+  // legacy runs without those fields keep the same geometry and simply omit the values
+  const legacy = buildFlowGraph({ mode: 'consensus', consensus: { rounds: [] } });
+  assert.deepEqual(legacy.index.get('task').meta.b, []);
+  assert.deepEqual(legacy.index.get('outcome').meta, { a: [], b: [] });
+  // the card signature changes with metadata
+  assert.notEqual(cardSig(task, 'en'), cardSig(buildFlowGraph(clone(fixtures['consensus-settled-r1'])).index.get('task'), 'en'));
+});
+
+test('review verdict badges carry a short localized form with the count', () => {
+  const review = buildFlowGraph(fixtures['consensus-6round-unsettled']).index.get('round-1-r0');
+  assert.equal(review.badge.verdict, 'needs-revision');
+  assert.equal(review.badge.shortKey, 'flow.badge.needsRevisionShort');
+  assert.deepEqual(review.badge.params, { count: 2 });
+  for (const key of ['flow.badge.needsRevisionShort', 'flow.badge.settledShort', 'flow.badge.needsRevision', 'flow.badge.settled']) {
+    assert.ok(en[key] && my[key], key);
+    assert.ok(!/^[A-Z _()0-9{}✓]+$/.test(en[key].replace('{count}', '5')), `${key} is not an all-caps literal`);
+    assert.match(my[key], /[က-႟]/, `${key} is Burmese`);
+  }
+  assert.ok(my['flow.badge.needsRevisionShort'].includes('{count}'));
+});

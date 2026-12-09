@@ -6,9 +6,14 @@ import { buildOverrides, defaultRunSettings, runSettingsErrors, settingsWithRunV
 import { confirmUnverified, createSettingsView } from './settings.js';
 import { createFlowView } from './flow-view.js';
 import { FLOW_NARROW_PX } from './flow-layout.js';
-import { decisionSummary, hashText, modelDisplay } from './flow-model.js';
+import { callsByKey, decisionSummary, hashText, modelDisplay, planWarnings, totalInput } from './flow-model.js';
+import { buildNodeTelemetry, buildOverviewTelemetry } from './flow-telemetry.js';
 import { escapeTarget } from './flow-viewport.js';
 import { collectUnresolved } from './unresolved.js';
+import { previewModel, previewSig } from './run-preview.js';
+import { buildDiffViewer, buildImplementTimeline, buildStartForm, renderImplementDetails } from './impl-view.js';
+import { implementBadge } from './impl-model.js';
+import { createGitGraphPanel } from './git-graph-view.js';
 
 const $ = id => document.getElementById(id);
 const builtinNames = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
@@ -39,7 +44,20 @@ const stateKeys = {
   waiting: tk('state.waiting'), unsettled: tk('state.unsettled'), 'budget-reached': tk('state.budgetReached'),
   settled: tk('state.settled'), ready: tk('state.ready'), 'setup-required': tk('state.setupRequired'),
   'unsupported-version': tk('state.unsupportedVersion'), 'unverified-platform': tk('state.unverifiedPlatform'),
+  'awaiting-changes': tk('state.awaitingChanges'), 'awaiting-approval': tk('state.awaitingApproval'),
 };
+let implEnabled = false;
+let knownRuns = [];
+const implDrafts = new Map();
+// Context for the implement-run builders (public/impl-view.js).
+function implCtx() {
+  return {
+    api, t, tn, stateLabel, drafts: implDrafts, providerName: id => providerName(id),
+    copyText, show, notice, report, confirm: text => window.confirm(text),
+    refresh: async () => { await refresh(); },
+    openDoc: viewId => flowView?.openDoc(viewId),
+  };
+}
 // Run/step/provider state words are translated; unknown values fall back to the raw value.
 const stateLabel = state => (stateKeys[state] ? t(stateKeys[state]) : String(state ?? '').replaceAll('-', ' '));
 
@@ -64,6 +82,9 @@ let folderRequest = 0;
 let appSettings; // last settings payload (prefills Run settings)
 let runDefaults; // defaultRunSettings(appSettings)
 let folderRows;
+// Git graph side panels: one beside the run (List and Flow), one in the new-run form for the inspected folders.
+const runGraphPanel = createGitGraphPanel(document.getElementById('git-graph-panel'), { api, t });
+const formGraphPanel = createGitGraphPanel(document.getElementById('form-git-graph'), { api, t, inline: true });
 let authorPicker = null;
 let reviewerPickers = new Map();
 let classicPickers = [];
@@ -78,6 +99,11 @@ function el(tag, text, className) {
 function notice(message = '') {
   $('notice').textContent = message;
   $('notice').hidden = !message;
+  // Feedback for a failed action must be seen where the user is working: inside the details panel (the modal sheet on phones).
+  if (message && flowActive && flowView?.isPanelOpen()) {
+    $('notice').hidden = true;
+    flowView.panelFeedback(message, 'error');
+  } else if (!message && flowActive) flowView?.panelFeedback('', 'error');
 }
 
 function report(error) {
@@ -85,8 +111,26 @@ function report(error) {
 }
 
 // Set once; restored when the language changes (see refreshLanguageUi).
+let connectionKey = 'conn.connecting';
+let connectionStale = false;
 function setConnection(key) {
+  connectionKey = key;
   i18nText($('connection'), key);
+  syncStale();
+}
+
+// After a disconnect the page keeps its last view but says so; the marker clears only after a refresh succeeds.
+function syncStale() {
+  $('connection').classList.toggle('is-stale', connectionStale);
+  if (connectionStale) i18nText($('connection'), 'conn.stale');
+}
+function markStale(on) {
+  connectionStale = on;
+  if (on) syncStale();
+  else {
+    $('connection').classList.remove('is-stale');
+    i18nText($('connection'), connectionKey);
+  }
 }
 
 async function api(path, data, method) {
@@ -329,6 +373,8 @@ function createModelEffortPicker(initialProvider) {
 }
 
 function renderProviderList() {
+  const usable = capabilities.some(c => c.provider !== 'manual' && c.status === 'ready');
+  $('providers-none').hidden = usable || !capabilities.length;
   $('providers').replaceChildren(
     ...capabilities
       .filter(c => c.provider !== 'manual')
@@ -531,10 +577,12 @@ function runBudgetValue() {
 function currentSelection() {
   const strategy = selectedStrategy();
   const existing = isExistingSource();
+  const source = existing && linkSelected() ? 'linked' : 'paste';
   if (strategy === 'consensus') {
     return {
       strategy,
       existing,
+      source,
       clarify: !existing && $('clarify-first').checked,
       maxRounds: Number($('max-rounds').value) || 3,
       clarifyTurns: Number($('clarify-turns').value) || appLimits.clarifyMaxTurns,
@@ -546,15 +594,70 @@ function currentSelection() {
   }
   const mode = selectedClassicMode();
   const indexes = mode === 'workflow' ? [0, 1, 2] : mode === 'review-revise' ? [1, 2] : [1];
-  return { strategy, steps: indexes.map(i => ({ provider: $('provider-' + i)?.value })) };
+  return { strategy, existing, source, mode, steps: indexes.map(i => ({ provider: $('provider-' + i)?.value })) };
 }
 
+const previewRoleKeys = {
+  clarify: tk('preview.role.clarify'), brief: tk('preview.role.brief'), draft: tk('preview.role.draft'), review: tk('preview.role.review'), revise: tk('preview.role.revise'),
+};
+let lastPreviewSig = '';
+
+function previewWho(entry) {
+  if (entry?.manual) return t('preview.who.manual');
+  if (entry?.missing) return t('preview.who.missing');
+  return entry?.provider ? (names[entry.provider] ?? entry.provider) : '';
+}
+
+// The ordered stages of the run, rebuilt only when the effective selection (or the language) changes.
+function renderPreview(selection) {
+  const model = previewModel(selection);
+  const sig = previewSig(model, getLanguage());
+  if (sig === lastPreviewSig) return;
+  lastPreviewSig = sig;
+  const host = $('run-preview');
+  const title = el('h3', t('preview.title'));
+  title.id = 'run-preview-title';
+  const list = el('ol', null, 'preview-list');
+  const step = (tag, role, whoEntry, extra) => {
+    const item = el(tag, null, 'preview-step');
+    item.append(el('span', role, 'preview-role'));
+    if (whoEntry) item.append(el('span', previewWho(whoEntry), whoEntry.missing ? 'preview-who preview-missing' : 'preview-who'));
+    if (extra) item.append(el('span', extra, 'preview-who'));
+    return item;
+  };
+  for (const item of model.items) {
+    if (item.role === 'loop') {
+      const loop = el('li', null, 'preview-loop');
+      loop.append(el('span', t('preview.loop', { rounds: item.rounds }), 'preview-loop-label'));
+      const parallel = el('ul', null, 'preview-parallel');
+      parallel.setAttribute('aria-label', t('preview.parallel'));
+      for (const reviewer of item.reviewers) {
+        const row = el('li');
+        row.append(el('span', t('preview.role.review'), 'preview-role'), el('span', previewWho(reviewer.who), reviewer.who.missing ? 'preview-who preview-missing' : 'preview-who'));
+        parallel.append(row);
+      }
+      loop.append(parallel, step('p', t('preview.role.revise'), item.revise.who));
+      list.append(loop);
+    } else if (item.role === 'input') {
+      list.append(step('li', t(item.source === 'linked' ? 'preview.input.linked' : 'preview.input.paste')));
+    } else if (item.role === 'draft' && selection.strategy === 'classic') list.append(step('li', t(roleKeys.Plan), item.who));
+    else if (item.role === 'review' && selection.strategy === 'classic') list.append(step('li', t(roleKeys.Review), item.who));
+    else if (item.role === 'revise' && selection.strategy === 'classic') list.append(step('li', t(roleKeys.Revise), item.who));
+    else list.append(step('li', t(previewRoleKeys[item.role]), item.who));
+  }
+  host.replaceChildren(title, list);
+}
+
+// One snapshot per update feeds the estimate, the Participants summary and the preview, so they always agree.
 function updateEstimate() {
+  const selection = currentSelection();
   const estimate = estimateCalls({
-    ...currentSelection(),
+    ...selection,
     perToken: id => Boolean(capabilities.find(c => c.provider === id)?.perToken),
   });
   $('call-estimate').textContent = describeEstimate(estimate, id => names[id] ?? id);
+  $('call-summary').textContent = tn('estimate.calls', estimate.calls) + (estimate.budget ? t('estimate.budget', { budget: estimate.budget }) : '');
+  renderPreview(selection);
   return estimate;
 }
 
@@ -569,7 +672,7 @@ function applyDefaultLabels() {
   if (runDefaults) {
     $('run-ref-files-range').textContent = `(1–${runDefaults.referenceFilesMax})`;
     $('run-ref-kib-range').textContent = `(16–${runDefaults.referenceContextKiB})`;
-    $('run-live-label').title = runDefaults.liveRepoAllowed ? '' : t('rs.liveOff');
+    $('run-live-label').title = runDefaults.liveRepoAllowed ? t('tip.rs.live') : t('rs.liveOff');
   }
 }
 
@@ -623,13 +726,31 @@ function readRunSettings() {
   };
 }
 
+// Run-settings error keys -> the field that holds the value.
+const runSettingFields = {
+  maxRounds: 'max-rounds', clarifyTurns: 'clarify-turns', maxModelCalls: 'model-call-budget', timeoutMinutes: 'run-timeout',
+  referenceFilesMax: 'run-ref-files', referenceContextKiB: 'run-ref-kib',
+};
+
+// An error that knows which control it belongs to; the submit handler shows it next to that control.
+function fieldError(message, field) {
+  const error = new Error(message);
+  error.field = field;
+  return error;
+}
+
 // Throws the first problem so the user sees it before the server round-trip.
 function validatedRunSettings() {
   const errors = runSettingsErrors(readRunSettings(), appSettings);
-  const first = Object.values(errors)[0];
-  if (first) throw new Error(first);
+  const [firstKey, first] = Object.entries(errors)[0] ?? [];
+  if (first) throw fieldError(first, runSettingFields[firstKey]);
   const base = buildOverrides(readRunSettings(), runDefaults);
-  const tools = toolOverrides({ allowText: $('run-allow-tools').value, askTools: $('run-ask-tools').checked, toolRestrictions: $('run-tool-restrictions').checked }, appSettings);
+  let tools;
+  try {
+    tools = toolOverrides({ allowText: $('run-allow-tools').value, askTools: $('run-ask-tools').checked, toolRestrictions: $('run-tool-restrictions').checked }, appSettings);
+  } catch (error) {
+    throw fieldError(error.message, 'run-allow-tools');
+  }
   return base || tools ? { ...base, ...tools } : undefined;
 }
 
@@ -652,7 +773,9 @@ $('run-save-default').onclick = async () => {
     const saved = await api('/settings', settingsWithRunValues(fresh, values), 'PUT');
     appSettings = saved.settings;
     appDefaults = saved.settings.defaults;
+    implEnabled = Boolean(saved.settings.implementation?.enabled);
     appLimits = saved.settings.limits ?? appLimits;
+    implEnabled = Boolean(saved.settings.implementation?.enabled);
     runDefaults = defaultRunSettings(appSettings);
     setRunSettingsStatus(t('rs.status.saved'));
   } catch (error) {
@@ -670,6 +793,7 @@ async function refreshCapabilities() {
   appSettings = settings.settings;
   appDefaults = settings.settings.defaults;
   appLimits = settings.settings.limits ?? appLimits;
+  implEnabled = Boolean(settings.settings.implementation?.enabled);
   renderProviders();
   applyDefaults();
   applyComposerMode();
@@ -682,18 +806,19 @@ function formatDuration(ms) {
   return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
 }
 
-function formatTelemetry(telemetry) {
+function formatTelemetry(telemetry, provider) {
   if (!telemetry) return '';
   const parts = [];
   if (telemetry.model) parts.push(telemetry.model);
   if (typeof telemetry.durationMs === 'number') parts.push(formatDuration(telemetry.durationMs));
   if (telemetry.usage) {
     const u = telemetry.usage;
+    const { input, cached } = totalInput(provider, telemetry);
     const fmt = n => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n ?? 0));
-    let tok = t('telemetry.tokens', { in: fmt(u.inputTokens), out: fmt(u.outputTokens) });
+    let tok = t('telemetry.tokens', { in: fmt(input ?? 0), out: fmt(u.outputTokens) });
     const sub = [];
     if (u.thinkingTokens) sub.push(t('telemetry.thinking', { count: fmt(u.thinkingTokens) }));
-    if (u.cacheReadTokens) sub.push(t('telemetry.cached', { count: fmt(u.cacheReadTokens) }));
+    if (cached) sub.push(t('telemetry.cached', { count: fmt(cached) }));
     if (sub.length) tok += ` (${sub.join(', ')})`;
     parts.push(tok);
     if (typeof u.estimatedCostUsd === 'number' && u.estimatedCostUsd > 0) {
@@ -704,9 +829,13 @@ function formatTelemetry(telemetry) {
 }
 
 function runBadgeInfo(run) {
+  if (run.mode === 'implement') {
+    const [key, cls] = implementBadge(run);
+    return [key ? t(key) : stateLabel(run.state).toUpperCase(), cls];
+  }
   if (run.mode === 'consensus') {
     const outcome = run.consensus?.outcome ?? run.consensus?.outcome;
-    if (run.state === 'completed' && outcome === 'settled') return ['SETTLED ✓', 'pill-lime'];
+    if (run.state === 'completed' && outcome === 'settled') return [t('flow.badge.settled'), 'pill-lime'];
     if (run.state === 'completed') return [t('badge.finalized'), 'pill-lime'];
     if (run.state === 'unsettled') return [t('badge.unsettled'), 'pill-amber'];
     if (run.state === 'budget-reached') return [t('badge.budget'), 'pill-amber'];
@@ -747,6 +876,18 @@ function runningItems(run) {
     const base = names[item?.provider] ?? item?.label ?? item?.provider ?? t('work.agent');
     return item?.model ? `${base} (${item.model})` : base;
   };
+  if (run.mode === 'implement' && run.implement) {
+    const impl = run.implement;
+    if (run.state === 'running' && impl.stage === 'preparing') items.push({ key: 'prepare', who: t('impl.work.app'), what: t('impl.work.prepare'), startedAt: null });
+    for (const round of impl.rounds ?? []) {
+      for (const pass of round.passes ?? []) if (pass.state === 'running') items.push({ key: pass.id, who: label(pass), what: t('impl.work.implement', { round: round.round }), startedAt: pass.startedAt });
+      for (const gate of round.gates ?? []) if (gate.state === 'running') items.push({ key: `round-${round.round}-gate`, who: t('impl.work.app'), what: t('impl.work.checks', { round: round.round }), startedAt: gate.startedAt });
+      for (const batch of round.batches ?? []) for (const review of batch.reviews ?? []) {
+        if (review.state === 'running') items.push({ key: `round-${round.round}-${review.slotId}`, who: review.label ?? label(review), what: t('impl.work.review', { round: round.round }), startedAt: review.startedAt });
+      }
+    }
+    return items;
+  }
   if (run.mode === 'consensus' && run.consensus) {
     const c = run.consensus;
     if (c.clarify?.state === 'running') {
@@ -878,7 +1019,7 @@ function renderUnresolvedInto(container, run, data = unresolvedData(run)) {
   for (const reviewer of data.reviewers) {
     const card = el('article', null, 'unresolved-reviewer');
     const title = el('div', null, 'unresolved-reviewer-head');
-    title.append(el('strong', reviewer.label), el('span', 'NEEDS_REVISION', 'pill pill-warn'));
+    title.append(el('strong', reviewer.label), el('span', t('verdict.needsRevision'), 'pill pill-warn verdict-pill'));
     let burmese;
     if (reviewer.reviewText) {
       // Items are excerpts of the reviewer's review; translating the whole review shows the matching Burmese text.
@@ -1109,16 +1250,20 @@ function buildDocumentViewer({ key, title, subtitle, text, filename, exportSpec,
   btnDownload.title = t('doc.originalOnly');
   btnDownload.onclick = () => downloadFile(text, filename);
 
-  right.append(btnRendered, btnRaw);
-  if (translateUi) right.append(translateUi.toggle);
-  right.append(btnCopy, btnDownload);
+  // Reading modes and translation sit together; Copy, Download and Save form their own group beside the document.
+  const reading = el('div', null, 'toolbar-group toolbar-reading');
+  reading.append(btnRendered, btnRaw);
+  if (translateUi) reading.append(translateUi.toggle);
+  const files = el('div', null, 'toolbar-group toolbar-files');
+  files.append(btnCopy, btnDownload);
+  right.append(reading, files);
 
   if (exportSpec) {
     const btnExport = el('button', t('doc.saveToFolder'), 'small-btn');
     btnExport.type = 'button';
     btnExport.title = t('doc.originalOnly');
     btnExport.onclick = () => openExportBar(exportSpec);
-    right.append(btnExport);
+    files.append(btnExport);
   }
 
   toolbar.append(left, right);
@@ -1252,7 +1397,7 @@ function buildConsensusTimeline(run) {
     );
     card.append(head);
     if (d.message) card.append(el('p', d.message, 'help'));
-    const telem = formatTelemetry(d.telemetry);
+    const telem = formatTelemetry(d.telemetry, d.provider);
     if (telem) card.append(el('p', telem, 'telemetry-line'));
     markDecision(card, run, d, 'draft');
     const draftActions = buildItemActions(run, d, { key: 'draft' });
@@ -1309,8 +1454,8 @@ function buildConsensusTimeline(run) {
         top.append(
           el(
             'span',
-            rev.settled ? 'SETTLED ✓' : `NEEDS REVISION (${rev.blockingCount ?? '?'})`,
-            'pill ' + (rev.settled ? 'pill-lime' : 'pill-amber'),
+            rev.settled ? t('flow.badge.settled') : t('flow.badge.needsRevision', { count: rev.blockingCount ?? '?' }),
+            'pill verdict-pill ' + (rev.settled ? 'pill-lime' : 'pill-amber'),
           ),
         );
       } else {
@@ -1319,7 +1464,7 @@ function buildConsensusTimeline(run) {
       sub.append(top);
       if (rev.summary) sub.append(el('p', rev.summary, 'help'));
       if (rev.message) sub.append(el('p', rev.message, 'help'));
-      const telem = formatTelemetry(rev.telemetry);
+      const telem = formatTelemetry(rev.telemetry, rev.provider);
       if (telem) sub.append(el('p', telem, 'telemetry-line'));
 
       const streamKey = `round-${r.round}-${rev.slotId}`;
@@ -1351,7 +1496,7 @@ function buildConsensusTimeline(run) {
       );
       revBox.append(top);
       if (revStep.message) revBox.append(el('p', revStep.message, 'help'));
-      const telem = formatTelemetry(revStep.telemetry);
+      const telem = formatTelemetry(revStep.telemetry, revStep.provider);
       if (telem) revBox.append(el('p', telem, 'telemetry-line'));
 
       const streamKey = `round-${r.round}-revise`;
@@ -1373,6 +1518,15 @@ function buildConsensusTimeline(run) {
     }
 
     wrap.append(rCard);
+  }
+  // 3. The decision that ends the loop sits right after the last round, not only in the banner at the top.
+  const outcomeVariant = run.state === 'unsettled' ? 'unsettled' : run.state === 'budget-reached' ? 'budget' : null;
+  if (outcomeVariant) {
+    const card = el('article', null, 'round-card outcome-card');
+    card.id = 'list-outcome-actions';
+    card.append(el('h2', t(outcomeVariant === 'unsettled' ? 'list.outcome.unsettled' : 'list.outcome.budget')));
+    buildOutcomeControls(run, { variant: outcomeVariant }, card);
+    wrap.append(card);
   }
   return wrap;
 }
@@ -1422,7 +1576,7 @@ function buildClassicStepsView(run) {
         key: `${run.id}:step:${index}`,
         kind: 'step',
         title: `${roleLabel(step.role)} · ${names[step.provider] ?? step.provider}`,
-        subtitle: formatTelemetry(step.telemetry) || stateLabel(step.state),
+        subtitle: formatTelemetry(step.telemetry, step.provider) || stateLabel(step.state),
         text: step.artifact.text,
         filename: `${step.role.toLowerCase()}.md`,
         exportSpec: {
@@ -1726,6 +1880,15 @@ function buildItemActions(run, item, { key, slotId = '', index } = {}) {
     box.append(el('p', t('approval.asked', { tool: record.tool, target: record.target || '—', decision: decisionLabel(record.decision) }), 'help approval-log'));
   }
 
+  // Completed items can still carry blocked calls (Tool restrictions off: the run continued). Show them as a notice.
+  if (!isDecision && item.denials?.length) {
+    box.append(el('strong', t('tools.blockedNotice')));
+    const list = el('ul', null, 'denials');
+    for (const denial of item.denials) {
+      list.append(el('li', [denial.tool, denial.target].filter(Boolean).join(' · ') + (denial.reason ? ` — ${denial.reason}` : '')));
+    }
+    box.append(list);
+  }
   if (!isDecision) return box.childNodes.length ? box : null;
 
   // Blocked tool calls + retry with allowed tools.
@@ -1939,7 +2102,8 @@ let runView = (() => {
 // Puts the export form back where the List view expects it (and hides it).
 function placeExportForm() {
   const modal = $('export-modal');
-  if (modal.parentElement !== $('detail')) $('detail').insertBefore(modal, $('tab-content'));
+  const home = $('tab-content').parentElement; // .run-main inside #run-body (beside the git graph panel)
+  if (modal.parentElement !== home) home.insertBefore(modal, $('tab-content'));
 }
 
 function syncViewToggle() {
@@ -1969,6 +2133,28 @@ let flowFullscreen = (() => {
 // One media query owns the wide/narrow decision (FLOW_NARROW_PX mirrors the styles.css breakpoints).
 const narrowMq = window.matchMedia(`(max-width: ${FLOW_NARROW_PX}px)`);
 
+// Navigation: a rail above 1024 px, a disclosure row at or below it, and also while Flow needs the room for its drawer.
+const compactMq = window.matchMedia('(max-width: 1024px)');
+let flowCompact = false;
+function syncNavCompact() {
+  const compact = compactMq.matches || flowCompact;
+  document.body.classList.toggle('nav-compact', compact);
+  if (!compact) {
+    $('nav').classList.remove('nav-open');
+    $('nav-toggle').setAttribute('aria-expanded', 'false');
+  }
+}
+compactMq.addEventListener('change', syncNavCompact);
+syncNavCompact();
+$('nav-toggle').onclick = () => {
+  const open = !$('nav').classList.contains('nav-open');
+  $('nav').classList.toggle('nav-open', open);
+  $('nav-toggle').setAttribute('aria-expanded', String(open));
+};
+// Choosing a run or New run closes the disclosure so the workspace is visible again.
+$('history').addEventListener('click', event => { if (event.target.closest('.history-item')) { $('nav').classList.remove('nav-open'); $('nav-toggle').setAttribute('aria-expanded', 'false'); } });
+$('new-run').addEventListener('click', () => { $('nav').classList.remove('nav-open'); $('nav-toggle').setAttribute('aria-expanded', 'false'); });
+
 // Full screen is a body class (not the browser Fullscreen API); it only applies in Flow mode on wide screens.
 function applyFlowFullscreen() {
   const effective = flowFullscreen && flowActive && !narrowMq.matches;
@@ -1986,7 +2172,11 @@ function setFlowFullscreen(on) {
 
 $('flow-exit-fullscreen').onclick = () => setFlowFullscreen(false);
 // Full screen is suspended while the screen is narrow and comes back (from the stored preference) when it widens.
-narrowMq.addEventListener('change', () => { if (flowActive) applyFlowFullscreen(); });
+narrowMq.addEventListener('change', () => {
+  if (!flowActive) return;
+  flowView?.setNarrow(narrowMq.matches);
+  applyFlowFullscreen();
+});
 // Title bar: Stop mirrors #stop (same handler, same visibility); List leaves full screen first. Delete is not mirrored on purpose.
 $('flow-stop').onclick = () => $('stop').click();
 $('flow-list').onclick = () => {
@@ -1994,26 +2184,38 @@ $('flow-list').onclick = () => {
   setRunView('list');
 };
 
-// The single Escape coordinator: one press closes exactly one surface (see escapeTarget in flow-viewport.js).
-document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (!flowActive) return;
-  const target = event.target;
+// The single Escape coordinator: one press closes exactly one surface (see escapeTarget in flow-viewport.js). The sheet's native
+// cancel (Escape, Android Back) comes here too, so both paths share the same priorities. Returns true when it acted.
+function handleEscape(event, { fromCancel = false } = {}) {
+  if (!flowActive) return false;
+  const target = event.target?.closest ? event.target : document.activeElement;
   const exportForm = $('export-modal');
+  const editable = Boolean(target?.matches?.('input, textarea, select, [contenteditable]'));
+  const sheetOpen = Boolean(flowView?.isSheetOpen());
   const action = escapeTarget({
-    dialogOpen: Boolean(document.querySelector('dialog[open]')),
+    // The sheet is itself a dialog: only a different open dialog (a confirmation) owns Escape.
+    dialogOpen: [...document.querySelectorAll('dialog[open]')].some(dialog => !dialog.classList.contains('flow-sheet')),
     exportOpen: !exportForm.hidden,
     targetInExport: Boolean(target?.closest?.('#export-modal')),
     panelOpen: Boolean(flowView?.isPanelOpen()),
     fullscreen: document.body.classList.contains('flow-fullscreen'),
-    targetEditable: Boolean(target?.matches?.('input, textarea, select, [contenteditable]')),
+    targetEditable: editable,
   });
-  if (action === 'none') return;
-  event.preventDefault();
+  if (action === 'none') {
+    // An editor inside the modal sheet keeps its Escape; the native dismissal is suppressed so the draft is not lost.
+    if (sheetOpen && (editable || fromCancel)) event.preventDefault?.();
+    return false;
+  }
+  event.preventDefault?.();
   if (action === 'export') $('export-cancel').click();
   else if (action === 'panel') flowView.closePanel();
   else setFlowFullscreen(false);
-});
+  return true;
+}
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+  handleEscape(event);
+}, true);
 
 function setFlowChrome(on) {
   $('flow-root').hidden = !on;
@@ -2047,8 +2249,16 @@ function renderFlow(run) {
         formatDuration,
         stateLabel,
         onFullscreenToggle: () => setFlowFullscreen(!document.body.classList.contains('flow-fullscreen')),
+        onCompactChange: on => { flowCompact = on; syncNavCompact(); },
+        onEscape: handleEscape,
         onRetryRun: () => retryRun(),
-        getContext: () => ({ totalRoundsCeiling: appLimits.totalRoundsCeiling }),
+        getContext: () => ({
+          totalRoundsCeiling: appLimits.totalRoundsCeiling,
+          // The outcome panel's "Implement this plan…" area re-renders when it opens or a linked run changes.
+          outcomeExtra: currentRun?.mode === 'consensus'
+            ? `${implEnabled}|${implDrafts.get(`entry:${currentRun.id}`) === true}|${knownRuns.filter(e => e.planOf === currentRun.id).map(e => `${e.id}:${e.state}`).join(',')}`
+            : '',
+        }),
         onPanelChange: ({ open, host }) => {
           if (open || !host.contains($('export-modal'))) return;
           $('export-modal').hidden = true;
@@ -2059,8 +2269,10 @@ function renderFlow(run) {
     if (!flowActive) {
       flowActive = true;
       setFlowChrome(true);
+      flowView.setNarrow(narrowMq.matches);
     }
     $('flow-titlebar-title').textContent = run.title;
+    $('flow-titlebar-title').dataset.fullTitle = run.title;
     $('flow-titlebar-badge').textContent = $('run-badge').textContent;
     $('flow-titlebar-badge').className = $('run-badge').className;
     applyFlowFullscreen();
@@ -2142,9 +2354,15 @@ function renderOverview(run, section, host) {
     host.append(row, el('p', $('run-status').textContent, 'help'));
     return;
   }
+  if (section === 'telemetry') {
+    const detail = buildOverviewTelemetry({ summary: run.usageSummary, warnings: planWarnings(run), truncated: run.callsTruncated, formatDuration });
+    if (detail) host.append(detail);
+    return;
+  }
   if (section !== 'body') return;
   host.append(el('p', t('run.calls', { used: run.callsUsed ?? 0, budget: run.maxModelCalls ? run.maxModelCalls : t('run.noBudget') }), 'help'));
   if (run.mode === 'consensus' && run.consensus?.errorMessage) host.append(el('p', run.consensus.errorMessage, 'help translate-error'));
+  if (!$('linked-folder').hidden) host.append(el('p', $('linked-folder').textContent, 'git-badge flow-folders'));
   host.append(quickLinks(run, flowView));
   host.append(el('p', t('flow.overview.hint'), 'help'));
 }
@@ -2348,12 +2566,41 @@ function renderOutcome(run, node, section, host) {
     if (renderUnresolvedInto(unresolved, run)) host.append(unresolved);
   }
   if (c?.settledPlan) host.append(planViewer(run, c.settledPlan));
+  if (run.mode === 'consensus' && c?.settledPlan && implEnabled) host.append(buildImplementEntry(run));
   const links = quickLinks(run, flowView);
   if (links.childNodes.length) host.append(links);
 }
 
+// "Implement this plan…" on a settled planning run: existing implementations, then the start form on demand.
+function buildImplementEntry(run) {
+  const box = el('section', null, 'impl-entry');
+  const linked = knownRuns.filter(entry => entry.mode === 'implement' && entry.planOf === run.id);
+  if (linked.length) {
+    box.append(el('h4', t('impl.entry.existing')));
+    for (const entry of linked) {
+      const b = el('button', `${entry.title} · ${historyMeta(entry)}`, 'link-btn');
+      b.type = 'button';
+      b.onclick = () => show(entry.id);
+      box.append(b);
+    }
+  }
+  const key = `entry:${run.id}`;
+  const open = implDrafts.get(key) === true;
+  const toggle = el('button', t('impl.entry.button'), open ? '' : 'primary');
+  toggle.type = 'button';
+  toggle.dataset.action = 'implement-plan';
+  toggle.onclick = () => {
+    implDrafts.set(key, !open);
+    renderRun(currentRun);
+  };
+  box.append(toggle);
+  if (open) box.append(buildStartForm(run, implCtx()));
+  return box;
+}
+
 // The adapter the flow view calls once per panel section: it reuses the existing builders unchanged.
 function renderFlowDetails(view, run, host) {
+  if (run.mode === 'implement' && run.implement) return renderImplementDetails(view, run, host, implCtx());
   const { node, section } = view;
   const id = view.id;
   if (id === 'overview') return renderOverview(run, section, host);
@@ -2403,15 +2650,33 @@ function renderFlowDetails(view, run, host) {
   const classicIndex = kind === 'step' ? Number(node.id.slice('step-'.length)) : undefined;
 
   if (section === 'header') {
+    // The model first; execution state and verdict badges below it, each intact on one line.
     const row = el('div', null, 'aside-title');
-    const clarifyReady = kind === 'clarify' && item.ready === true;
-    row.append(buildModelHeading(item, run.live?.[node.itemKey], node.state === 'running' ? node.itemKey : null), clarifyReady ? el('span', t('state.ready'), 'pill pill-lime') : flowStatePill(node.state));
-    if (node.badge && kind === 'review') row.append(el('span', t(node.badge.key, node.badge.params ?? undefined), `pill ${node.tone === 'ok' ? 'pill-lime' : 'pill-amber'}`));
+    row.append(buildModelHeading(item, run.live?.[node.itemKey], node.state === 'running' ? node.itemKey : null));
     host.append(row);
+    const badges = el('div', null, 'flow-badges');
+    const clarifyReady = kind === 'clarify' && item.ready === true;
+    badges.append(clarifyReady ? el('span', t('state.ready'), 'pill pill-lime') : flowStatePill(node.state));
+    if (node.badge?.verdict) badges.append(el('span', t(node.badge.key, node.badge.params ?? undefined), `pill verdict-pill ${node.badge.verdict === 'settled' ? 'pill-lime' : 'pill-amber'}`));
+    host.append(badges);
+    return;
+  }
+  if (section === 'summary') {
     if (kind === 'clarify') host.append(el('p', t('clarify.title', { turn: item.agentTurns ?? 0, max: item.maxTurns ?? 0 }), 'help'));
     if (item.message) host.append(el('p', item.message, 'help'));
-    const telem = formatTelemetry(item.telemetry);
+    if (kind === 'review' && item.summary) host.append(el('p', item.summary, 'help'));
+    return;
+  }
+  if (section === 'telemetry') {
+    const telem = formatTelemetry(item.telemetry, item.provider);
     if (telem) host.append(el('p', telem, 'telemetry-line'));
+    const detail = buildNodeTelemetry({
+      tel: node.telemetry,
+      attempts: callsByKey(run).get(node.itemKey) ?? [],
+      formatDuration,
+      outcomeLabel: outcome => (outcome === 'threw' ? t('flow.tel.threw') : stateLabel(outcome)),
+    });
+    if (detail) host.append(detail);
     return;
   }
 
@@ -2448,7 +2713,7 @@ function renderFlowDetails(view, run, host) {
         key: `${run.id}:step:${classicIndex}`,
         kind: 'step',
         title: `${roleLabel(item.role)} · ${names[item.provider] ?? item.provider}`,
-        subtitle: formatTelemetry(item.telemetry) || stateLabel(item.state),
+        subtitle: formatTelemetry(item.telemetry, item.provider) || stateLabel(item.state),
         text: item.artifact.text,
         filename: `${String(item.role ?? 'step').toLowerCase()}.md`,
         exportSpec: { kind: 'step', index: classicIndex, defaultFile: `${String(item.role ?? 'step').toLowerCase()}.md`, heading: t('classic.saveHeading', { role: roleLabel(item.role) }) },
@@ -2464,7 +2729,6 @@ function renderFlowDetails(view, run, host) {
     return;
   }
   if (kind === 'review') {
-    if (item.summary) host.append(el('p', item.summary, 'help'));
     const text = item.artifact?.text ?? item.candidate;
     if (text) {
       if (item.candidate && !item.artifact) host.append(el('p', t('tl.inspectHeld'), 'help'));
@@ -2538,6 +2802,9 @@ function renderListContainers(run) {
     });
     $('budget-accept-btn').disabled = !run.consensus.plans?.length;
   }
+  // The banners only announce the decision; its buttons live next to the last round (see buildConsensusTimeline).
+  for (const id of ['add-round-btn', 'finalize-btn', 'budget-continue-btn', 'budget-accept-btn', 'budget-raise']) $(id).hidden = true;
+  for (const label of document.querySelectorAll('#budget-banner label')) label.hidden = true;
   renderUnresolved(run);
   renderWorkingBar(run);
   renderDecisionNotice(run);
@@ -2559,10 +2826,16 @@ function retireListContainers() {
   clearWorkingBar();
 }
 
+const runModeKeys = {
+  implement: tk('flow.meta.mode.implement'),
+  consensus: tk('flow.meta.mode.consensus'), workflow: tk('flow.meta.mode.workflow'), review: tk('flow.meta.mode.review'), 'review-revise': tk('flow.meta.mode.reviewRevise'),
+};
+
 function renderRun(run) {
   const prevId = currentRun?.id;
   const prevState = currentRun?.state;
   currentRun = run;
+  runGraphPanel.showRun(run);
 
   if (prevId !== run.id) {
     userPickedTab = false;
@@ -2571,15 +2844,29 @@ function renderRun(run) {
     $('export-modal').hidden = true;
     placeExportForm();
     streamBuffer.clear();
+    closeRenameForm({ focusBack: false });
+    $('run-details').hidden = true;
+    $('run-details-toggle').setAttribute('aria-expanded', 'false');
   }
 
   $('run-title').textContent = run.title;
+  $('run-title').title = run.title;
+  $('run-full-title').textContent = run.title;
+  $('run-full-prompt').textContent = run.prompt || '';
+  $('run-full-prompt').hidden = !run.prompt;
+  $('run-mode-badge').textContent = t(runModeKeys[run.mode ?? 'workflow'] ?? runModeKeys.workflow);
+  $('run-mode-badge').className = 'pill';
   const [badgeText, badgeClass] = runBadgeInfo(run);
   $('run-badge').textContent = badgeText;
   $('run-badge').className = 'pill ' + badgeClass;
   $('run-unrestricted-badge').hidden = run.toolRestrictions !== false;
 
-  if (run.mode === 'consensus' && run.consensus) {
+  if (run.mode === 'implement' && run.implement) {
+    const impl = run.implement;
+    $('detail-eyebrow').textContent = t('run.eyebrow.implement');
+    const callsText = t('run.calls', { used: run.callsUsed ?? 0, budget: run.maxModelCalls ? run.maxModelCalls : t('run.noBudget') });
+    $('run-status').textContent = `${t('impl.status', { round: impl.counters?.round ?? 0, max: impl.config?.maxRounds ?? '', stage: t(`impl.stage.${impl.stage}`) })} · ${callsText}${impl.repo?.branch ? ` · ${impl.repo.branch}` : ''}`;
+  } else if (run.mode === 'consensus' && run.consensus) {
     const c = run.consensus;
     $('detail-eyebrow').textContent = t('run.eyebrow.consensus');
     const roundSummary = c.currentRound
@@ -2615,7 +2902,7 @@ function renderRun(run) {
   const hasOwnedInterrupted = run.mode === 'consensus'
     ? findPausedConsensusItems(run).some(p => p.item.owned)
     : Boolean(run.steps?.[run.index]?.owned);
-  const activeRunning = ['running', 'waiting', 'held', 'queued'].includes(run.state);
+  const activeRunning = ['running', 'waiting', 'held', 'queued', 'awaiting-changes'].includes(run.state);
   $('stop').hidden = !activeRunning && !hasOwnedInterrupted;
   $('delete-run').hidden = ['running', 'queued'].includes(run.state) || hasOwnedInterrupted;
   $('flow-stop').hidden = $('stop').hidden;
@@ -2633,6 +2920,36 @@ function renderRun(run) {
   const contentEl = $('tab-content');
   const docs = collectComparableDocs(run);
 
+  if (run.mode === 'implement' && run.implement) {
+    const impl = run.implement;
+    const tabDefs = [
+      { id: 'impl', label: t('impl.tab.progress') },
+      ...(impl.rounds?.some(r => r.diff) ? [{ id: 'code-diff', label: t('impl.tab.diff') }] : []),
+      { id: 'impl-plan', label: t('impl.tab.plan', { version: impl.plan?.version ?? '' }) },
+      ...(impl.report ? [{ id: 'impl-report', label: t('impl.tab.report') }] : []),
+    ];
+    if (!userPickedTab || !tabDefs.some(d => d.id === activeTab)) activeTab = 'impl';
+    tabsEl.replaceChildren(...tabDefs.map(def => {
+      const b = el('button', def.label, 'tab-btn');
+      b.type = 'button';
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', String(def.id === activeTab));
+      b.onclick = () => { activeTab = def.id; userPickedTab = true; renderRun(currentRun); };
+      return b;
+    }));
+    const ctx = implCtx();
+    // The diff viewer loads its patch over the network; rebuild it only when the diff itself changes.
+    const sig = activeTab === 'code-diff' ? `diff|${run.id}|${impl.rounds.map(r => r.diff?.patch?.hash ?? '').join(',')}|${getLanguage()}` : null;
+    if (!sig || contentEl.dataset.sig !== sig) {
+      contentEl.dataset.sig = sig ?? '';
+      if (activeTab === 'code-diff') contentEl.replaceChildren(buildDiffViewer(run, ctx));
+      else if (activeTab === 'impl-plan') contentEl.replaceChildren(buildDocumentViewer({ key: `${run.id}:impl-plan`, kind: 'plan', title: t('plan.finalTitle', { version: impl.plan?.version ?? '' }), subtitle: `sha256:${String(impl.plan?.hash ?? '').slice(0, 10)}`, text: impl.plan?.text ?? '', filename: 'settled-plan.md' }));
+      else if (activeTab === 'impl-report') contentEl.replaceChildren(buildDocumentViewer({ key: `${run.id}:impl-report`, kind: 'report', title: t('impl.report'), text: impl.report, filename: 'implementation-report.md', exportSpec: { kind: 'implementation-report', defaultFile: 'implementation-report.md', heading: t('impl.report') } }));
+      else contentEl.replaceChildren(buildImplementTimeline(run, ctx));
+    }
+    return;
+  }
+  contentEl.dataset.sig = '';
   if (run.mode === 'consensus' && run.consensus) {
     const c = run.consensus;
     const hasPlans = c.plans.length > 0;
@@ -2642,6 +2959,7 @@ function renderRun(run) {
       { id: 'report', label: t('tab.report') },
       { id: 'timeline', label: t('tab.timeline', { count: c.rounds.length || 0 }) },
       ...(docs.length >= 2 ? [{ id: 'diff', label: t('tab.planDiff') }] : []),
+      ...(c.settledPlan && implEnabled ? [{ id: 'implement', label: t('impl.entry.tab') }] : []),
     ];
 
     const unfinished = !['completed', 'settled'].includes(run.state) && c.stage !== 'settled';
@@ -2750,6 +3068,8 @@ function renderRun(run) {
       );
     } else if (activeTab === 'diff') {
       contentEl.append(buildDiffPanel(run));
+    } else if (activeTab === 'implement') {
+      contentEl.append(buildImplementEntry(run));
     } else {
       contentEl.append(buildConsensusTimeline(run));
     }
@@ -2788,34 +3108,187 @@ function scrollToFocus(run) {
   requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'center' }));
 }
 
+const historyRows = new Map(); // run id -> row element (reconciled by id so focus and an open editor survive refreshes)
+let historyLoaded = false;
+let editingHistoryId = null;
+
+async function renameRun(id, title) {
+  const run = await api(`/runs/${id}`, { title }, 'PATCH');
+  if (id === currentId) currentRun = run;
+  await refresh();
+  return run;
+}
+
+function historyMeta(entry) {
+  if (entry.mode === 'implement') {
+    const [key] = implementBadge(entry);
+    return `${t('history.implement')} · ${key ? t(key) : stateLabel(entry.state)}${entry.implement?.branch ? ` · ${entry.implement.branch}` : ''}`;
+  }
+  return entry.mode === 'consensus'
+    ? (entry.consensus?.outcome === 'settled'
+        ? `${t('verdict.settledLabel')} · R${entry.consensus.round}`
+        : t('history.consensus', { state: stateLabel(entry.state) }))
+    : stateLabel(entry.state);
+}
+
+function createHistoryRow(entry) {
+  const row = el('div', null, 'history-row');
+  const btn = el('button', null, 'history-item');
+  btn.type = 'button';
+  btn.append(el('span', null, 'history-title'), el('span', null, 'history-meta'));
+  btn.onclick = () => show(row.dataset.runId);
+  const rename = el('button', '✎', 'icon-btn history-rename');
+  rename.type = 'button';
+  rename.onclick = () => startHistoryRename(row);
+  row.append(btn, rename);
+  row.dataset.runId = entry.id;
+  return row;
+}
+
+function updateHistoryRow(row, entry, activeId) {
+  const btn = row.querySelector('.history-item');
+  btn.setAttribute('aria-current', String(entry.id === activeId));
+  if (editingHistoryId !== entry.id) {
+    const title = btn.querySelector('.history-title');
+    if (title.textContent !== entry.title) title.textContent = entry.title;
+    title.title = entry.title;
+  }
+  const meta = btn.querySelector('.history-meta');
+  const text = historyMeta(entry);
+  if (meta.textContent !== text) meta.textContent = text;
+  const rename = row.querySelector('.history-rename');
+  rename.title = t('run.rename');
+  rename.setAttribute('aria-label', `${t('run.rename')}: ${entry.title}`);
+}
+
+// Inline rename inside the history item: Enter saves, Esc cancels, focus returns to the pencil.
+function startHistoryRename(row) {
+  const id = row.dataset.runId;
+  if (editingHistoryId) return;
+  editingHistoryId = id;
+  const btn = row.querySelector('.history-item');
+  const renameBtn = row.querySelector('.history-rename');
+  const original = btn.querySelector('.history-title').textContent;
+  const input = el('input', null, 'history-rename-input');
+  input.type = 'text';
+  input.maxLength = 120;
+  input.value = original;
+  input.setAttribute('aria-label', t('run.renameLabel'));
+  const error = el('p', null, 'field-error');
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+  row.classList.add('is-editing');
+  row.replaceChildren(input, error);
+  input.focus();
+  input.select();
+  const finish = (focusBack = true) => {
+    editingHistoryId = null;
+    row.classList.remove('is-editing');
+    row.replaceChildren(btn, renameBtn);
+    void refresh().catch(report);
+    if (focusBack) renameBtn.focus();
+  };
+  input.addEventListener('keydown', async event => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      finish();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const value = input.value.trim();
+      if (!value || value === original) {
+        finish();
+        return;
+      }
+      input.disabled = true;
+      try {
+        await renameRun(id, value);
+        finish();
+      } catch (failure) {
+        input.disabled = false;
+        error.textContent = failure.message;
+        error.hidden = false;
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+      }
+    }
+  });
+}
+
+function renderHistoryStatus(kind, message) {
+  const container = $('history');
+  for (const node of container.querySelectorAll('.history-empty')) node.remove();
+  const note = el('p', message, 'history-empty');
+  note.dataset.kind = kind;
+  if (kind === 'error') {
+    note.setAttribute('role', 'alert');
+    const retry = el('button', t('common.retry'), 'small-btn');
+    retry.type = 'button';
+    retry.onclick = () => void refresh().catch(report);
+    note.append(' ', retry);
+  } else note.setAttribute('role', 'status');
+  container.append(note);
+}
+
+function reconcileHistory(history, activeId) {
+  const container = $('history');
+  for (const node of container.querySelectorAll('.history-empty')) node.remove();
+  const seen = new Set();
+  let previous = null;
+  for (const entry of history) {
+    let row = historyRows.get(entry.id);
+    if (!row) {
+      row = createHistoryRow(entry);
+      historyRows.set(entry.id, row);
+    }
+    if (editingHistoryId !== entry.id) updateHistoryRow(row, entry, activeId);
+    const expected = previous ? previous.nextSibling : container.firstChild;
+    if (expected !== row) container.insertBefore(row, expected);
+    previous = row;
+    seen.add(entry.id);
+  }
+  for (const [id, row] of historyRows) {
+    if (seen.has(id)) continue;
+    row.remove();
+    historyRows.delete(id);
+    if (editingHistoryId === id) editingHistoryId = null;
+  }
+  if (!history.length) renderHistoryStatus('empty', t('history.empty'));
+}
+
+// Returns true when the data was applied (a newer refresh or a view change makes an older one a no-op).
 async function refresh() {
   const id = currentId;
   const next = ++generation;
-  const [history, run] = await Promise.all([api('/runs'), id ? api('/runs/' + id) : null]);
-  if (next !== generation || currentId !== id) return;
+  let history;
+  let run = null;
+  try {
+    [history, run] = await Promise.all([api('/runs'), id ? api('/runs/' + id).catch(error => { if (error.status === 404) return 'gone'; throw error; }) : null]);
+  } catch (error) {
+    if (next === generation && !historyLoaded) renderHistoryStatus('error', t('history.loadFailed'));
+    throw error;
+  }
+  if (next !== generation || currentId !== id) return false;
+  historyLoaded = true;
   updateBusyIndicator(history);
   knownRunIds = new Set(history.map(entry => entry.id));
-
-  $('history').replaceChildren(
-    ...history.map(entry => {
-      const btn = el('button', null, 'history-item');
-      btn.type = 'button';
-      btn.setAttribute('aria-current', String(entry.id === id));
-      btn.append(el('span', entry.title, 'history-title'));
-      const meta = el('span', null, 'history-meta');
-      const metaText = entry.mode === 'consensus'
-        ? (entry.consensus?.outcome === 'settled'
-            ? `SETTLED · R${entry.consensus.round}`
-            : t('history.consensus', { state: stateLabel(entry.state) }))
-        : stateLabel(entry.state);
-      meta.textContent = metaText;
-      btn.append(meta);
-      btn.onclick = () => show(entry.id);
-      return btn;
-    }),
-  );
-
+  knownRuns = history;
+  reconcileHistory(history, id);
+  if (run === 'gone') {
+    // The run was deleted elsewhere: history is already reconciled; go to the composer with a message.
+    show(null);
+    notice(t('run.gone'));
+    return true;
+  }
   if (run) renderRun(run);
+  return true;
+}
+
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    void refresh().then(applied => { if (applied && connectionStale && connectionKey === 'conn.connected') markStale(false); }).catch(report);
+  }, 140);
 }
 
 function show(id) {
@@ -2875,6 +3348,7 @@ async function changeLanguage(lang, { persist = true } = {}) {
     const saved = await api('/settings', fresh, 'PUT');
     appSettings = saved.settings;
     appDefaults = saved.settings.defaults;
+    implEnabled = Boolean(saved.settings.implementation?.enabled);
   } catch (error) {
     report(error);
   }
@@ -2894,6 +3368,8 @@ function refreshLanguageUi() {
   updateFolderSummary();
   paintFolderMeta();
   folderRows.relabel();
+  runGraphPanel.repaint();
+  formGraphPanel.repaint();
   if (!$('settings-view').hidden) settingsView.render();
   $('working-bar').dataset.key = '';
   $('unresolved-panel').dataset.key = '';
@@ -2932,6 +3408,9 @@ $('create').addEventListener('change', () => updateEstimate());
 
 $('stop').onclick = () => void mutate('/stop');
 $('add-round-btn').onclick = () => void addRound();
+for (const button of document.querySelectorAll('.jump-outcome')) {
+  button.onclick = () => document.getElementById('list-outcome-actions')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
 $('finalize-btn').onclick = () => void acceptFinal();
 $('budget-accept-btn').onclick = () => void acceptBudget();
 $('budget-continue-btn').onclick = () => void continueBudget($('budget-raise').value);
@@ -2943,6 +3422,64 @@ $('delete-run').onclick = async () => {
     show(null);
   } catch (error) {
     report(error);
+  }
+};
+
+// Run details disclosure: the full title, the task and the linked folders (touch and keyboard reachable).
+$('run-details-toggle').onclick = () => {
+  const open = $('run-details').hidden;
+  $('run-details').hidden = !open;
+  $('run-details-toggle').setAttribute('aria-expanded', String(open));
+};
+// The full-screen title bar shows one line; activating it expands the whole title in place.
+$('flow-titlebar-title').onclick = () => {
+  const expanded = $('flow-titlebar-title').getAttribute('aria-expanded') !== 'true';
+  $('flow-titlebar-title').setAttribute('aria-expanded', String(expanded));
+};
+
+// Rename: pencil next to the title opens an inline field; Enter saves, Esc cancels and returns focus to the pencil.
+function closeRenameForm({ focusBack = true } = {}) {
+  $('rename-form').hidden = true;
+  $('rename-feedback').hidden = true;
+  $('rename-input').removeAttribute('aria-invalid');
+  $('rename-run').hidden = false;
+  if (focusBack) $('rename-run').focus();
+}
+$('rename-run').onclick = () => {
+  if (!currentRun) return;
+  $('rename-input').value = currentRun.title;
+  $('rename-form').hidden = false;
+  $('rename-run').hidden = true;
+  $('rename-input').focus();
+  $('rename-input').select();
+};
+$('rename-cancel').onclick = () => closeRenameForm();
+$('rename-input').onkeydown = event => {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeRenameForm();
+};
+$('rename-form').onsubmit = async event => {
+  event.preventDefault();
+  const id = currentId;
+  const value = $('rename-input').value.trim();
+  if (!value || value === currentRun?.title) {
+    closeRenameForm();
+    return;
+  }
+  $('rename-input').disabled = true;
+  try {
+    await renameRun(id, value);
+    $('rename-input').disabled = false;
+    closeRenameForm();
+  } catch (error) {
+    $('rename-input').disabled = false;
+    $('rename-feedback').textContent = error.message;
+    $('rename-feedback').hidden = false;
+    $('rename-input').setAttribute('aria-invalid', 'true');
+    $('rename-input').setAttribute('aria-describedby', 'rename-feedback');
+    $('rename-input').focus();
   }
 };
 
@@ -3082,6 +3619,7 @@ folderRows = createFolderRows({
 
 function updateFolderSummary() {
   const count = (localFolder ? 1 : 0) + folderRows.inspected().length;
+  formGraphPanel.showFolders([localFolder, ...folderRows.inspected().map(row => row.root())]);
   $('folder-summary').textContent = count > 1 ? t('folders.summary.linked', { count }) : t('folders.summary.optional');
 }
 
@@ -3102,6 +3640,7 @@ $('browse-folder').onclick = async () => {
   button.classList.add('is-busy');
   button.textContent = t('folders.inspecting');
   $('folder-status').textContent = t('folders.reading');
+  $('folder-status').setAttribute('role', 'status');
   $('folder-meta').hidden = false;
   const ticker = setInterval(() => {
     $('folder-status').textContent = t('folders.readingSeconds', { seconds: Math.round((Date.now() - startedAt) / 1000) });
@@ -3121,6 +3660,7 @@ $('browse-folder').onclick = async () => {
 
     $('folder-meta').hidden = false;
     paintFolderMeta();
+    updateFolderSummary();
 
     const warnings = result.customizations?.warnings ?? [];
     $('folder-warnings').hidden = warnings.length === 0;
@@ -3158,8 +3698,16 @@ $('browse-folder').onclick = async () => {
     $('local-source').replaceChildren(placeholder, ...mdOptions);
     applyComposerMode();
     updateFolderSummary();
+    $('folder-path').removeAttribute('aria-invalid');
+    $('folder-path').removeAttribute('aria-describedby');
   } catch (error) {
-    if (reqId === folderRequest) report(error);
+    if (reqId !== folderRequest) return;
+    // The failure belongs to the folder control: shown beside it, described by it, and the typed path is kept.
+    $('folder-status').textContent = error.message;
+    $('folder-status').setAttribute('role', 'alert');
+    $('folder-meta').hidden = false;
+    $('folder-path').setAttribute('aria-invalid', 'true');
+    $('folder-path').setAttribute('aria-describedby', 'folder-status');
   }
 };
 
@@ -3193,10 +3741,41 @@ $('folder-path').onkeydown = event => {
   }
 };
 
+// Submit feedback lives next to Start; the failing control is marked invalid, described by it, and focused (its disclosure is opened first).
+function clearStartFeedback() {
+  $('start-feedback').hidden = true;
+  $('start-feedback').textContent = '';
+  for (const node of $('create').querySelectorAll('[aria-invalid="true"]')) {
+    node.removeAttribute('aria-invalid');
+    node.removeAttribute('aria-describedby');
+  }
+}
+
+function showStartError(error) {
+  const feedback = $('start-feedback');
+  feedback.textContent = error?.message || String(error);
+  feedback.hidden = false;
+  const target = typeof error?.field === 'string' ? $(error.field) : error?.field;
+  if (!target) return;
+  for (let parent = target.closest('details'); parent; parent = parent.parentElement?.closest('details')) parent.open = true;
+  target.setAttribute('aria-invalid', 'true');
+  target.setAttribute('aria-describedby', 'start-feedback');
+  target.focus({ preventScroll: false });
+}
+
+// Native validation can flag a control inside a closed disclosure: open it so the browser can show and focus the control.
+$('create').addEventListener('invalid', event => {
+  for (let parent = event.target.closest?.('details'); parent; parent = parent.parentElement?.closest('details')) parent.open = true;
+}, true);
+
+let submitting = false;
 $('create').onsubmit = async event => {
   event.preventDefault();
+  if (submitting) return; // one submission path: a repeat while the request or a confirmation is open does nothing
+  submitting = true;
   $('start').disabled = true;
   notice();
+  clearStartFeedback();
   try {
     const strategy = selectedStrategy();
     const existing = isExistingSource();
@@ -3214,17 +3793,17 @@ $('create').onsubmit = async event => {
     const projectFields = projectsPayload(project, folderRows.projects());
     const overrides = validatedRunSettings();
 
-    if (useLink && !project) throw new Error(t('err.inspectFirst'));
+    if (useLink && !project) throw fieldError(t('err.inspectFirst'), 'folder-path');
     const localSource = useLink ? $('local-source').value : undefined;
-    if (useLink && !localSource) throw new Error(t('err.chooseMarkdown'));
+    if (useLink && !localSource) throw fieldError(t('err.chooseMarkdown'), 'local-source');
 
     let payload;
     if (strategy === 'consensus') {
       const authorProv = $('consensus-author-provider').value;
-      if (!authorProv) throw new Error(t('err.selectAuthor'));
+      if (!authorProv) throw fieldError(t('err.selectAuthor'), 'consensus-author-provider');
       const authorChoice = authorPicker ? authorPicker.getValue() : {};
       const checkedBoxes = [...$('reviewer-slots').querySelectorAll('input[type="checkbox"]:checked')];
-      if (!checkedBoxes.length) throw new Error(t('err.selectReviewer'));
+      if (!checkedBoxes.length) throw fieldError(t('err.selectReviewer'), $('reviewer-slots').querySelector('input[type="checkbox"]:not(:disabled)'));
       const reviewers = checkedBoxes.map(cb => {
         const provider = cb.dataset.provider;
         const choice = reviewerPickers.get(provider)?.getValue() ?? {};
@@ -3246,7 +3825,7 @@ $('create').onsubmit = async event => {
     } else {
       const classicStep = idx => {
         const provider = $('provider-' + idx).value;
-        if (!provider) throw new Error(t('err.selectStepProvider'));
+        if (!provider) throw fieldError(t('err.selectStepProvider'), 'provider-' + idx);
         const choice = classicPickers[idx]?.getValue() ?? {};
         return { provider, ...choice };
       };
@@ -3288,8 +3867,9 @@ $('create').onsubmit = async event => {
     const run = await api('/runs', payload);
     show(run.id);
   } catch (error) {
-    report(error);
+    showStartError(error);
   } finally {
+    submitting = false;
     $('start').disabled = false;
   }
 };
@@ -3359,6 +3939,7 @@ async function init() {
   appSettings = settings.settings;
   appDefaults = settings.settings.defaults;
   appLimits = settings.settings.limits ?? appLimits;
+  implEnabled = Boolean(settings.settings.implementation?.enabled);
   // Saved settings are the source of truth for the language; the cache only covers the first paint.
   // A switch the user pressed while the page was still loading wins over the value fetched above.
   if (!languageChosenThisPage && appDefaults.uiLanguage && appDefaults.uiLanguage !== getLanguage()) setLanguage(appDefaults.uiLanguage);
@@ -3367,17 +3948,34 @@ async function init() {
   applyComposerMode();
   updateRefsSummary();
   updateFolderSummary();
+  renderHistoryStatus('loading', t('history.loading'));
   await refresh();
   uiReady = true;
   $('start').disabled = false;
 
   const stream = new EventSource('/api/events');
-  stream.onopen = () => setConnection('conn.connected');
-  stream.onerror = () => setConnection('conn.reconnecting');
-  stream.onmessage = () => {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => void refresh().catch(report), 140);
+  // A reconnect shares the 140 ms refresh debounce with ordinary update events; the stale marker clears after the data does.
+  // EventSource reconnects by itself within ~1.5 s; only show "Reconnecting" if that does not happen within 3 s.
+  let reconnectTimer = null;
+  let missedWhileDown = false;
+  stream.onopen = () => {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    setConnection('conn.connected');
+    if (connectionStale || missedWhileDown) scheduleRefresh();
+    missedWhileDown = false;
   };
+  stream.onerror = () => {
+    missedWhileDown = true;
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (stream.readyState === EventSource.OPEN) return;
+      markStale(true);
+      setConnection('conn.reconnecting');
+    }, 3000);
+  };
+  stream.onmessage = () => scheduleRefresh();
   stream.addEventListener('stream', event => {
     try {
       const data = JSON.parse(event.data);

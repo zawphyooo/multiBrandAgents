@@ -109,3 +109,24 @@ test('outcome.actions reacts to the rounds count and the rounds ceiling; outcome
   assert.equal(body(one), body(clone(one)));
   assert.ok(graph.index.has('outcome'));
 });
+
+test('detailsSig sections: a telemetry-only update cannot rebuild the header, summary, decision controls or body', () => {
+  const base = clone(fixtures['held-with-denials']);
+  const next = clone(base);
+  next.consensus.rounds[0].reviews[0].telemetry = { durationMs: 1234, model: 'm2', usage: { inputTokens: 5, outputTokens: 7 } };
+  const before = detailsSig(buildFlowGraph(base), base, 'round-1-r0', 'en');
+  const after = detailsSig(buildFlowGraph(next), next, 'round-1-r0', 'en');
+  assert.deepEqual(Object.keys(before).sort(), ['actions', 'body', 'header', 'summary', 'telemetry']);
+  for (const section of ['header', 'summary', 'actions', 'body']) assert.equal(after[section], before[section], `${section} is unchanged by telemetry`);
+  assert.notEqual(after.telemetry, before.telemetry);
+  // a message change reaches the summary (and the controls that quote it) but not the header or the body
+  const messaged = clone(base);
+  messaged.consensus.rounds[0].reviews[0].message = 'Held for review';
+  const m = detailsSig(buildFlowGraph(messaged), messaged, 'round-1-r0', 'en');
+  assert.notEqual(m.summary, before.summary);
+  assert.equal(m.header, before.header);
+  assert.equal(m.body, before.body);
+  // language reaches every section
+  const my = detailsSig(buildFlowGraph(base), base, 'round-1-r0', 'my');
+  for (const section of ['header', 'summary', 'actions', 'body', 'telemetry']) assert.notEqual(my[section], before[section], `${section} follows the language`);
+});

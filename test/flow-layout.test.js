@@ -3,20 +3,20 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { fixtures } from './fixtures/flow-runs.mjs';
 import {
-  FLOW_NARROW_PX, GROUP_PAD, NODE_H, NODE_W, PAD, chipColumnsFor, collapsedRanges, fitLayout, layoutGraph, layoutKey, ROW_GAP,
+  FLOW_NARROW_PX, GROUP_PAD, NARROW_OUTER, NARROW_TWO_COLUMN_MIN, NODE_H, NODE_H_MY, NODE_W, PAD, collapsedRanges, narrowColumnsFor, nodeHeightFor, readableLayout, rewrapAtScale, fitLayout, layoutGraph, layoutKey, ROW_GAP,
 } from '../public/flow-layout.js';
 import { buildFlowGraph } from '../public/flow-model.js';
 
 const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-function checkLayout(name, graph, layout) {
+function checkLayout(name, graph, layout, minPad = PAD) {
   const rects = [...layout.positions.entries()];
   for (const [id, rect] of rects) {
-    assert.ok(rect.x >= PAD - 1e-9 && rect.y >= PAD - 1e-9, `${name}: ${id} has coordinates below PAD`);
+    assert.ok(rect.x >= minPad - 1e-9 && rect.y >= PAD - 1e-9, `${name}: ${id} has coordinates below PAD`);
     assert.ok(rect.x + rect.w <= layout.bounds.w && rect.y + rect.h <= layout.bounds.h, `${name}: ${id} outside bounds`);
   }
   for (const [id, rect] of layout.groupRects) {
-    assert.ok(rect.x >= PAD - 1e-9 && rect.y >= PAD - 1e-9, `${name}: group ${id}`);
+    assert.ok(rect.x >= minPad - 1e-9 && rect.y >= PAD - 1e-9, `${name}: group ${id}`);
     assert.ok(rect.x + rect.w <= layout.bounds.w && rect.y + rect.h <= layout.bounds.h, `${name}: group ${id} outside bounds`);
   }
   for (let i = 0; i < rects.length; i += 1) {
@@ -36,8 +36,9 @@ test('layout is deterministic, non-overlapping, non-negative and bounded for eve
     const horizontal = layoutGraph(graph, { collapsed });
     checkLayout(`${name}/h`, graph, horizontal);
     assert.deepEqual([...layoutGraph(graph, { collapsed }).positions], [...horizontal.positions], `${name}: deterministic`);
-    checkLayout(`${name}/v`, graph, layoutGraph(graph, { orientation: 'vertical', collapsed, chipColumns: 2, width: 400 }));
-    checkLayout(`${name}/v1`, graph, layoutGraph(graph, { orientation: 'vertical', collapsed, chipColumns: 1, width: 320 }));
+    checkLayout(`${name}/v`, graph, layoutGraph(graph, { orientation: 'vertical', collapsed, width: 560 }), NARROW_OUTER);
+    checkLayout(`${name}/v1`, graph, layoutGraph(graph, { orientation: 'vertical', collapsed, width: 288 }), NARROW_OUTER);
+    checkLayout(`${name}/my`, graph, layoutGraph(graph, { collapsed, nodeH: NODE_H_MY, availableWidth: 1200 }));
   }
 });
 
@@ -55,29 +56,62 @@ test('horizontal columns are monotonic along edges and use the documented node s
   assert.ok(parallel[0].y < parallel[1].y && parallel[1].y < parallel[2].y, 'one lane each');
 });
 
-test('vertical layout swaps the axes and fills the container width', () => {
+test('narrow layout: measured width drives columns, cards stay inside the declared bounds', () => {
   const graph = buildFlowGraph(fixtures['consensus-settled-r1']);
-  const layout = layoutGraph(graph, { orientation: 'vertical', chipColumns: 1, width: 320 });
-  for (const edge of layout.edges) assert.ok(layout.positions.get(edge.from).y < layout.positions.get(edge.to).y, `${edge.id} goes top to bottom`);
-  const task = layout.positions.get('task');
-  assert.equal(task.w, 320 - 2 * PAD);
-  const chip = layout.positions.get('round-1-r0');
-  assert.ok(chip.w <= task.w && chip.w >= 136, 'a chip stays within the container and above the minimum');
-  assert.ok(layout.bounds.w <= 320 + 1e-9);
-  const two = layoutGraph(graph, { orientation: 'vertical', chipColumns: 2, width: 400 });
+  const one = layoutGraph(graph, { orientation: 'vertical', width: 288 });
+  for (const edge of one.edges) assert.ok(one.positions.get(edge.from).y < one.positions.get(edge.to).y, `${edge.id} goes top to bottom`);
+  const task = one.positions.get('task');
+  assert.equal(task.w, 288 - 2 * NARROW_OUTER);
+  const chip = one.positions.get('round-1-r0');
+  assert.ok(chip.w >= 208 && chip.x + chip.w <= task.x + task.w, 'a single column chip is at least 208 wide and inside the page inset');
+  assert.equal(one.positions.get('round-1-r0').x, one.positions.get('round-1-r1').x, 'one column');
+  assert.ok(one.bounds.w <= 288 + 1e-9);
+  assert.equal(narrowColumnsFor(NARROW_TWO_COLUMN_MIN - 1), 1);
+  assert.equal(narrowColumnsFor(NARROW_TWO_COLUMN_MIN), 2);
+  assert.equal(NARROW_TWO_COLUMN_MIN, 508);
+  const two = layoutGraph(graph, { orientation: 'vertical', width: 508 });
   assert.equal(two.positions.get('round-1-r0').y, two.positions.get('round-1-r1').y, 'two chips share a row');
   assert.ok(two.positions.get('round-1-r0').x < two.positions.get('round-1-r1').x);
+  assert.equal(two.positions.get('round-1-r0').w, 208);
+  // the same column count at another width still changes the geometry (width is part of the key)
+  const wider = layoutGraph(graph, { orientation: 'vertical', width: 700 });
+  assert.ok(wider.positions.get('round-1-r0').w > two.positions.get('round-1-r0').w);
+  assert.notEqual(layoutKey('x', 'vertical', new Set(), 2, 508), layoutKey('x', 'vertical', new Set(), 2, 700));
+  // every route stays inside the bounds and ends on its target's top edge
+  for (const width of [288, 320, 508, 700]) {
+    const layout = layoutGraph(graph, { orientation: 'vertical', width });
+    for (const [id, d] of layout.edgePaths) {
+      const nums = d.match(/-?\d+(\.\d+)?/g).map(Number);
+      assert.ok(nums.every((n, i) => (i % 2 ? n >= 0 && n <= layout.bounds.h : n >= 0 && n <= layout.bounds.w)), `${id} @${width} inside bounds`);
+    }
+  }
 });
 
-test('chipColumnsFor and the narrow breakpoint constant', async () => {
-  assert.equal(chipColumnsFor(320), 1);
-  assert.equal(chipColumnsFor(360), 2);
-  assert.equal(chipColumnsFor(400), 2);
-  assert.equal(chipColumnsFor(2000), 2);
-  assert.equal(chipColumnsFor(100), 1);
+test('card height follows the language and is part of the layout key', () => {
+  assert.equal(nodeHeightFor('en'), NODE_H);
+  assert.equal(nodeHeightFor('my'), NODE_H_MY);
+  assert.equal([NODE_W, NODE_H, NODE_H_MY].join('x'), '256x144x168');
+  const graph = buildFlowGraph(fixtures['consensus-settled-r1']);
+  assert.equal(layoutGraph(graph, { nodeH: NODE_H_MY }).positions.get('task').h, 168);
+  assert.notEqual(layoutKey('x', 'horizontal', new Set(), 1, 0, NODE_H), layoutKey('x', 'horizontal', new Set(), 1, 0, NODE_H_MY));
+});
+
+test('the narrow breakpoint constant matches the stylesheet', async () => {
   const css = await readFile(new URL('../public/styles.css', import.meta.url), 'utf8');
   const flowCss = css.slice(css.indexOf('/* ---------- Flow view ---------- */'));
   assert.ok(flowCss.includes(`@media (max-width: ${FLOW_NARROW_PX}px)`), 'the CSS media query matches FLOW_NARROW_PX');
+});
+
+test('keys: layoutKey changes with orientation and collapsed set, while topologySig stays the same', () => {
+  const graph = buildFlowGraph(fixtures['consensus-10x4-accepted']);
+  const keys = new Set([
+    layoutKey(graph.topologySig, 'horizontal', new Set(), 1),
+    layoutKey(graph.topologySig, 'vertical', new Set(), 1),
+    layoutKey(graph.topologySig, 'horizontal', new Set(['group:2-8']), 1),
+    layoutKey(graph.topologySig, 'vertical', new Set(), 2),
+  ]);
+  assert.equal(keys.size, 4);
+  assert.equal(layoutKey('x', 'horizontal', new Set(['b', 'a']), 1), layoutKey('x', 'horizontal', new Set(['a', 'b']), 1));
 });
 
 test('collapse: more than 3 rounds fold the middle completed rounds; first and last two stay; exemptions apply', () => {
@@ -117,18 +151,6 @@ test('collapsed layout: group node, visibleId, compact columns, edges rerouted',
   assert.equal(layout.groupNodes[0].titleParams.reviews, 28);
   assert.ok(!layout.groupRects.has('round-5'));
   assert.ok(layout.groupRects.has('round-9'));
-});
-
-test('layoutKey changes with orientation, collapsed set and chip columns, while topologySig stays the same', () => {
-  const graph = buildFlowGraph(fixtures['consensus-10x4-accepted']);
-  const keys = new Set([
-    layoutKey(graph.topologySig, 'horizontal', new Set(), 1),
-    layoutKey(graph.topologySig, 'vertical', new Set(), 1),
-    layoutKey(graph.topologySig, 'horizontal', new Set(['group:2-8']), 1),
-    layoutKey(graph.topologySig, 'vertical', new Set(), 2),
-  ]);
-  assert.equal(keys.size, 4);
-  assert.equal(layoutKey('x', 'horizontal', new Set(['b', 'a']), 1), layoutKey('x', 'horizontal', new Set(['a', 'b']), 1));
 });
 
 test('30 rounds x 8 reviewers: fast soft check and at most 10 columns when collapsed', () => {
@@ -208,7 +230,7 @@ test('wrapped layout: 3 rounds x 2 reviewers at 1500 wide wraps into rows and ed
     assert.ok(Math.min(...numbers.filter((_, index) => index % 2 === 0)) >= 0, 'stays inside the canvas');
   }
   // vertical orientation ignores availableWidth
-  const vertical = layoutGraph(graph, { orientation: 'vertical', chipColumns: 1, width: 320, availableWidth: 500 });
+  const vertical = layoutGraph(graph, { orientation: 'vertical', width: 320, availableWidth: 500 });
   assert.equal(vertical.wrapped, false);
 });
 
@@ -236,4 +258,61 @@ test('Flow fills the window: flex column CSS, full-screen body class, no inline 
   assert.ok(html.includes('id="flow-exit-fullscreen"') && !/\sstyle="/.test(html));
   const view = await readFile(new URL('../public/flow-view.js', import.meta.url), 'utf8');
   assert.ok(!/requestFullscreen/.test(view));
+});
+
+test('readableLayout: multi-row graphs sit at k = 0.90 within the wrap budget; a one-row graph may grow to 1.25', () => {
+  const graph = buildFlowGraph(fixtures['consensus-6round-unsettled']);
+  const viewport = { w: 1150, h: 480 };
+  const readable = readableLayout(graph, { collapsed: collapsedRanges(graph), viewport, padding: 8 });
+  assert.equal(readable.k, 0.9);
+  assert.equal(readable.availableWidth, Math.floor((1150 - 16) / 0.9));
+  assert.ok(readable.layout.wrapped);
+  assert.ok(readable.layout.bounds.w * readable.k <= viewport.w, 'no horizontal overflow');
+  const small = buildFlowGraph(fixtures['cancelled-while-queued']);
+  const one = readableLayout(small, { viewport, padding: 8 });
+  assert.equal(one.layout.wrapped, false);
+  assert.ok(one.k >= 0.9 && one.k <= 1.25);
+  assert.ok(one.layout.bounds.w * one.k <= viewport.w + 1e-6);
+});
+
+test('rewrapAtScale keeps the scale and recomputes the wrap budget for a narrower canvas (drawer open)', () => {
+  const graph = buildFlowGraph(fixtures['consensus-6round-unsettled']);
+  const wide = rewrapAtScale(graph, { collapsed: collapsedRanges(graph), viewportWidth: 1150, k: 0.9 });
+  const narrow = rewrapAtScale(graph, { collapsed: collapsedRanges(graph), viewportWidth: 736, k: 0.9 });
+  assert.equal(narrow.k, 0.9);
+  assert.ok(narrow.availableWidth < wide.availableWidth);
+  assert.ok(narrow.layout.rows.length >= wide.layout.rows.length);
+  // at 736 px a two-column round (a review column and a revision column) fits beside a 320 px drawer at 0.90 without horizontal overflow
+  assert.ok(narrow.layout.bounds.w * 0.9 <= 736, `bounds ${narrow.layout.bounds.w} * 0.9 fit in 736`);
+  assert.ok(narrow.layout.unitWidth * 0.9 <= 736);
+});
+
+test('eight parallel wrap connectors get distinct lanes that stay inside the bounds and never cross', () => {
+  const graph = buildFlowGraph(fixtures['consensus-30x8-unsettled']);
+  const layout = layoutGraph(graph, { collapsed: collapsedRanges(graph), availableWidth: 900 });
+  assert.ok(layout.wrapped);
+  const crossing = layout.edges.filter(edge => layout.rows.findIndex(row => row.cols.includes(layout.cells.get(edge.from).col)) !== layout.rows.findIndex(row => row.cols.includes(layout.cells.get(edge.to).col)));
+  assert.ok(crossing.length >= 1);
+  const wide = layoutGraph(buildFlowGraph(fixtures['consensus-10x4-accepted']), { availableWidth: 1000 });
+  assert.ok(wide.laneCount >= 1 && wide.laneCount <= 8);
+  for (const target of [layout, wide]) {
+    const seenPaths = new Set();
+    for (const [id, d] of target.edgePaths) {
+      const nums = d.match(/-?\d+(\.\d+)?/g).map(Number);
+      assert.ok(nums.every((n, i) => (i % 2 ? n >= 0 && n <= target.bounds.h : n >= 0 && n <= target.bounds.w)), `${id} inside bounds`);
+      assert.ok(!seenPaths.has(d), `${id} path is distinct`);
+      seenPaths.add(d);
+    }
+  }
+  // synthetic: 8 reviewers on each side of a wrap boundary
+  const eight = buildFlowGraph(fixtures['consensus-30x8-unsettled']);
+  const lanes = layoutGraph(eight, { collapsed: collapsedRanges(eight), availableWidth: 600 });
+  const ys = new Map();
+  for (const [id, d] of lanes.edgePaths) {
+    if (!d.includes(' L ')) continue;
+    const nums = d.match(/-?\d+(\.\d+)?/g).map(Number);
+    const key = `${nums[6]}|${nums[5]}`; // the turn lane (y) and the left x must not collide for two different connectors
+    assert.ok(!ys.has(key), `${id} shares a lane with ${ys.get(key)}`);
+    ys.set(key, id);
+  }
 });

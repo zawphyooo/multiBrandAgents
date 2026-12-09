@@ -2,13 +2,16 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { exportMarkdown, linkWorkspace, linkWorkspaces, listLocal, readLocal } from './local-files.js';
 import { suggestPrompts } from './suggest.js';
 import { createAgentRegistry } from './agents.js';
 import { listApiModels } from './api-provider.js';
-import { probeBuiltin, probeCustom, setMaxFrame } from './providers.js';
+import { discover, loginShellDirs, probeBuiltin, probeCustom, setMaxFrame } from './providers.js';
+import { tmpdir } from 'node:os';
+import { runBlobRefs } from './blobs.js';
+import { folderGraph, runGraph } from './git-graph.js';
 import { Runner } from './runner.js';
 import { createTranslator } from './translate.js';
 import { assertValue, createSecretStore, last4Of, newRef } from './secrets.js';
@@ -23,6 +26,7 @@ import {
   createSettingsStore,
   runBudgetHardCap,
   runLimitSpecs,
+  implLimitSpecs,
   validateRunOverrides,
 } from './settings.js';
 
@@ -38,8 +42,14 @@ const assets = {
   '/flow-layout.js': ['flow-layout.js', 'application/javascript; charset=utf-8'],
   '/flow-viewport.js': ['flow-viewport.js', 'application/javascript; charset=utf-8'],
   '/flow-view.js': ['flow-view.js', 'application/javascript; charset=utf-8'],
+  '/flow-telemetry.js': ['flow-telemetry.js', 'application/javascript; charset=utf-8'],
+  '/impl-model.js': ['impl-model.js', 'application/javascript; charset=utf-8'],
+  '/impl-view.js': ['impl-view.js', 'application/javascript; charset=utf-8'],
+  '/git-graph-layout.js': ['git-graph-layout.js', 'application/javascript; charset=utf-8'],
+  '/git-graph-view.js': ['git-graph-view.js', 'application/javascript; charset=utf-8'],
   '/folders.js': ['folders.js', 'application/javascript; charset=utf-8'],
   '/run-settings.js': ['run-settings.js', 'application/javascript; charset=utf-8'],
+  '/run-preview.js': ['run-preview.js', 'application/javascript; charset=utf-8'],
   '/settings.js': ['settings.js', 'application/javascript; charset=utf-8'],
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
 };
@@ -95,6 +105,10 @@ function resolveExportContent(run, input) {
     if (!plan?.text) throw new Error('Requested plan version was not found.');
     return plan.text;
   }
+  if (kind === 'implementation-report') {
+    if (run.mode !== 'implement' || !run.implement?.report) throw new Error('No implementation report is available to export.');
+    return run.implement.report;
+  }
   if (kind === 'step') {
     const step = run.steps?.[Number(input.index)];
     if (!step?.artifact?.text) throw new Error('Requested step artifact was not found.');
@@ -131,6 +145,20 @@ export async function startServer({
     adapter: adapter ?? registry.adapter,
     limits: () => settingsStore.get().limits,
   });
+  const implSettings = () => settingsStore.get().implementation;
+  let listeningPort = null;
+  runner.configureImplement({
+    implRoot: () => implSettings().root || join(dataDir, 'impl'),
+    settings: implSettings,
+    mbaPort: () => listeningPort,
+    recipient: id => registry.recipient(id),
+    cliVersion: async cli => (await discover(cli, tmpdir(), { cliPath: settingsStore.get().providers[cli]?.cliPath || undefined })).version ?? null,
+    pathDirs: async () => [...new Set([...(process.env.PATH ?? '').split(':'), ...(await loginShellDirs())].filter(Boolean))],
+    dataDir,
+  });
+  const implementEnabled = () => {
+    if (!implSettings().enabled) throw new Error('Implementation is turned off (Settings → Implementation).');
+  };
   runner.claim();
   await runner.reconcile();
 
@@ -152,6 +180,7 @@ export async function startServer({
       settings,
       secrets: settingsStore.secrets(),
       limitBounds: runLimitSpecs,
+      implLimitBounds: implLimitSpecs,
       budgetHardCap: runBudgetHardCap,
       secretStore: await secretBackend.status(),
       warning: settingsStore.warning(),
@@ -266,15 +295,28 @@ export async function startServer({
   let host;
   const streams = new Set();
 
+  // A slow reader (e.g. a background tab) only causes buffering. The stream is dropped when the backlog is
+  // really large, not on the first write() === false, which caused spurious "Reconnecting" during long runs.
+  const SSE_BACKLOG_LIMIT = 8 * 1024 * 1024;
+  const sseWrite = (stream, frame) => {
+    stream.write(frame);
+    if (stream.writableLength > SSE_BACKLOG_LIMIT) stream.destroy();
+  };
   const broadcast = (eventName, payload) => {
     const frame = (eventName ? `event: ${eventName}\n` : '') + 'data: ' + JSON.stringify(payload) + '\n\n';
-    for (const stream of streams) {
-      if (!stream.write(frame)) stream.destroy();
-    }
+    for (const stream of streams) sseWrite(stream, frame);
   };
 
+  // Live stream events carry only the tail of the streamed text; the full text is in GET /api/runs/:id.
+  const SSE_LIVE_TAIL = 16 * 1024;
   runner.on('update', id => broadcast('', { id }));
-  runner.on('stream', payload => broadcast('stream', payload));
+  runner.on('stream', payload => {
+    const text = payload?.stream?.liveText;
+    if (typeof text === 'string' && text.length > SSE_LIVE_TAIL) {
+      payload = { ...payload, stream: { ...payload.stream, liveText: '…' + text.slice(-SSE_LIVE_TAIL) } };
+    }
+    broadcast('stream', payload);
+  });
 
   const server = createServer(async (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
@@ -345,7 +387,7 @@ export async function startServer({
         streams.add(response);
         response.write('retry: 1500\ndata: {}\n\n');
         const heartbeat = setInterval(() => {
-          if (!response.write(': heartbeat\n\n')) response.destroy();
+          sseWrite(response, ': heartbeat\n\n');
         }, 15_000);
         response.on('close', () => {
           streams.delete(response);
@@ -358,6 +400,45 @@ export async function startServer({
         const input = await readBody(request);
         const result = path === '/api/translate' ? await translator.translate(input) : await translator.preview(input);
         return json(response, 200, result);
+      }
+      if (method === 'POST' && path === '/api/implement/preflight') {
+        implementEnabled();
+        const input = await readBody(request);
+        return json(response, 200, await runner.impl.preflight(input.planRunId, input));
+      }
+      if (method === 'POST' && path === '/api/implement/init-repo') {
+        implementEnabled();
+        const input = await readBody(request);
+        return json(response, 200, await runner.impl.initRepo(String(input?.planRunId ?? ''), input?.folder));
+      }
+      if (method === 'GET' && path === '/api/implement/storage') return json(response, 200, runner.impl.storage());
+      if (method === 'POST' && path === '/api/implement/storage/remove') {
+        const input = await readBody(request);
+        return json(response, 200, runner.impl.removeOrphan(String(input?.name ?? '')));
+      }
+      const graphRoute = path?.match(/^\/api\/runs\/([a-f\d-]{36})\/git-graph$/);
+      if (method === 'GET' && graphRoute) {
+        const raw = new URL(request.url, 'http://x').searchParams.get('folder');
+        const index = raw === null || raw === '' ? -1 : Number(raw);
+        return json(response, 200, await runGraph(runner.impl.d.git, runner.get(graphRoute[1]), Number.isInteger(index) ? index : -1));
+      }
+      if (method === 'POST' && path === '/api/git-graph') {
+        const input = await readBody(request);
+        if (typeof input?.folder !== 'string' || !isAbsolute(input.folder)) throw new Error('Choose an absolute folder path.');
+        return json(response, 200, await folderGraph(runner.impl.d.git, input.folder));
+      }
+      const blobRoute = path?.match(/^\/api\/runs\/([a-f\d-]{36})\/blobs\/([a-f\d]{64})$/);
+      if (method === 'GET' && blobRoute) {
+        const run = runner.get(blobRoute[1]);
+        const kind = runBlobRefs(run).get(blobRoute[2]);
+        const text = kind ? runner.impl.d.blobs.get(blobRoute[2], kind) : null;
+        if (text === null) return json(response, 404, { error: 'That file is not part of this run.' });
+        const download = new URL(request.url, origin).searchParams.get('download') === '1';
+        response.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          ...(download ? { 'Content-Disposition': `attachment; filename="mba-${blobRoute[1].slice(0, 8)}-${blobRoute[2].slice(0, 12)}.${kind}"` } : {}),
+        });
+        return response.end(text);
       }
       if (method === 'POST' && path === '/api/local-files') {
         const input = await readBody(request);
@@ -400,11 +481,23 @@ export async function startServer({
         return json(response, 200, { ok: true });
       }
       const route = path?.match(
-        /^\/api\/runs\/([a-f\d-]{36})(?:\/(stop|retry|import|approve|resume|finalize|clarify|export|delete))?$/,
+        /^\/api\/runs\/([a-f\d-]{36})(?:\/(stop|retry|import|approve|resume|finalize|clarify|export|delete|implement|snapshot|delivery-preview|deliver|discard))?$/,
       );
       if (route) {
         const [, id, action] = route;
-        if (method === 'GET' && !action) return json(response, 200, runner.get(id));
+        if (method === 'GET' && !action) {
+          let found;
+          try {
+            found = runner.get(id);
+          } catch (error) {
+            return json(response, /was not found/.test(error.message) ? 404 : 400, { error: error.message });
+          }
+          return json(response, 200, found);
+        }
+        if (method === 'PATCH' && !action) {
+          const input = await readBody(request);
+          return json(response, 200, runner.rename(id, input.title));
+        }
         if (method === 'POST' && action) {
           const input = await readBody(request);
           if (action === 'stop') {
@@ -414,7 +507,18 @@ export async function startServer({
           if (action === 'approve') return json(response, 200, runner.approve(id, { slotId: input.slotId }));
           if (action === 'import') return json(response, 200, runner.import(id, input.text, { slotId: input.slotId }));
           if (action === 'retry') return json(response, 201, runner.retry(id, input.index, input.provider, input.model, { allowTools: input.allowTools }));
-          if (action === 'resume') return json(response, 200, runner.resumeConsensus(id, input));
+          if (action === 'implement') {
+            implementEnabled();
+            return json(response, 201, await runner.impl.start(id, input));
+          }
+          if (action === 'snapshot') return json(response, 200, await runner.impl.snapshot(id, input));
+          if (action === 'delivery-preview') return json(response, 200, await runner.impl.deliveryPreview(id));
+          if (action === 'deliver') return json(response, 200, await runner.impl.deliver(id, input));
+          if (action === 'discard') return json(response, 200, await runner.impl.discard(id, input));
+          if (action === 'resume') {
+            if (runner.get(id).mode === 'implement') return json(response, 200, await runner.impl.resume(id, input));
+            return json(response, 200, runner.resumeConsensus(id, input));
+          }
           if (action === 'clarify') return json(response, 200, runner.clarify(id, input));
           if (action === 'finalize') return json(response, 200, runner.finalizeConsensus(id));
           if (action === 'delete') return json(response, 200, runner.delete(id));
@@ -447,7 +551,7 @@ export async function startServer({
       }
       return json(response, 404, { error: 'Route not found.' });
     } catch (error) {
-      if (!response.headersSent) json(response, 400, { error: error.message });
+      if (!response.headersSent) json(response, error.status ?? 400, { error: error.message, ...(error.payload && typeof error.payload === 'object' ? error.payload : {}), ...(error.needsConfirmation ? { needsConfirmation: true, recipient: error.recipient } : {}) });
       else response.end();
     }
   });
@@ -484,6 +588,7 @@ export async function startServer({
   }
 
   host = '127.0.0.1:' + server.address().port;
+  listeningPort = server.address().port;
   origin = 'http://' + host;
   runner.approvals.baseUrl = origin;
   const launchUrl = origin + '/#ticket=' + launchTicket;

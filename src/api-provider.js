@@ -1,5 +1,6 @@
 import { API_PRESETS, modelPattern } from './settings.js';
 import { isMarkdown, maxFrame } from './providers.js';
+import { TELEMETRY_VERSION, count } from './usage.js';
 
 const baseResponseBytes = 4 * 1024 * 1024;
 const responseLimit = () => Math.max(baseResponseBytes, maxFrame * 2);
@@ -78,6 +79,12 @@ function networkMessage(error, host) {
   return `Could not reach ${host}${code ? ` (${String(code).replace(/[^A-Z0-9_]/gi, '').slice(0, 24)})` : ''}.`;
 }
 
+const defined = obj => {
+  const out = Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
+  return Object.keys(out).length ? out : undefined;
+};
+const sumKnown = (a, b) => (a !== undefined && b !== undefined ? a + b : undefined);
+
 function extractOpenAi(data) {
   const choice = data?.choices?.[0];
   let content = choice?.message?.content;
@@ -85,19 +92,23 @@ function extractOpenAi(data) {
     content = content.map(part => (typeof part === 'string' ? part : part?.text ?? '')).join('');
   }
   const u = data?.usage;
+  let usage;
+  if (u && typeof u === 'object') {
+    const input = count(u.prompt_tokens);
+    const output = count(u.completion_tokens);
+    usage = defined({
+      inputTokens: input,
+      outputTokens: output,
+      thinkingTokens: count(u.completion_tokens_details?.reasoning_tokens),
+      cacheReadTokens: count(u.prompt_tokens_details?.cached_tokens),
+      totalTokens: count(u.total_tokens) ?? sumKnown(input, output),
+    });
+  }
   return {
     text: typeof content === 'string' ? content : undefined,
     truncated: choice?.finish_reason === 'length',
     model: typeof data?.model === 'string' ? data.model : undefined,
-    usage: u && typeof u === 'object'
-      ? {
-          inputTokens: u.prompt_tokens ?? 0,
-          outputTokens: u.completion_tokens ?? 0,
-          thinkingTokens: u.completion_tokens_details?.reasoning_tokens || undefined,
-          cacheReadTokens: u.prompt_tokens_details?.cached_tokens || undefined,
-          totalTokens: u.total_tokens ?? (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0),
-        }
-      : undefined,
+    usage,
   };
 }
 
@@ -106,13 +117,17 @@ function extractAnthropic(data) {
   const text = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n\n');
   const u = data?.usage;
   let usage;
+  let cacheWriteTokens;
   if (u && typeof u === 'object') {
-    const cacheRead = u.cache_read_input_tokens ?? 0;
-    const inputTokens = (u.input_tokens ?? 0) + cacheRead + (u.cache_creation_input_tokens ?? 0);
-    const outputTokens = u.output_tokens ?? 0;
-    usage = { inputTokens, outputTokens, cacheReadTokens: cacheRead || undefined, totalTokens: inputTokens + outputTokens };
+    const base = count(u.input_tokens);
+    const cacheRead = count(u.cache_read_input_tokens);
+    cacheWriteTokens = count(u.cache_creation_input_tokens);
+    // Input is unknown when input_tokens is missing; never summed from the cache components alone.
+    const inputTokens = base === undefined ? undefined : base + (cacheRead ?? 0) + (cacheWriteTokens ?? 0);
+    const outputTokens = count(u.output_tokens);
+    usage = defined({ inputTokens, outputTokens, cacheReadTokens: cacheRead, totalTokens: sumKnown(inputTokens, outputTokens) });
   }
-  return { text, truncated: data?.stop_reason === 'max_tokens', model: typeof data?.model === 'string' ? data.model : undefined, usage };
+  return { text, truncated: data?.stop_reason === 'max_tokens', model: typeof data?.model === 'string' ? data.model : undefined, usage, cacheWriteTokens };
 }
 
 export function buildRequest(provider, { prompt, model }) {
@@ -156,12 +171,12 @@ export async function runApiProvider(provider, {
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, provider.timeoutMinutes * 60_000);
-  const telemetryBase = { model: effectiveModel, durationMs: 0 };
+  const telemetryBase = { v: TELEMETRY_VERSION, model: effectiveModel, durationMs: 0 };
   const telemetry = extra => ({ ...telemetryBase, ...extra, durationMs: Date.now() - startedAtMs });
 
   try {
     const { url, body } = buildRequest(provider, { prompt, model: effectiveModel });
-    onStart?.({ remote: host });
+    onStart?.({ kind: 'remote', remote: host, host });
     onProgress?.({ events: 0, activity: `Waiting for ${host}...`, liveText: '', model: effectiveModel });
 
     let response;
@@ -206,7 +221,7 @@ export async function runApiProvider(provider, {
       return { state: 'failed', telemetry: telemetry(), message: 'API returned a response that was not valid JSON.' };
     }
     const extracted = provider.format === 'anthropic' ? extractAnthropic(data) : extractOpenAi(data);
-    const info = telemetry({ model: extracted.model || effectiveModel, usage: extracted.usage });
+    const info = telemetry({ model: extracted.model || effectiveModel, usage: extracted.usage, ...(extracted.cacheWriteTokens !== undefined ? { cacheWriteTokens: extracted.cacheWriteTokens } : {}) });
     const text = extracted.text;
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > maxFrame) {
       return { state: 'failed', telemetry: info, message: `Final artifact was empty or exceeded its ${Math.round(maxFrame / 1024)} KiB limit (Settings → Limits).` };

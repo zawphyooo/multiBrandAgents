@@ -4,7 +4,7 @@ import { fixtures } from './fixtures/flow-runs.mjs';
 import { collapsedRanges, layoutGraph } from '../public/flow-layout.js';
 import { buildFlowGraph } from '../public/flow-model.js';
 import {
-  FIT_MAX_ZOOM, MAX_ZOOM, MIN_ZOOM, centerOn, clampZoom, escapeTarget, fitBounds, isVisible, mapLane, neighbor, pinchZoom, unionRect, viewportAction, zoomAt,
+  FIT_MAX_ZOOM, MAX_ZOOM, MIN_ZOOM, centerOn, clampZoom, escapeTarget, fitBounds, isVisible, mapLane, neighbor, pickAnchor, pinchScrollTarget, pinchZoom, scrollForAnchor, sizerOffset, unionRect, viewportAction, zoomAt, zoomScrollTarget,
 } from '../public/flow-viewport.js';
 
 const near = (a, b, message) => assert.ok(Math.abs(a - b) < 1e-9, `${message}: ${a} vs ${b}`);
@@ -88,15 +88,18 @@ test('neighbor (horizontal): columns keep the nearest lane, lanes move within a 
 });
 
 test('neighbor (vertical): up/down change rows, left/right change chips', () => {
-  const { graph, layout } = setup('consensus-settled-r1', { layout: { orientation: 'vertical', chipColumns: 2, width: 400 } });
+  const { graph, layout } = setup('consensus-settled-r1', { layout: { orientation: 'vertical', width: 560 } });
   const go = (id, key) => neighbor(graph, layout, id, key, 'vertical');
   assert.equal(go('task', 'ArrowDown'), 'draft');
   assert.ok(['round-1-r0', 'round-1-r1'].includes(go('draft', 'ArrowDown')));
   assert.equal(go('round-1-r0', 'ArrowRight'), 'round-1-r1');
   assert.equal(go('round-1-r1', 'ArrowLeft'), 'round-1-r0');
   assert.equal(go('round-1-r0', 'ArrowLeft'), null);
-  assert.equal(go('round-1-r1', 'ArrowDown'), 'outcome');
-  assert.equal(go('outcome', 'ArrowUp') !== null, true);
+  assert.equal(go('round-1-r1', 'ArrowDown'), 'round-1-r2', 'the next visual row, not the next stage');
+  assert.equal(go('round-1-r2', 'ArrowUp'), 'round-1-r0', 'nearest horizontal lane');
+  assert.equal(go('round-1-r2', 'ArrowDown'), 'outcome');
+  assert.equal(go('round-1-r2', 'ArrowRight'), null);
+  assert.equal(go('outcome', 'ArrowUp'), 'round-1-r2');
 });
 
 test('neighbor with collapsed groups and [ ] round navigation', () => {
@@ -201,45 +204,93 @@ test('neighbor: a collapsed group is one stop and an expanded range walks every 
 
 // ---- Phase 2: viewport event table ------------------------------------------------------------------------------
 
-test('viewportAction: every row of the event table', () => {
-  const base = { autoFit: true, follow: true, graphFits: false, focusVisible: false };
-  const run = overrides => viewportAction({ ...base, ...overrides });
-  // manual navigation turns both off and does nothing
-  assert.deepEqual(run({ event: 'manual' }), { autoFit: false, follow: false, action: 'none' });
-  assert.deepEqual(run({ event: 'manual', autoFit: false, follow: false }), { autoFit: false, follow: false, action: 'none' });
-  // Fit: autoFit on, follow unchanged, refit
-  assert.deepEqual(run({ event: 'fit', autoFit: false, follow: false }), { autoFit: true, follow: false, action: 'refit' });
-  assert.deepEqual(run({ event: 'fit', autoFit: false, follow: true }), { autoFit: true, follow: true, action: 'refit' }, 'Fit keeps follow');
-  // Follow: follow on, autoFit unchanged; refit when autoFit is on, else reveal when needed (keeps the user's zoom)
-  assert.deepEqual(run({ event: 'follow', autoFit: true, follow: false }), { autoFit: true, follow: true, action: 'refit' });
-  assert.deepEqual(run({ event: 'follow', autoFit: false, follow: false }), { autoFit: false, follow: true, action: 'reveal' }, 'f keeps k: reveal, not refit');
-  assert.equal(run({ event: 'follow', autoFit: false, follow: false, focusVisible: true }).action, 'none');
-  // relayout (topology, collapse, canvas resize)
-  assert.deepEqual(run({ event: 'relayout' }), { autoFit: true, follow: true, action: 'refit' });
-  assert.deepEqual(run({ event: 'relayout', autoFit: false }), { autoFit: false, follow: true, action: 'reveal' });
-  assert.equal(run({ event: 'relayout', autoFit: false, follow: false }).action, 'none', 'follow off: keep the scroll position');
-  assert.equal(run({ event: 'relayout', autoFit: false, focusVisible: true }).action, 'none');
-  // focus change in the same layout
-  assert.equal(run({ event: 'focus-change' }).action, 'reveal');
-  assert.equal(run({ event: 'focus-change', follow: false }).action, 'none');
-  assert.equal(run({ event: 'focus-change', focusVisible: true }).action, 'none');
-  // selection, Go to it, keyboard focus: reveal the node, flags untouched (never counts as manual)
-  assert.deepEqual(run({ event: 'select' }), { autoFit: true, follow: true, action: 'reveal' });
-  assert.deepEqual(run({ event: 'select', follow: false, autoFit: false }), { autoFit: false, follow: false, action: 'reveal' });
-  assert.equal(run({ event: 'select', focusVisible: true }).action, 'none');
-  // terminal: nothing changes
-  assert.deepEqual(run({ event: 'terminal', follow: false }), { autoFit: true, follow: false, action: 'none' });
+test('viewportAction: every row of the event table, for every fit mode', () => {
+  const run = (event, overrides = {}) => viewportAction({ event, fitMode: 'readable', follow: true, graphFits: false, focusVisible: false, ...overrides });
+  const modes = ['readable', 'overview', 'manual'];
+  // first entry: readable places; overview and manual restore the saved view
+  assert.equal(run('first-entry').action, 'place');
+  assert.equal(run('first-entry', { fitMode: 'overview' }).action, 'restore');
+  assert.equal(run('first-entry', { fitMode: 'manual' }).action, 'restore');
+  // layout change or actual resize with details closed
+  assert.equal(run('relayout').action, 'rebuild');
+  assert.equal(run('relayout', { fitMode: 'overview' }).action, 'refit');
+  assert.equal(run('relayout', { fitMode: 'manual' }).action, 'pin', 'manual keeps scale and wrap budget');
+  // drawer opens or closes: scale and mode are kept; manual keeps the wrap budget too
+  for (const fitMode of modes) assert.equal(run('panel', { fitMode }).fitMode, fitMode);
+  assert.equal(run('panel').action, 'rewrap');
+  assert.equal(run('panel', { fitMode: 'overview' }).action, 'rewrap');
+  assert.equal(run('panel', { fitMode: 'manual' }).action, 'pin');
+  // SSE or size observation while the drawer is open pins scale and wrap budget
+  for (const fitMode of modes) assert.deepEqual(run('open-update', { fitMode }), { fitMode, follow: true, action: 'pin' });
+  // explicit Fit: overview, one refit, Follow unchanged
+  for (const fitMode of modes) assert.deepEqual(run('fit', { fitMode, follow: false }), { fitMode: 'overview', follow: false, action: 'refit' });
+  // user scroll, drag, zoom or round jump: manual and Follow paused
+  for (const fitMode of modes) assert.deepEqual(run('manual', { fitMode }), { fitMode: 'manual', follow: false, action: 'none' });
+  // follow, selection, new target: never change scale or mode; reveal only when needed
+  for (const fitMode of modes) {
+    assert.deepEqual(run('follow', { fitMode, follow: false }), { fitMode, follow: true, action: 'reveal' });
+    assert.equal(run('follow', { fitMode, follow: false, focusVisible: true }).action, 'none');
+    assert.equal(run('focus-change', { fitMode }).action, 'reveal');
+    assert.equal(run('focus-change', { fitMode, follow: false }).action, 'none');
+    assert.equal(run('select', { fitMode, follow: false }).action, 'reveal');
+    assert.equal(run('select', { fitMode, focusVisible: true }).action, 'none');
+    assert.deepEqual(run('terminal', { fitMode, follow: false }), { fitMode, follow: false, action: 'none' });
+  }
 });
 
 test('viewportAction: a graph that fits never reveals, whatever the event', () => {
-  for (const event of ['fit', 'follow', 'relayout', 'focus-change', 'select', 'terminal', 'manual']) {
-    for (const autoFit of [true, false]) {
+  for (const event of ['first-entry', 'fit', 'follow', 'relayout', 'panel', 'open-update', 'focus-change', 'select', 'terminal', 'manual']) {
+    for (const fitMode of ['readable', 'overview', 'manual']) {
       for (const follow of [true, false]) {
-        const result = viewportAction({ event, autoFit, follow, graphFits: true, focusVisible: false });
-        assert.notEqual(result.action, 'reveal', `${event} autoFit=${autoFit} follow=${follow}`);
+        const result = viewportAction({ event, fitMode, follow, graphFits: true, focusVisible: false });
+        assert.notEqual(result.action, 'reveal', `${event} ${fitMode} follow=${follow}`);
       }
     }
   }
+});
+
+test('zoomScrollTarget keeps the pointer anchor within 2 px, including centred to overflowing', () => {
+  const canvas = { w: 800, h: 500 };
+  const content = { w: 700, h: 1200 };
+  const worldAt = (target, k, point, kk) => {
+    const offset = sizerOffset(content, kk, canvas);
+    return { x: (point.x + target.left - offset.x) / kk, y: (point.y + target.top - offset.y) / kk };
+  };
+  // centred horizontally at 0.9 (630 < 800), overflowing vertically: zoom to 1.25 makes it overflow in both axes
+  let scroll = { left: 0, top: 120 };
+  let k = 0.9;
+  const point = { x: 300, y: 200 };
+  const before = worldAt(scroll, k, point, k);
+  const next = zoomScrollTarget({ scroll, content, k, nextK: 1.25, point, canvas });
+  const after = worldAt(next, 1.25, point, next.k);
+  assert.ok(Math.abs(before.x - after.x) <= 2 / 1.25 + 1e-6 && Math.abs(before.y - after.y) <= 2 / 1.25 + 1e-6, `${JSON.stringify(before)} vs ${JSON.stringify(after)}`);
+  assert.equal(next.k, 1.25);
+  // zoom out until centred again: the scroll clamps to 0 horizontally
+  const out = zoomScrollTarget({ scroll: { left: 40, top: 300 }, content, k: 1.25, nextK: 0.5, point, canvas });
+  assert.equal(out.left, 0);
+  assert.ok(out.top >= 0 && out.top <= Math.max(0, content.h * 0.5 - canvas.h));
+  // zoom limits clamp the scale
+  assert.equal(zoomScrollTarget({ scroll, content, k, nextK: 9, point, canvas }).k, MAX_ZOOM);
+  assert.equal(zoomScrollTarget({ scroll, content, k, nextK: 0.01, point, canvas }).k, MIN_ZOOM);
+  // pinch: spreading the fingers zooms in about their midpoint
+  const pinch = pinchScrollTarget({ scroll: { left: 0, top: 0 }, content, k: 1, start: [{ x: 300, y: 200 }, { x: 400, y: 200 }], now: [{ x: 250, y: 200 }, { x: 450, y: 200 }], canvas });
+  assert.ok(pinch.k > 1.5 && pinch.k <= MAX_ZOOM);
+});
+
+test('anchors: the same node returns to the same viewport offset after a relayout, clamped to bounds', () => {
+  const canvas = { w: 800, h: 500 };
+  const positions = new Map([['a', { x: 24, y: 24, w: 256, h: 144 }], ['b', { x: 24, y: 600, w: 256, h: 144 }], ['c', { x: 24, y: 1100, w: 256, h: 144 }]]);
+  const content = { w: 800, h: 1400 };
+  const anchor = pickAnchor({ positions, order: ['a', 'b', 'c'], scroll: { left: 0, top: 520 }, k: 0.9, canvas, content });
+  assert.equal(anchor.id, 'b');
+  assert.ok(Math.abs(anchor.dy - (600 * 0.9 - 520)) < 1e-9);
+  // the layout changes (b moves down 100) and the scale is kept: scroll follows by the same amount
+  const moved = scrollForAnchor({ rect: { ...positions.get('b'), y: 700 }, anchor, content: { w: 800, h: 1500 }, k: 0.9, canvas });
+  assert.ok(Math.abs(moved.top - 610) < 1e-9);
+  // clamp: a target beyond the end of the content
+  const clamped = scrollForAnchor({ rect: { ...positions.get('b'), y: 5000 }, anchor, content, k: 0.9, canvas });
+  assert.equal(clamped.top, Math.max(0, 1400 * 0.9 - 500));
+  assert.equal(pickAnchor({ positions, order: ['a'], scroll: { left: 0, top: 900 }, k: 0.9, canvas, content }), null);
 });
 
 test('escapeTarget: dialog > export > editable guard > panel > full screen, one action per input', () => {
@@ -259,4 +310,32 @@ test('escapeTarget: dialog > export > editable guard > panel > full screen, one 
     };
     assert.ok(['none', 'export', 'panel', 'fullscreen'].includes(escapeTarget(input)), `exactly one answer for ${JSON.stringify(input)}`);
   }
+});
+
+test('neighbor (narrow): Up and Down skip ghost-only rows and Home/End/round shortcuts still work', () => {
+  const { graph, layout } = setup('existing-source-local', { layout: { orientation: 'vertical', width: 508 } });
+  assert.ok(graph.index.has('ghost-next'), 'the fixture has a forthcoming-stage ghost row');
+  const go = (id, key) => neighbor(graph, layout, id, key, 'vertical');
+  // the unfinished reviewers sit two to a row; the third drops to the next row; the ghost row is skipped on the way to the outcome
+  assert.equal(go('round-1-r0', 'ArrowRight'), 'round-1-r1');
+  assert.equal(go('round-1-r0', 'ArrowDown'), 'round-1-r2');
+  assert.equal(go('round-1-r2', 'ArrowDown'), 'outcome', 'a ghost-only row is never a stop');
+  assert.equal(go('outcome', 'ArrowUp'), 'round-1-r2');
+  assert.equal(go('ghost-next', 'ArrowUp'), null, 'a ghost has no keyboard neighbours');
+  assert.equal(go('round-1-r1', 'Home'), 'task');
+  assert.equal(go('task', 'End'), 'outcome');
+  assert.equal(go('task', ']'), 'round-1-r0');
+});
+
+test('escapeTarget: native close requests follow the same priorities as the Escape key', () => {
+  const none = { dialogOpen: false, exportOpen: false, targetInExport: false, panelOpen: true, fullscreen: false, targetEditable: false };
+  // sheet open, nothing else: close the sheet
+  assert.equal(escapeTarget({ ...none }), 'panel');
+  // a confirmation dialog on top owns the request
+  assert.equal(escapeTarget({ ...none, dialogOpen: true }), 'none');
+  // an open export form with focus inside cancels the export first, and an editable field outside it is left alone
+  assert.equal(escapeTarget({ ...none, exportOpen: true, targetInExport: true, targetEditable: true }), 'export');
+  assert.equal(escapeTarget({ ...none, exportOpen: true, targetInExport: false, targetEditable: true }), 'none');
+  // after the sheet closes, a later press may leave full screen
+  assert.equal(escapeTarget({ ...none, panelOpen: false, fullscreen: true }), 'fullscreen');
 });

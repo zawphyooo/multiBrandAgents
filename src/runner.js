@@ -1,15 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   buildClarifyPrompt,
   buildConsensusReviewPrompt,
+  buildResumedReviewPrompt,
   buildConsensusRevisePrompt,
   buildInitialPlanPrompt,
   buildSettlementReport,
+  isReturningReviewer,
   parseClarifyOutput,
   parseReviewVerdict,
   parseRevisionOutput,
@@ -23,11 +25,18 @@ import {
   processIdentity,
   providers,
   runProvider,
+  sameProcess,
   toolCatalog,
   validateAllowTools,
   validEfforts,
 } from './providers.js';
 import { ApprovalBroker, askableFor } from './approvals.js';
+import { deriveRunTitle, validateRename } from './run-title.js';
+import { buildChangePackage, decidePlanMode, packageProviders, packageStats } from './change-package.js';
+import { buildDigest, changesSince, changesText, fingerprint } from './digest.js';
+import { count, legacyRecords, measurePrompt, normalizeUsage, summarizeUsage } from './usage.js';
+import { ImplementController, implBrief, implHasLock } from './implement-run.js';
+import { buildImplementationReport } from './implement.js';
 import { defaultLimits, modelPattern, providerIdPattern, runBudgetHardCap, runLimitSpecs, validateRunOverrides } from './settings.js';
 
 const roles = ['Plan', 'Review', 'Revise'];
@@ -38,6 +47,7 @@ const maxClarifyAnswerBytes = 16 * 1024;
 const maxClarifyBriefBytes = 64 * 1024;
 const maxClarifyTranscriptBytes = 256 * 1024;
 const pausedStates = ['waiting', 'held', 'failed', 'cancelled', 'interrupted'];
+const maxLedgerRecords = 1000;
 const timestamps = () => new Date().toISOString();
 
 // Optional "Plan output" destination chosen in the run form; only remembered here, written on Save.
@@ -119,6 +129,7 @@ function brief(run) {
     retryOf: run.retryOf,
     mode: run.mode ?? 'workflow',
     ...(consensusMeta ? { consensus: consensusMeta } : {}),
+    ...(run.mode === 'implement' ? { planOf: run.planOf, implement: implBrief(run) } : {}),
   };
 }
 
@@ -143,6 +154,7 @@ function awaitingUser(c) {
 }
 
 function hasAnyLock(run) {
+  if (run.mode === 'implement') return implHasLock(run);
   if (run.mode === 'consensus') {
     return collectConsensusProcesses(run.consensus).some(item => item.lock);
   }
@@ -157,9 +169,12 @@ export class Runner extends EventEmitter {
     this.adapter = adapter;
     this.hooks = hooks;
     this.liveStreams = new Map();
+    this.renamed = new Map();
     this.approvals = new ApprovalBroker();
     this.approvalReleases = new Map();
     this.approvals.on('change', id => this.emit('update', id));
+    this.dataDir = file && file !== ':memory:' ? dirname(file) : null;
+    this.digestBuilds = new Map();
     this.artifactsDir = file && file !== ':memory:' ? join(dirname(file), 'artifacts') : null;
     if (this.artifactsDir) mkdirSync(this.artifactsDir, { recursive: true, mode: 0o700 });
 
@@ -185,7 +200,21 @@ export class Runner extends EventEmitter {
     this.rows = this.db.prepare('SELECT id, created, data FROM runs ORDER BY created DESC, rowid DESC');
 
     this.#backfillSummaries();
+    this.impl = new ImplementController(this);
   }
+
+  /** Server wiring for implement runs (git layer, blob store, jail, settings, recipients). */
+  configureImplement(deps) {
+    this.impl.configure(deps);
+    return this.impl;
+  }
+
+  // ---- narrow hooks used by ImplementController -------------------------------------------------------------------
+  implInvoke(run, item, meta, opts) { return this.#invoke(run, item, meta, opts); }
+  implSetStream(runId, key, progress) { this.#setLiveStream(runId, key, progress); }
+  implClearStream(runId, key) { this.#clearLiveStream(runId, key); }
+  implPauseForBudget(run, calls) { return this.#pauseForBudget(run, calls); }
+  implArtifact(text, source) { return artifact(text, source, this.artifactsDir, this.#artifactMax()); }
 
   // Effective run limits: Settings -> Limits via hooks.limits(), always clamped to the hard ceilings in code.
   #limits() {
@@ -209,10 +238,10 @@ export class Runner extends EventEmitter {
     const budget = run.maxModelCalls ?? 0;
     const used = run.callsUsed ?? 0;
     if (budget > 0 && used + calls > budget) {
-      const c = run.consensus;
+      const c = run.consensus ?? run.implement; // phaseOf(run)
       c.budgetPause = { stage: c.stage, needed: calls, callsUsed: used, budget, at: timestamps() };
       c.outcome = 'budget-reached';
-      c.report = buildSettlementReport(run);
+      c.report = run.mode === 'implement' ? buildImplementationReport(run) : buildSettlementReport(run);
       run.state = 'budget-reached';
       this.save(run);
       return true;
@@ -286,6 +315,176 @@ export class Runner extends EventEmitter {
       approval,
       extraWorkspaces: live ? ws.extraWorkspaces ?? [] : [],
     };
+  }
+
+  // ---- run-context folder (change package, Phase 4) ---------------------------------------------------------------
+
+  // <dataDir>/run-context/<runId>/, derived only from a UUID run id. Null for :memory: runners (the plan goes inline).
+  #runContextDir(runId) {
+    if (!this.dataDir || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(runId))) return null;
+    return join(this.dataDir, 'run-context', runId);
+  }
+
+  #writeContextPlan(runId, plan) {
+    const dir = this.#runContextDir(runId);
+    if (!dir) return null;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      const path = join(dir, `plan-v${plan.version}.md`);
+      if (!existsSync(path)) writeFileSync(path, plan.text, { mode: 0o400, flag: 'wx' });
+      return path;
+    } catch {
+      return null;
+    }
+  }
+
+  #removeRunContext(runId) {
+    const dir = this.#runContextDir(runId);
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Where the plan goes for one reviewer call: inline, or a change package against the plan this reviewer saw last round.
+  #planDelivery(run, rev, co, ws, { roundObj, currentPlan, priorRounds, returning }) {
+    const c = run.consensus;
+    const enabled = run.overrides?.changePackage === true;
+    const prevRound = priorRounds.at(-1);
+    const prevPlan = prevRound ? c.plans.find(p => p.version === prevRound.planVersion) : undefined;
+    const dir = enabled ? this.#runContextDir(run.id) : null;
+    const planPath = dir ? join(dir, `plan-v${currentPlan.version}.md`) : null;
+    const stats = prevPlan && planPath ? packageStats(prevPlan, currentPlan, planPath) : null;
+    const decision = decidePlanMode({
+      enabled: enabled && Boolean(dir),
+      round: roundObj.round,
+      returning,
+      unrestricted: Boolean(co.unrestricted),
+      liveAccess: Boolean(co.live) && Boolean(ws.workspaceRoot),
+      provider: rev.provider,
+      hasPrevPlan: Boolean(prevPlan),
+      ratio: stats?.ratio ?? Infinity,
+    });
+    if (decision.mode === 'package' && this.#writeContextPlan(run.id, currentPlan)) {
+      return { mode: 'package', text: stats.text, root: dir };
+    }
+    return { mode: 'inline' };
+  }
+
+  // Reviewer session reuse (gated: run override `resumeReviewers`). Round 2+ resumes the reviewer's own previous
+  // session when the same provider, explicit model and effort return and that call reported a session id.
+  #resumePlan(run, rev, { roundObj, priorRounds, prevItem, returning, currentPlan }) {
+    if (run.overrides?.resumeReviewers !== true || !(roundObj.round > 1) || !returning) return null;
+    if (!['claude', 'codex', 'agy'].includes(rev.provider)) return null;
+    if ((prevItem?.effort ?? null) !== (rev.effort ?? null)) return null;
+    const sessionId = prevItem?.telemetry?.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId) return null;
+    const prevPlan = run.consensus.plans.find(p => p.version === priorRounds.at(-1)?.planVersion);
+    if (!prevPlan) return null;
+    return { sessionId, prevPlan, diff: buildChangePackage(prevPlan, currentPlan, null) };
+  }
+
+  // ---- repository digest (Phase 5) ---------------------------------------------------------------------------------
+
+  // Enclosed parts for one call with live access: the digest once per folder, then what changed since its baseline.
+  async #digestParts(run, ws, co) {
+    if (run.overrides?.digest !== true || !co.live || !ws.workspaceRoot) return [];
+    const roots = [ws.workspaceRoot, ...(co.extraWorkspaces ?? []).map(item => item.root)];
+    const parts = [];
+    run.digest ??= {};
+    for (const root of roots) {
+      const name = ws.folders?.find(item => item.root === root)?.name ?? basename(root);
+      let entry = run.digest[root];
+      if (!entry) {
+        const key = `${run.id}:${root}`;
+        if (!this.digestBuilds.has(key)) {
+          this.digestBuilds.set(key, (async () => {
+            const [digest, baseline] = await Promise.all([buildDigest(root), fingerprint(root)]);
+            return digest && baseline ? { text: digest.text, hash: digest.hash, head: digest.head, baseline, builtAt: timestamps() } : { skipped: true };
+          })().finally(() => this.digestBuilds.delete(key)));
+        }
+        entry = await this.digestBuilds.get(key);
+        run.digest[root] ??= entry;
+        entry = run.digest[root];
+      }
+      if (entry.skipped) continue;
+      parts.push([`Repository digest (${name})`, entry.text]);
+      const changes = changesText(await changesSince(root, entry.baseline));
+      if (changes) parts.push([`Repository changes since the digest (${name})`, changes]);
+    }
+    return parts;
+  }
+
+  // Soft plan-size target snapshotted on the run; older runs fall back to the default.
+  #planTargetBytes(run) {
+    return (run.limits?.planTargetKiB ?? runLimitSpecs.planTargetKiB.default) * 1024;
+  }
+
+  // ---- usage ledger ------------------------------------------------------------------------------------------------
+
+  // Runs created before the ledger existed (calls === undefined) are seeded once from their items' telemetry.
+  // Must run before a provider/model swap rewrites the items (resumeConsensus calls it first).
+  #seedLedger(run) {
+    if (run.calls !== undefined) return;
+    run.calls = legacyRecords(run);
+  }
+
+  #markHeld(run, key) {
+    const record = [...(run.calls ?? [])].reverse().find(item => item.key === key);
+    if (record) record.disposition = 'held';
+  }
+
+  // Thin wrapper around the adapter: one ledger record per call, written before dispatch and finalised exactly once.
+  async #invoke(run, item, meta, opts) {
+    this.#seedLedger(run);
+    const startedMs = Date.now();
+    let record = null;
+    if (run.calls.length >= maxLedgerRecords) {
+      run.callsTruncated = true;
+    } else {
+      const { bytes, parts } = measurePrompt(opts.prompt);
+      record = {
+        seq: run.calls.length + 1,
+        key: meta.key,
+        stage: meta.stage,
+        round: meta.round,
+        slotId: meta.slotId ?? null,
+        provider: item.provider,
+        model: item.model || null,
+        effort: item.effort ?? null,
+        outcome: 'running',
+        disposition: 'running',
+        startedAt: timestamps(),
+        durationMs: null,
+        promptBytes: bytes,
+        parts,
+        usage: null,
+        toolCalls: null,
+        peakContextTokens: null,
+        outputBytes: null,
+        ...(meta.planMode ? { planMode: meta.planMode } : {}),
+      };
+      run.calls.push(record);
+      this.save(run);
+    }
+    let result;
+    try {
+      result = await this.adapter(item.provider, opts);
+      return result;
+    } catch (error) {
+      if (record) record.outcome = 'threw';
+      throw error;
+    } finally {
+      if (record) {
+        const telemetry = result?.telemetry;
+        if (result) record.outcome = result.state;
+        record.disposition = record.disposition === 'running' ? record.outcome : record.disposition;
+        record.durationMs = typeof telemetry?.durationMs === 'number' ? telemetry.durationMs : Date.now() - startedMs;
+        record.usage = telemetry?.usage ? normalizeUsage(item.provider, telemetry) : null;
+        record.toolCalls = count(telemetry?.toolCalls) ?? null;
+        record.peakContextTokens = count(telemetry?.peakContextTokens) ?? null;
+        record.outputBytes = typeof result?.text === 'string' ? Buffer.byteLength(result.text) : null;
+        record.model = telemetry?.model || record.model;
+      }
+    }
   }
 
   #applyDenials(item, result) {
@@ -383,6 +582,7 @@ export class Runner extends EventEmitter {
     // On-demand translations are kept outside the run JSON so they never race the active run's saves.
     const translations = this.translationCount.get(id)?.count;
     if (translations) run.translations = translations;
+    run.usageSummary = summarizeUsage(run);
     const pendingApprovals = this.approvals.list(id);
     if (pendingApprovals.length) run.pendingApprovals = pendingApprovals;
     const activeStreams = this.liveStreams.get(id);
@@ -397,7 +597,11 @@ export class Runner extends EventEmitter {
   }
 
   save(run) {
-    const payload = JSON.stringify(run);
+    // A rename wins over an in-flight run object that still carries the old title.
+    if (this.renamed.has(run.id)) run.title = this.renamed.get(run.id);
+    // The usage summary is derived on read and never stored.
+    const { usageSummary: _derived, ...stored } = run;
+    const payload = JSON.stringify(stored);
     const summary = JSON.stringify(brief(run));
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -439,11 +643,26 @@ export class Runner extends EventEmitter {
     if (map.size === 0) this.liveStreams.delete(runId);
   }
 
+  /** Renames a run (any state). Remembered so a long-running pipeline's later saves cannot restore the old title. */
+  rename(id, value) {
+    const title = validateRename(value);
+    const run = this.get(id);
+    delete run.live;
+    delete run.pendingApprovals;
+    delete run.translations;
+    run.title = title;
+    this.renamed.set(id, title);
+    this.save(run);
+    return this.get(id);
+  }
+
   delete(id) {
+    this.renamed.delete(id);
     const run = this.get(id);
     if (this.active?.id === id || ['running', 'queued'].includes(run.state) || hasAnyLock(run)) {
       throw new Error('Stop the active run before deleting it.');
     }
+    if (run.mode === 'implement') this.impl.delete(run);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.deleteRow.run(id);
@@ -455,13 +674,24 @@ export class Runner extends EventEmitter {
       throw err;
     }
     this.#clearLiveStream(id);
+    this.#removeRunContext(id);
     this.emit('update', id);
     return { deleted: id };
   }
 
   async reconcile() {
-    for (const entry of this.list().filter(item => ['running', 'queued', 'interrupted'].includes(item.state))) {
+    // Implement runs: every run with a journal or an unremoved workspace, whatever its state (§12). Works with the toggle off.
+    for (const entry of this.list().filter(item => item.mode === 'implement' &&
+      (['running', 'queued'].includes(item.state) || item.implement?.pending))) {
       const run = this.get(entry.id);
+      delete run.live;
+      try { await this.impl.reconcile(run); } catch { /* keep the run as found; the UI shows its state */ }
+    }
+    for (const entry of this.list().filter(item => item.mode !== 'implement' && ['running', 'queued', 'interrupted'].includes(item.state))) {
+      const run = this.get(entry.id);
+      for (const record of run.calls ?? []) {
+        if (record.outcome === 'running') { record.outcome = 'interrupted'; record.disposition = 'interrupted'; }
+      }
       if (run.mode === 'consensus') {
         const targets = collectConsensusProcesses(run.consensus).filter(
           item => item.state === 'running' || item.lock || item.process,
@@ -471,7 +701,7 @@ export class Runner extends EventEmitter {
           const pid = item.process?.pid;
           const live = Boolean(pid && groupSignal(pid, 0));
           const identity = live ? await processIdentity(pid) : null;
-          const owned = Boolean(identity && identity === item.process?.identity);
+          const owned = sameProcess(item.process?.identity, identity);
           item.lock = Boolean(item.process && (!pid || live));
           item.owned = owned;
           item.state = 'interrupted';
@@ -497,7 +727,7 @@ export class Runner extends EventEmitter {
         const pid = step.process?.pid;
         const live = pid && groupSignal(pid, 0);
         const identity = live ? await processIdentity(pid) : null;
-        const owned = Boolean(identity && identity === step.process?.identity);
+        const owned = sameProcess(step.process?.identity, identity);
         step.lock = !pid || Boolean(live);
         step.owned = owned;
         step.message = owned
@@ -550,7 +780,7 @@ export class Runner extends EventEmitter {
       const label = heading || source.name || source.text.trim().split('\n')[0];
       run = {
         id: randomUUID(),
-        title: ('Review: ' + label).slice(0, 100),
+        title: deriveRunTitle({ prompt, sourceText: source.text, sourceName: label }),
         prompt,
         context,
         mode,
@@ -565,7 +795,7 @@ export class Runner extends EventEmitter {
     } else {
       run = {
         id: randomUUID(),
-        title: prompt.split('\n')[0].slice(0, 100),
+        title: deriveRunTitle({ prompt }),
         prompt,
         context,
         createdAt: timestamps(),
@@ -575,7 +805,8 @@ export class Runner extends EventEmitter {
       };
     }
     if (output) run.output = output;
-    run.limits = { referenceContextKiB: limits.referenceContextKiB };
+    run.calls = [];
+    run.limits = { referenceContextKiB: limits.referenceContextKiB, planTargetKiB: limits.planTargetKiB };
     this.#attachWorkspace(run, { project, projects, overrides: validateRunOverrides(input.overrides, limits) });
     this.#recordLabels(run, steps.map(step => step.provider));
     this.save(run);
@@ -691,19 +922,16 @@ export class Runner extends EventEmitter {
       }
     }
 
-    const titleBase = source
-      ? (source.text.match(/^#{1,6}\s+(.+)$/m)?.[1].trim() || source.name || source.text.trim().split('\n')[0])
-      : prompt.split('\n')[0];
-
     const run = {
       id: randomUUID(),
-      title: (`Consensus: ${titleBase}`).slice(0, 100),
+      title: source ? deriveRunTitle({ prompt, sourceText: source.text, sourceName: source.name }) : deriveRunTitle({ prompt }),
       prompt,
       context,
       mode: 'consensus',
       callsUsed: 0,
+      calls: [],
       maxModelCalls: budgetInput,
-      limits: { referenceContextKiB: limits.referenceContextKiB },
+      limits: { referenceContextKiB: limits.referenceContextKiB, planTargetKiB: limits.planTargetKiB },
       ...(source
         ? {
             source: localSource
@@ -769,7 +997,7 @@ export class Runner extends EventEmitter {
         return false;
       })
     ) {
-      throw new Error('Finish or stop the active workflow first.');
+      throw Object.assign(new Error('Finish or stop the active workflow first.'), { status: 409 });
     }
   }
 
@@ -830,6 +1058,7 @@ export class Runner extends EventEmitter {
   }
 
   async advance(run) {
+    if (run.mode === 'implement') return this.impl.advance(run);
     if (run.mode === 'consensus') return this.#advanceConsensus(run);
     if (run.state !== 'queued') return;
     const step = run.steps[run.index];
@@ -878,7 +1107,7 @@ export class Runner extends EventEmitter {
         return;
       }
       const co = this.#callOpts(run, step, ws, streamKey);
-      const result = await this.adapter(step.provider, {
+      const result = await this.#invoke(run, step, { key: streamKey, stage: 'step', round: null }, {
         prompt: buildPrompt(run, run.index, {
           sourceText: ws.sourceText,
           localContext: ws.localContext,
@@ -908,6 +1137,7 @@ export class Runner extends EventEmitter {
       });
       this.#clearLiveStream(run.id, streamKey);
       if (result.state === 'completed') {
+        this.#applyDenials(step, result); // completed despite blocked tools (restrictions off): keep them as a notice
         this.finishStep(run, result.text, step.provider, result.telemetry);
       } else {
         run.state = step.state = result.state;
@@ -990,12 +1220,13 @@ export class Runner extends EventEmitter {
           const streamKey = 'clarify';
 
           const co = this.#callOpts(run, clarify, ws, streamKey);
+          const digestParts = await this.#digestParts(run, ws, co);
 
-          const result = await this.adapter(clarify.provider, {
+          const result = await this.#invoke(run, clarify, { key: streamKey, stage: 'clarify', round: 0 }, {
             prompt: buildClarifyPrompt({
               prompt: run.prompt,
               context: run.context,
-              localContext: ws.localContext,
+              localContext: [...digestParts, ...ws.localContext],
               transcript: clarify.transcript,
               turn: clarify.agentTurns + 1,
               maxTurns: clarify.maxTurns,
@@ -1027,6 +1258,7 @@ export class Runner extends EventEmitter {
           this.#clearLiveStream(run.id, streamKey);
 
           if (result.state === 'completed') {
+            this.#applyDenials(clarify, result); // completed despite blocked tools (restrictions off): keep them as a notice
             this.#applyClarifyTurn(run, result.text, clarify.provider, result.telemetry);
             return;
           }
@@ -1059,17 +1291,19 @@ export class Runner extends EventEmitter {
           const streamKey = 'draft';
 
           const co = this.#callOpts(run, draft, ws, streamKey);
+          const digestParts = await this.#digestParts(run, ws, co);
 
-          const result = await this.adapter(draft.provider, {
+          const result = await this.#invoke(run, draft, { key: streamKey, stage: 'draft', round: 0 }, {
             prompt: buildInitialPlanPrompt({
               prompt: run.prompt,
               context: run.context,
               brief: c.brief?.text,
-              localContext: ws.localContext,
+              localContext: [...digestParts, ...ws.localContext],
               liveReadOnly: co.live,
               unrestricted: co.unrestricted,
               workspaceRoot: ws.workspaceRoot,
               folders: this.#folders(ws, draft.provider, co.live),
+              planTargetBytes: this.#planTargetBytes(run),
             }),
             model: draft.model,
             effort: draft.effort,
@@ -1094,6 +1328,7 @@ export class Runner extends EventEmitter {
           this.#clearLiveStream(run.id, streamKey);
 
           if (result.state === 'completed') {
+            this.#applyDenials(draft, result); // completed despite blocked tools (restrictions off): keep them as a notice
             const art = artifact(result.text, draft.provider, this.artifactsDir, this.#artifactMax());
             draft.state = 'completed';
             draft.artifact = art;
@@ -1159,32 +1394,25 @@ export class Runner extends EventEmitter {
                 const streamKey = `round-${roundObj.round}-${rev.slotId}`;
                 try {
                   const co = this.#callOpts(run, rev, ws, streamKey);
-                  const result = await this.adapter(rev.provider, {
-                    prompt: buildConsensusReviewPrompt({
-                      taskPrompt: run.prompt,
-                      context: run.context,
-                      round: roundObj.round,
-                      maxRounds: c.maxRounds,
-                      reviewerLabel: rev.label,
-                      currentPlan,
-                      previousRounds: priorRounds,
-                      brief: c.brief?.text,
-                      localContext: ws.localContext,
-                      liveReadOnly: co.live,
-                      unrestricted: co.unrestricted,
-                      workspaceRoot: ws.workspaceRoot,
-                      folders: this.#folders(ws, rev.provider, co.live),
-                    }),
+                  const digestParts = await this.#digestParts(run, ws, co);
+                  const prevItem = priorRounds.at(-1)?.reviews.find(item => item.slotId === rev.slotId);
+                  const returning = isReturningReviewer(prevItem, rev);
+                  const delivery = this.#planDelivery(run, rev, co, ws, { roundObj, currentPlan, priorRounds, returning });
+                  const resume = this.#resumePlan(run, rev, { roundObj, priorRounds, prevItem, returning, currentPlan });
+                  const callOptions = (prompt, extra = {}) => ({
+                    prompt,
                     model: rev.model,
                     effort: rev.effort,
                     workspaceRoot: ws.workspaceRoot,
                     liveReadOnly: co.live,
                     unrestricted: co.unrestricted,
                     allowWorkspaceHooks: ws.allowWorkspaceHooks,
-                    extraWorkspaces: co.extraWorkspaces,
+                    extraWorkspaces: delivery.mode === 'package' && !extra.resumeSessionId ? [...co.extraWorkspaces, { root: delivery.root, allowWorkspaceHooks: false }] : co.extraWorkspaces,
                     timeoutMinutes: ws.timeoutMinutes,
                     allowTools: co.allow,
                     approval: co.approval,
+                    persistSession: run.overrides?.resumeReviewers === true,
+                    ...extra,
                     signal: controller.signal,
                     onStart: info => {
                       rev.process = info;
@@ -1195,9 +1423,51 @@ export class Runner extends EventEmitter {
                       this.#setLiveStream(run.id, streamKey, progress);
                     },
                   });
+                  let result;
+                  if (resume) {
+                    result = await this.#invoke(run, rev, { key: streamKey, stage: 'review', round: roundObj.round, slotId: rev.slotId, planMode: 'resume' },
+                      callOptions(buildResumedReviewPrompt({
+                        round: roundObj.round,
+                        maxRounds: c.maxRounds,
+                        reviewerLabel: rev.label,
+                        currentPlan,
+                        previousPlan: resume.prevPlan,
+                        previousRounds: priorRounds,
+                        slotId: rev.slotId,
+                        planDiff: resume.diff,
+                        liveReadOnly: co.live,
+                        workspaceRoot: ws.workspaceRoot,
+                        folders: this.#folders(ws, rev.provider, co.live),
+                      }), { resumeSessionId: resume.sessionId }));
+                    // A resume that fails (e.g. the session is gone) falls back once to a fresh, full-context review.
+                    if (result.state === 'failed' && !controller.signal.aborted) {
+                      rev.resumeFallback = result.message ?? 'Resume failed.';
+                      result = null;
+                    }
+                  }
+                  if (!result) result = await this.#invoke(run, rev, { key: streamKey, stage: 'review', round: roundObj.round, slotId: rev.slotId, planMode: delivery.mode }, callOptions(
+                    buildConsensusReviewPrompt({
+                      taskPrompt: run.prompt,
+                      context: run.context,
+                      round: roundObj.round,
+                      maxRounds: c.maxRounds,
+                      reviewerLabel: rev.label,
+                      currentPlan,
+                      previousRounds: priorRounds,
+                      brief: c.brief?.text,
+                      localContext: [...digestParts, ...ws.localContext],
+                      liveReadOnly: co.live,
+                      unrestricted: co.unrestricted,
+                      workspaceRoot: ws.workspaceRoot,
+                      folders: this.#folders(ws, rev.provider, co.live),
+                      planTargetBytes: this.#planTargetBytes(run),
+                      returning,
+                      planPackage: delivery.mode === 'package' ? { text: delivery.text } : null,
+                    })));
                   this.#clearLiveStream(run.id, streamKey);
 
                   if (result.state === 'completed') {
+                    this.#applyDenials(rev, result); // completed despite blocked tools (restrictions off): keep them as a notice
                     this.#applyCompletedConsensusReview(rev, result.text, rev.provider, result.telemetry);
                   } else {
                     rev.state = result.state;
@@ -1297,8 +1567,9 @@ export class Runner extends EventEmitter {
           const streamKey = `round-${roundObj.round}-revise`;
 
           const co = this.#callOpts(run, revStep, ws, streamKey);
+          const digestParts = await this.#digestParts(run, ws, co);
 
-          const result = await this.adapter(revStep.provider, {
+          const result = await this.#invoke(run, revStep, { key: streamKey, stage: 'revise', round: roundObj.round }, {
             prompt: buildConsensusRevisePrompt({
               taskPrompt: run.prompt,
               context: run.context,
@@ -1306,11 +1577,12 @@ export class Runner extends EventEmitter {
               currentPlan,
               reviews: roundObj.reviews,
               brief: c.brief?.text,
-              localContext: ws.localContext,
+              localContext: [...digestParts, ...ws.localContext],
               liveReadOnly: co.live,
               unrestricted: co.unrestricted,
               workspaceRoot: ws.workspaceRoot,
               folders: this.#folders(ws, revStep.provider, co.live),
+              planTargetBytes: this.#planTargetBytes(run),
             }),
             model: revStep.model,
             effort: revStep.effort,
@@ -1335,8 +1607,10 @@ export class Runner extends EventEmitter {
           this.#clearLiveStream(run.id, streamKey);
 
           if (result.state === 'completed') {
+            this.#applyDenials(revStep, result); // completed despite blocked tools (restrictions off): keep them as a notice
             const parsed = parseRevisionOutput(result.text);
             if (!isMarkdown(parsed.planText)) {
+              this.#markHeld(run, streamKey);
               revStep.state = 'held';
               revStep.candidate = parsed.planText || result.text;
               revStep.resolutionNotes = parsed.resolutionNotes;
@@ -1529,6 +1803,7 @@ export class Runner extends EventEmitter {
 
   import(id, text, options = {}) {
     const run = this.get(id);
+    if (run.mode === 'implement') return this.impl.import(id, text, options);
     if (!['waiting', 'held', 'failed'].includes(run.state)) throw new Error('This step cannot accept an artifact.');
     this.ensureIdle(id);
     if (!isMarkdown(text)) throw new Error('Supply substantive Markdown with a heading.');
@@ -1576,6 +1851,7 @@ export class Runner extends EventEmitter {
 
   approve(id, options = {}) {
     const run = this.get(id);
+    if (run.mode === 'implement') throw new Error('Approve is not available for implement runs: reviews must pass strict validation.');
     if (run.state !== 'held') throw new Error('This step has no output awaiting review.');
     this.ensureIdle(id);
 
@@ -1632,6 +1908,8 @@ export class Runner extends EventEmitter {
     if (['running', 'queued'].includes(run.state) || hasAnyLock(run)) {
       throw new Error('Stop the active run first.');
     }
+    this.#seedLedger(run); // before any provider/model swap below rewrites the items
+
     this.ensureIdle(id);
     const c = run.consensus;
     const wantsAllow = allowTools !== undefined && allowTools !== null;
@@ -1805,6 +2083,31 @@ export class Runner extends EventEmitter {
       this.active.controller.abort();
       return;
     }
+    if (run.mode === 'implement') {
+      const owned = run.state === 'interrupted' ? (await import('./implement-run.js')).implProcessItems(run.implement).filter(item => item.owned && item.process?.identity) : [];
+      if (owned.length) {
+        await Promise.all(owned.map(async item => {
+          const { pid, identity } = item.process;
+          if (sameProcess(identity, await processIdentity(pid)) && groupSignal(pid, 'SIGTERM')) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            if (sameProcess(identity, await processIdentity(pid))) groupSignal(pid, 'SIGKILL');
+          }
+          item.lock = false;
+          item.owned = false;
+          delete item.process;
+        }));
+        this.save(run);
+        return;
+      }
+      const locked = (await import('./implement-run.js')).implProcessItems(run.implement).filter(item => item.lock);
+      if (run.state === 'interrupted' && locked.length) {
+        // "Not mine, clear the lock" for uncertain locks.
+        for (const item of locked) { item.lock = false; delete item.process; }
+        this.save(run);
+        return;
+      }
+      return this.impl.stop(run);
+    }
 
     if (run.mode === 'consensus' && run.state === 'interrupted') {
       const ownedItems = collectConsensusProcesses(run.consensus).filter(item => item.owned && item.process?.identity);
@@ -1812,9 +2115,9 @@ export class Runner extends EventEmitter {
         await Promise.all(
           ownedItems.map(async item => {
             const { pid, identity } = item.process;
-            if ((await processIdentity(pid)) === identity && groupSignal(pid, 'SIGTERM')) {
+            if (sameProcess(identity, await processIdentity(pid)) && groupSignal(pid, 'SIGTERM')) {
               await new Promise(resolve => setTimeout(resolve, 1000));
-              if ((await processIdentity(pid)) === identity) groupSignal(pid, 'SIGKILL');
+              if (sameProcess(identity, await processIdentity(pid))) groupSignal(pid, 'SIGKILL');
             }
           }),
         );
@@ -1826,9 +2129,9 @@ export class Runner extends EventEmitter {
     const step = run.steps?.[run.index];
     if (run.state === 'interrupted' && step?.owned && step.process?.identity) {
       const { pid, identity } = step.process;
-      if ((await processIdentity(pid)) === identity && groupSignal(pid, 'SIGTERM')) {
+      if (sameProcess(identity, await processIdentity(pid)) && groupSignal(pid, 'SIGTERM')) {
         await new Promise(resolve => setTimeout(resolve, 1000));
-        if ((await processIdentity(pid)) === identity) groupSignal(pid, 'SIGKILL');
+        if (sameProcess(identity, await processIdentity(pid))) groupSignal(pid, 'SIGKILL');
       }
       await this.reconcile();
       return;
@@ -1847,6 +2150,7 @@ export class Runner extends EventEmitter {
 
   retry(id, index, provider, model, { allowTools } = {}) {
     const prior = this.get(id);
+    if (prior.mode === 'implement') throw new Error('Use resume on implement runs.');
     if (prior.mode === 'consensus') {
       throw new Error('Use consensus resume or +1 round controls on consensus runs.');
     }
@@ -1879,7 +2183,8 @@ export class Runner extends EventEmitter {
         ...(position === index && allowList ? { allowTools: allowList } : {}),
       };
     });
-    const run = { ...prior, id: randomUUID(), retryOf: id, createdAt: timestamps(), state: 'queued', index, steps };
+    const run = { ...prior, id: randomUUID(), retryOf: id, createdAt: timestamps(), state: 'queued', index, steps, calls: [] };
+    delete run.callsTruncated;
     delete run.live;
     this.#recordLabels(run, steps.map(step => step.provider));
     this.save(run);

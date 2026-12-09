@@ -1,7 +1,7 @@
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { runApiProvider } from './api-provider.js';
+import { buildRequest, runApiProvider } from './api-provider.js';
 import { providerNames as basicNames } from './consensus.js';
 import { runCustomAgent } from './custom-agent.js';
 import { discover, runProvider } from './providers.js';
@@ -117,6 +117,10 @@ export function createAgentRegistry({
     options.timeoutMinutes ? { ...config, timeoutMinutes: options.timeoutMinutes } : config;
 
   async function adapter(id, options = {}) {
+    // Implement-run refusals that depend only on the provider kind come first (plan §5.1): never reached a launch path.
+    const kind = parseProviderId(id)?.kind;
+    if (options.implementRun && kind === 'custom') return { state: 'failed', message: 'Custom agents take no part in implement runs.' };
+    if (options.implementWorkspace && kind && kind !== 'builtin') return { state: 'failed', message: 'Only a built-in CLI can implement.' };
     let resolved;
     try {
       check(id);
@@ -125,6 +129,21 @@ export function createAgentRegistry({
       return { state: 'failed', message: error.message };
     }
     const { parsed, config } = resolved;
+    // Implement-run calls (plan §5.1, §9.5): custom agents take no part; only built-in CLIs may write a workspace.
+    if (options.implementRun && parsed.kind === 'custom') {
+      return { state: 'failed', message: 'Custom agents take no part in implement runs.' };
+    }
+    if (options.implementWorkspace && parsed.kind !== 'builtin') {
+      return { state: 'failed', message: 'Only a built-in CLI can implement.' };
+    }
+    // A built-in CLI reads only through the enclosed profile in an implement run (or writes its own workspace).
+    if (options.implementRun && parsed.kind === 'builtin' && !options.implementWorkspace && !['diff-review', 'folder-review'].includes(options.profile)) {
+      return { state: 'failed', message: 'Implement-run calls to a built-in CLI must use the enclosed review profile.' };
+    }
+    // The write profile is only for the workspace implementer, never for a reviewer or translator.
+    if (options.profile === 'write' && !options.implementWorkspace) {
+      return { state: 'failed', message: 'The write profile is only used by the workspace implementer.' };
+    }
     if (parsed.kind === 'builtin') {
       let extraEnv;
       if (config.authMode === 'apiKey') {
@@ -136,7 +155,8 @@ export function createAgentRegistry({
         ...options,
         model: options.model || config.defaultModel || undefined,
         effort: options.effort || config.defaultEffort || undefined,
-        liveReadOnly: Boolean(options.liveReadOnly) && config.allowLiveRepo,
+        // The implement workspace is an app-owned copy, not the user's repo, so allowLiveRepo does not apply to it.
+        liveReadOnly: Boolean(options.liveReadOnly) && (config.allowLiveRepo || options.implementWorkspace === true),
         cliPath: config.cliPath || undefined,
         timeoutMinutes: options.timeoutMinutes ?? config.timeoutMinutes,
         extraEnv,
@@ -156,6 +176,28 @@ export function createAgentRegistry({
       return apiRunner(withTimeout(config, options), { ...options, apiKey, fetchImpl });
     }
     return { state: 'failed', message: 'Unknown provider.' };
+  }
+
+  /**
+   * Disclosure fingerprint (§9.5) from the same resolved settings entry the adapter launches with: the full request
+   * URL for API providers; provider, auth mode, endpoint and executable for built-in CLIs.
+   */
+  function recipient(id) {
+    const parsed = parseProviderId(id);
+    if (!parsed) return { kind: 'unknown', provider: String(id) };
+    if (parsed.kind === 'manual') return { kind: 'manual', provider: 'manual' };
+    let config;
+    try { ({ config } = entry(id)); } catch { return { kind: parsed.kind, provider: id, missing: true }; }
+    if (parsed.kind === 'api') {
+      return { kind: 'api', provider: id, endpoint: buildRequest(config, { prompt: '', model: config.defaultModel || 'model' }).url };
+    }
+    if (parsed.kind === 'custom') return { kind: 'custom', provider: id, executable: config.executable };
+    const executable = config.cliPath || process.env['COMMAND_CENTER_' + parsed.key.toUpperCase() + '_PATH'] || `${parsed.key} (from PATH)`;
+    if (config.authMode === 'apiKey') {
+      return { kind: 'builtin', provider: id, authMode: 'apiKey', endpoint: config.baseUrl ? config.baseUrl.replace(/\/+$/, '') : 'vendor default', executable };
+    }
+    return { kind: 'builtin', provider: id, authMode: 'login', executable,
+      endpoint: "vendor as configured in this CLI's own login and settings; MBA cannot verify a custom endpoint there" };
   }
 
   async function exists(path) {
@@ -256,5 +298,5 @@ export function createAgentRegistry({
     limits: () => cfg().limits,
   };
 
-  return { check, name, liveAllowed, perToken, adapter, list, hooks, entry };
+  return { check, name, liveAllowed, perToken, adapter, list, hooks, entry, recipient };
 }

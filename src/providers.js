@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
+import { closeSync, openSync, writeSync } from 'node:fs';
 import { access, lstat, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -9,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { accessInstruction, fullAccessNote } from './consensus.js';
 import { inspectCustomizations } from './local-files.js';
+import { TELEMETRY_VERSION, count } from './usage.js';
 
 const exec = promisify(execFile);
 export const providers = ['claude', 'codex', 'agy', 'manual'];
@@ -184,7 +186,7 @@ async function fallbackDirs() {
 // PATH from the user's login shell, read once. Covers servers started outside a terminal,
 // where the inherited PATH is minimal. Only well-known POSIX shells are used.
 let loginShellPath;
-function loginShellDirs() {
+export function loginShellDirs() {
   if (process.platform === 'win32') return Promise.resolve([]);
   loginShellPath ??= (async () => {
     const shell = process.env.SHELL;
@@ -446,7 +448,66 @@ export const readOnlyCommands = [
   'sort', 'uniq', 'cut', 'which', 'node --version', 'npm --version', 'npm ls',
 ];
 
-export function invocation(provider, prompt, finalPath, { model, effort, defaultModel, defaultEffort, liveReadOnly = false, timeoutMinutes = 15, addDirs = [], allowTools = [], askTools = [], mcpConfigPath, unrestricted = false } = {}) {
+const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+
+// Enclosed review profile (plan §5.3): Codex's shell and every other host-reaching tool are disabled by feature flag;
+// the app jail around the CLI is the second layer (commands fail closed). agy denies its remaining file tools.
+export const codexEnclosedArgs = ['--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'shell_snapshot', '--disable', 'code_mode_host',
+  '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use', '--disable', 'in_app_browser', '--disable', 'apps',
+  '--disable', 'image_generation', '--disable', 'view_image', '-c', 'web_search="disabled"'];
+const agyEnclosedDeny = ['list_dir(*)', 'grep_search(*)', 'find_by_name(*)', 'view_file(*)', 'view_file_outline(*)', 'codebase_search(*)', 'search_web(*)'];
+
+// Implement-run profiles (plan §5.3). `write`: the confined implementer (cwd = the workspace copy; never the
+// approval MCP, --dangerously-skip-permissions, danger-full-access, --add-dir or network). `folder-review`: a
+// reviewer that may read only the immutable export (cwd stays in scratch). Both ignore toolRestrictions.
+export const implementProfiles = ['diff-review', 'folder-review', 'write'];
+export const claudeWriteTools = ['Read', 'Glob', 'Grep', 'Edit', 'Write'];
+export const claudeFolderTools = ['Read', 'Glob', 'Grep'];
+export const codexWriteConfig = ['-c', 'sandbox_workspace_write.network_access=false', '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
+  '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'shell_environment_policy.inherit="core"', '-c', 'web_search="disabled"',
+  '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use', '--disable', 'in_app_browser', '--disable', 'apps',
+  '--disable', 'image_generation'];
+export const codexFolderArgs = ['-c', 'web_search="disabled"', '--disable', 'browser_use', '--disable', 'browser_use_external', '--disable', 'computer_use',
+  '--disable', 'in_app_browser', '--disable', 'apps', '--disable', 'image_generation', '--disable', 'view_image', '--disable', 'code_mode_host'];
+const agyBase = { modelProvider: '', toolPermission: 'request-review', artifactReviewPolicy: 'always-proceed', allowNonWorkspaceAccess: false, enableTerminalSandbox: true, disableSlashCommands: true };
+export const agyWriteSettings = { ...agyBase, agentMode: 'accept-edits', permissions: { deny: ['command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)', 'search_web(*)'] } };
+export const agyFolderSettings = { ...agyBase, agentMode: '', permissions: { deny: ['write_file(*)', 'command(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)', 'mcp(*)', 'search_web(*)'] } };
+
+function profileArgs(provider, profile, finalPath, { timeoutMinutes, reviewExport }) {
+  const stream = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--restricted', '--strict-mcp-config'];
+  if (profile === 'write') {
+    return {
+      claude: [...stream, '--tools', claudeWriteTools.join(','), '--allowedTools', claudeWriteTools.join(','), '--permission-prompts', 'none', '--disable-slash-commands', '--no-session-persistence'],
+      codex: ['exec', '--json', '--sandbox', 'workspace-write', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--color', 'never', ...codexWriteConfig, '--output-last-message', finalPath],
+      agy: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--sandbox', '--print-timeout', `${timeoutMinutes}m`, '--settings', JSON.stringify(agyWriteSettings)],
+    }[provider];
+  }
+  if (typeof reviewExport !== 'string' || !reviewExport.startsWith('/')) throw new Error('The folder-review profile needs the absolute path of the review export.');
+  return {
+    claude: [...stream, '--tools', claudeFolderTools.join(','), '--allowedTools', claudeFolderTools.join(','), '--add-dir', reviewExport, '--permission-prompts', 'none', '--disable-slash-commands', '--no-session-persistence'],
+    // Codex reads only through its shell; the app jail around it is what confines those reads (canary decides).
+    codex: ['exec', '--json', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '--color', 'never', ...codexFolderArgs, '--output-last-message', finalPath],
+    agy: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands', '--sandbox', '--print-timeout', `${timeoutMinutes}m`, '--add-dir', reviewExport, '--settings', JSON.stringify(agyFolderSettings)],
+  }[provider];
+}
+
+export function invocation(provider, prompt, finalPath, { model, effort, defaultModel, defaultEffort, liveReadOnly = false, timeoutMinutes = 15, addDirs = [], allowTools = [], askTools = [], mcpConfigPath, unrestricted = false, persistSession = false, resumeSessionId, profile, reviewExport } = {}) {
+  if (profile === 'write' || profile === 'folder-review') {
+    if (resumeSessionId !== undefined) throw new Error('Implement-run profiles never resume a session.');
+    const args = profileArgs(provider, profile, finalPath, { timeoutMinutes, reviewExport });
+    if (!args) throw new Error(`Unsupported CLI provider: ${provider}`);
+    return finishInvocation(provider, prompt, args, { model, effort, defaultModel, defaultEffort });
+  }
+  if (profile === 'diff-review') {
+    // Enclosed reviewer / translator profile (implement runs): scratch cwd, no tools, never unrestricted, no sessions.
+    liveReadOnly = false; unrestricted = false; allowTools = []; askTools = []; mcpConfigPath = undefined; addDirs = [];
+    persistSession = false; resumeSessionId = undefined;
+  }
+  if (resumeSessionId !== undefined && (typeof resumeSessionId !== 'string' || !sessionIdPattern.test(resumeSessionId))) {
+    throw new Error('Invalid session id to resume.');
+  }
+  // Reviewer session reuse (gated per run): keep the session on disk so a later round can resume it.
+  const keepSession = persistSession || Boolean(resumeSessionId);
   const allow = (toolCatalog[provider] ? allowTools : []).filter(name => Object.hasOwn(toolCatalog[provider], name));
   if (liveReadOnly && allow.some(name => isWriteTool(provider, name))) {
     throw new Error('Write and command tools may only be allowed in scratch mode, never with live repository access.');
@@ -468,7 +529,8 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
     'read_url',
     'execute_url',
     'download_url',
-  ].filter(name => !agyAllowed.has(name)).map(name => `${name}(*)`).concat('mcp(*)'); // mcp is never allowable
+  ].filter(name => !agyAllowed.has(name)).map(name => `${name}(*)`).concat('mcp(*)') // mcp is never allowable
+    .concat(profile === 'diff-review' ? agyEnclosedDeny : []);
   // Extra live folders: claude/agy get --add-dir. codex is deliberately excluded (--add-dir makes dirs writable);
   // its read-only sandbox can already read them and the prompt lists their absolute paths.
   const extraDirArgs = addDirs.flatMap(dir => ['--add-dir', dir]);
@@ -483,7 +545,8 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
       '--strict-mcp-config',
       ...extraDirArgs,
       '--disable-slash-commands',
-      '--no-session-persistence',
+      ...(keepSession ? [] : ['--no-session-persistence']),
+      ...(resumeSessionId ? ['--resume', resumeSessionId] : []),
     ]
     : [
       '-p',
@@ -498,7 +561,8 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
       ...(ask.length ? ['--mcp-config', mcpConfigPath, '--permission-prompt-tool', 'mcp__approval__approve'] : []),
       '--permission-prompts', ask.length ? 'host' : 'none',
       '--disable-slash-commands',
-      '--no-session-persistence',
+      ...(keepSession ? [] : ['--no-session-persistence']),
+      ...(resumeSessionId ? ['--resume', resumeSessionId] : []),
     ];
   const agySettings = unrestricted
     ? {
@@ -527,15 +591,24 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
     };
   const args = {
     claude: claudeArgs,
-    codex: [
+    // `codex exec resume` has no --sandbox/--add-dir/--color: the sandbox is set through config instead.
+    codex: resumeSessionId ? [
+      'exec', 'resume', resumeSessionId,
+      '--json',
+      '-c', `sandbox_mode="${unrestricted ? 'danger-full-access' : 'read-only'}"`,
+      '--skip-git-repo-check',
+      '--ignore-user-config',
+      '--output-last-message', finalPath,
+    ] : [
       'exec',
       '--json',
       '--sandbox', unrestricted ? 'danger-full-access' : 'read-only',
       ...(unrestricted ? extraDirArgs : []),
-      '--ephemeral',
+      ...(keepSession ? [] : ['--ephemeral']),
       '--skip-git-repo-check',
       '--ignore-user-config',
       '--color', 'never',
+      ...(profile === 'diff-review' ? codexEnclosedArgs : []),
       '--output-last-message', finalPath,
     ],
     agy: [
@@ -546,10 +619,15 @@ export function invocation(provider, prompt, finalPath, { model, effort, default
       '--print-timeout', `${timeoutMinutes}m`,
       ...(liveReadOnly || unrestricted ? extraDirArgs : []),
       '--settings', JSON.stringify(agySettings),
+      ...(resumeSessionId ? ['--conversation', resumeSessionId] : []),
     ],
   }[provider];
   if (!args) throw new Error(`Unsupported CLI provider: ${provider}`);
 
+  return finishInvocation(provider, prompt, args, { model, effort, defaultModel, defaultEffort });
+}
+
+function finishInvocation(provider, prompt, args, { model, effort, defaultModel, defaultEffort }) {
   // Because codex uses --ignore-user-config for hook/MCP safety, preserve user's config.toml default model/effort unless overridden
   const effectiveModel = model || (provider === 'codex' ? defaultModel : undefined);
   const effectiveEffort = effort || (provider === 'codex' && !model ? defaultEffort : undefined);
@@ -598,7 +676,24 @@ export function createStreamState() {
     sawClaudeStreamDelta: false,
     codexMessages: new Map(),
     codexMessageOrder: [],
+    toolIds: new Set(),
+    toolEvents: [],
+    peakContext: undefined,
   };
+}
+
+/** Full (unclipped) path-like target of a tool call, for coverage (§9.4: observed reads in a review export). */
+function toolPath(params) {
+  if (!params || typeof params !== 'object') return '';
+  const v = params.file_path ?? params.path ?? params.Path ?? params.AbsolutePath ?? params.absolute_path ?? params.DirectoryPath ?? params.pattern ?? params.command ?? params.CommandLine ?? '';
+  return typeof v === 'string' ? v.slice(0, 4096) : '';
+}
+
+/** Records one tool call (name and full target) for coverage and the implementer's pass record. Capped. */
+export function noteToolEvent(state, tool, params, id) {
+  if (!state.toolEvents) state.toolEvents = [];
+  if (state.toolEvents.length >= 500) return;
+  state.toolEvents.push({ tool: String(tool ?? 'tool').slice(0, 80), target: toolPath(params), ...(id ? { id } : {}) });
 }
 
 const clip = (value, max = 200) => {
@@ -635,6 +730,20 @@ function capLiveText(text) {
   return '…[earlier preview truncated]…\n' + text.slice(-livePreviewLimit);
 }
 
+const codexToolTypes = new Set(['command_execution', 'file_change', 'mcp_tool_call', 'web_search']);
+
+// Largest single request's input, summing every input component that was reported.
+function notePeak(state, usage, fields) {
+  if (!usage || typeof usage !== 'object') return;
+  let sum = 0;
+  let any = false;
+  for (const field of fields) {
+    const value = count(usage[field]);
+    if (value !== undefined) { sum += value; any = true; }
+  }
+  if (any && sum > (state.peakContext ?? -1)) state.peakContext = sum;
+}
+
 export function parseStreamEvent(provider, event, state) {
   if (!event || typeof event !== 'object') return state;
   state.stepEvents += 1;
@@ -662,14 +771,18 @@ export function parseStreamEvent(provider, event, state) {
     } else if (type === 'step_update' && event.step_update) {
       const step = event.step_update;
       state.sessionId = step.conversation_id ?? state.sessionId;
+      notePeak(state, step.usage, ['input_tokens', 'cache_read_tokens']);
       if (step.step_type === 'agent_response') {
         state.activity = step.state === 'ACTIVE' ? 'Writing response...' : 'Response step complete';
         if (typeof step.text_delta === 'string' && step.text_delta) {
           state.liveText = capLiveText(state.liveText + step.text_delta);
         }
       } else if (step.step_type === 'tool') {
+        const stepId = step.step_id ?? step.id;
+        if (typeof stepId === 'string' || typeof stepId === 'number') state.toolIds.add(`agy:${stepId}`);
         const name = step.tool_name ?? step.tool_info?.name ?? 'tool';
         const target = summarizeToolTarget(step.tool_info?.parameters);
+        if (!state.toolEvents?.some(e => e.id === `agy:${stepId}`)) noteToolEvent(state, name, step.tool_info?.parameters, `agy:${stepId}`);
         state.activity = target ? `${name} · ${target}` : `Running ${name}`;
         if (step.tool_info?.error && /denied|permission/i.test(JSON.stringify(step.tool_info.error))) {
           addDenial('agy', state, { tool: name, target, reason: step.tool_info.error });
@@ -706,8 +819,11 @@ export function parseStreamEvent(provider, event, state) {
       }
     } else if (type === 'assistant' && Array.isArray(event.message?.content)) {
       state.model = event.message.model ?? state.model;
+      if (!event.parent_tool_use_id) notePeak(state, event.message.usage, ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']);
       for (const block of event.message.content) {
         if (block.type === 'tool_use') {
+          state.toolIds.add(typeof block.id === 'string' ? block.id : `anon-${state.toolIds.size}`);
+          noteToolEvent(state, block.name, block.input);
           const target = summarizeToolTarget(block.input);
           state.activity = target ? `${block.name} · ${target}` : `Tool · ${block.name}`;
         } else if (block.type === 'thinking') {
@@ -739,6 +855,10 @@ export function parseStreamEvent(provider, event, state) {
       state.activity = 'Analyzing request...';
     } else if ((type === 'item.started' || type === 'item.updated' || type === 'item.completed') && event.item) {
       const item = event.item;
+      if (type === 'item.completed' && codexToolTypes.has(item.type)) {
+        state.toolIds.add(item.id ?? `anon-${state.toolIds.size}`);
+        noteToolEvent(state, item.type, item.type === 'command_execution' ? { command: item.command } : item.type === 'file_change' ? { path: item.changes?.[0]?.path } : {});
+      }
       if (item.type === 'reasoning') {
         state.activity = 'Reasoning...';
       } else if (item.type === 'command_execution') {
@@ -763,74 +883,104 @@ export function parseStreamEvent(provider, event, state) {
   return state;
 }
 
+const defined = obj => Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
+const sumKnown = (a, b) => (a !== undefined && b !== undefined ? a + b : undefined);
+
 export function extractTelemetry(provider, state, requestedModel, startedAtMs, requestedEffort) {
   const terminal = state.terminal;
   const elapsedMs = Math.max(0, Date.now() - startedAtMs);
   let durationMs = elapsedMs;
   let usage;
+  let cacheWriteTokens;
 
   if (provider === 'agy') {
     const res = terminal?.result;
     if (typeof res?.duration_seconds === 'number') durationMs = Math.round(res.duration_seconds * 1000);
     const u = res?.usage;
     if (u && typeof u === 'object') {
-      const inputTokens = u.input_tokens ?? 0;
-      const outputTokens = u.output_tokens ?? 0;
-      usage = {
-        inputTokens,
-        outputTokens,
-        thinkingTokens: u.thinking_tokens || undefined,
-        cacheReadTokens: u.cache_read_tokens || undefined,
-        totalTokens: u.total_tokens ?? (inputTokens + outputTokens),
-      };
+      const cacheRead = count(u.cache_read_tokens);
+      const input = count(u.input_tokens);
+      const output = count(u.output_tokens);
+      usage = defined({
+        // agy reports input without cache reads; telemetry v2 stores the total including them.
+        inputTokens: input === undefined ? undefined : input + (cacheRead ?? 0),
+        outputTokens: output,
+        thinkingTokens: count(u.thinking_tokens),
+        cacheReadTokens: cacheRead,
+        totalTokens: count(u.total_tokens) ?? sumKnown(input, output),
+      });
     }
   } else if (provider === 'claude') {
     if (typeof terminal?.duration_ms === 'number') durationMs = terminal.duration_ms;
     const u = terminal?.usage;
     if (u && typeof u === 'object') {
-      const cacheRead = u.cache_read_input_tokens ?? 0;
-      const cacheCreate = u.cache_creation_input_tokens ?? 0;
-      const inputTokens = (u.input_tokens ?? 0) + cacheRead + cacheCreate;
-      const outputTokens = u.output_tokens ?? 0;
-      usage = {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens: cacheRead || undefined,
-        totalTokens: inputTokens + outputTokens,
-        estimatedCostUsd: typeof terminal?.total_cost_usd === 'number' ? terminal.total_cost_usd : undefined,
-      };
+      const base = count(u.input_tokens);
+      const cacheRead = count(u.cache_read_input_tokens);
+      cacheWriteTokens = count(u.cache_creation_input_tokens);
+      const input = base === undefined ? undefined : base + (cacheRead ?? 0) + (cacheWriteTokens ?? 0);
+      const output = count(u.output_tokens);
+      usage = defined({
+        inputTokens: input,
+        outputTokens: output,
+        cacheReadTokens: cacheRead,
+        totalTokens: sumKnown(input, output),
+        estimatedCostUsd: count(terminal?.total_cost_usd),
+      });
     }
   } else if (provider === 'codex') {
     const u = terminal?.usage;
     if (u && typeof u === 'object') {
-      const inputTokens = u.input_tokens ?? 0;
-      const outputTokens = u.output_tokens ?? 0;
-      usage = {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens: u.cached_input_tokens || undefined,
-        totalTokens: inputTokens + outputTokens,
-      };
+      const input = count(u.input_tokens);
+      const output = count(u.output_tokens);
+      usage = defined({
+        inputTokens: input,
+        outputTokens: output,
+        cacheReadTokens: count(u.cached_input_tokens),
+        totalTokens: sumKnown(input, output),
+      });
     }
   }
 
+  const tools = state.toolIds?.size ?? 0;
   return {
+    v: TELEMETRY_VERSION,
     sessionId: state.sessionId,
     model: state.model || requestedModel || undefined,
     effort: requestedEffort || undefined,
     durationMs,
     usage,
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    // agy stays unknown until a trace confirms its step id field.
+    toolCalls: provider === 'agy' && tools === 0 ? null : tools,
+    peakContextTokens: state.peakContext ?? null,
   };
 }
 
+// Identity is the process group and start time only (plan §5.6): a wrapper that exec's its target (sandbox-exec,
+// the gate's launch stub) changes `comm`, which would otherwise make a live owned process look foreign.
 function psField(pid) {
-  return exec('/bin/ps', ['-p', String(pid), '-o', 'pgid=,lstart=,comm='], noShell);
+  return exec('/bin/ps', ['-p', String(pid), '-o', 'pgid=,lstart='], noShell);
+}
+
+// "<pgid> <Day Mon DD HH:MM:SS YYYY>" from a stored identity; identities stored by older versions carry a
+// trailing command name, which is ignored.
+function identityKey(identity) {
+  if (typeof identity !== 'string') return null;
+  const parts = identity.trim().split(/\s+/);
+  if (parts.length < 6 || !/^\d+$/.test(parts[0])) return null;
+  return parts.slice(0, 6).join(' ');
+}
+
+/** True when two identities name the same process (same group and start time). */
+export function sameProcess(stored, current) {
+  const a = identityKey(stored);
+  return Boolean(a) && a === identityKey(current);
 }
 
 export async function processIdentity(pid) {
   if (!Number.isSafeInteger(pid) || pid < 2 || process.platform !== 'darwin') return null;
   try {
-    return (await psField(pid)).stdout.trim() || null;
+    return (await psField(pid)).stdout.trim().replace(/\s+/g, ' ') || null;
   } catch {
     return null;
   }
@@ -853,6 +1003,45 @@ export function isMarkdown(text) {
     /^#{1,6}\s+\S/m.test(text) && text.trim().length >= 40;
 }
 
+const traceMaxBytes = 32 * 1024 * 1024;
+let traceCounter = 0;
+
+/**
+ * Opt-in raw stdout capture (COMMAND_CENTER_TRACE_DIR=<existing folder>). The file is created exclusively with mode 0600,
+ * capped at 32 MiB, I/O errors are swallowed. Returns null when disabled or unusable.
+ */
+export function createTraceSink(provider, dir = process.env.COMMAND_CENTER_TRACE_DIR, { maxBytes = traceMaxBytes } = {}) {
+  if (!dir || typeof dir !== 'string' || !isAbsolute(dir)) return null;
+  let fd;
+  let written = 0;
+  try {
+    const safe = String(provider).replace(/[^a-z0-9_-]/gi, '_').slice(0, 32);
+    fd = openSync(join(dir, `${Date.now()}-${safe}-${process.pid}-${++traceCounter}.ndjson`), 'wx', 0o600);
+  } catch {
+    return null;
+  }
+  return {
+    write(chunk) {
+      if (fd === undefined) return;
+      try {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        const room = maxBytes - written;
+        if (room <= 0) return;
+        const slice = buffer.length > room ? buffer.subarray(0, room) : buffer;
+        writeSync(fd, slice);
+        written += slice.length;
+      } catch {
+        this.close();
+      }
+    },
+    close() {
+      if (fd === undefined) return;
+      try { closeSync(fd); } catch {}
+      fd = undefined;
+    },
+  };
+}
+
 export async function runProvider(provider, {
   prompt,
   model,
@@ -868,18 +1057,51 @@ export async function runProvider(provider, {
   allowTools = [],
   approval,
   unrestricted = false,
+  persistSession = false,
+  resumeSessionId,
   signal,
   onStart,
   onProgress,
+  profile,
+  jail,
+  reviewExport,
+  allowEmptyOutput = false,
+  holdOnDenial = true,
 }) {
+  if (profile === 'write' || profile === 'folder-review') {
+    // Implement-run profiles: toolRestrictions has no effect, no approval MCP, no sessions, no extra folders.
+    unrestricted = false;
+    allowTools = [];
+    approval = undefined;
+    persistSession = false;
+    resumeSessionId = undefined;
+    extraWorkspaces = [];
+    liveReadOnly = false;
+    if (profile === 'write' && (typeof workspaceRoot !== 'string' || !workspaceRoot.startsWith('/'))) {
+      return { state: 'failed', message: 'The write profile needs the workspace folder.' };
+    }
+  }
+  if (profile === 'diff-review') {
+    liveReadOnly = false;
+    unrestricted = false;
+    allowTools = [];
+    approval = undefined;
+    persistSession = false;
+    resumeSessionId = undefined;
+  }
   const scratchDir = await mkdtemp(join(tmpdir(), 'command-center-'));
   const startedAtMs = Date.now();
+  const streamState = createStreamState();
+  let effectiveModel = model;
+  let effectiveEffort = effort;
+  const partial = () => extractTelemetry(provider, streamState, effectiveModel, startedAtMs, effectiveEffort);
+  const trace = createTraceSink(provider);
   try {
     const ready = await discover(provider, scratchDir, { cliPath });
-    if (signal.aborted) return { state: 'cancelled' };
-    if (ready.status !== 'ready') return { state: 'failed', message: ready.message ?? ready.status };
+    if (signal.aborted) return { state: 'cancelled', telemetry: partial() };
+    if (ready.status !== 'ready') return { state: 'failed', telemetry: partial(), message: ready.message ?? ready.status };
 
-    let runCwd = scratchDir;
+    let runCwd = profile === 'write' ? workspaceRoot : scratchDir;
     // Write/exec tools (allowed or askable) are only ever granted in scratch mode.
     const writeTools = !unrestricted && [...allowTools, ...(approval?.askTools ?? [])].some(name => isWriteTool(provider, name));
     if (liveReadOnly && workspaceRoot && !writeTools) {
@@ -921,24 +1143,36 @@ export async function runProvider(provider, {
         },
       }), { mode: 0o600 });
     }
-    const { args, input, effectiveModel, effectiveEffort } = invocation(provider, prompt, finalPath, {
+    const invoked = invocation(provider, prompt, finalPath, {
       model,
       effort,
       defaultModel: ready.defaultModel,
       defaultEffort: ready.defaultEffort,
-      liveReadOnly: runCwd !== scratchDir,
+      liveReadOnly: runCwd !== scratchDir && profile !== 'write',
       timeoutMinutes,
-      addDirs: runCwd !== scratchDir ? extraWorkspaces.map(item => item.root) : [],
+      addDirs: runCwd !== scratchDir && profile !== 'write' ? extraWorkspaces.map(item => item.root) : [],
       allowTools,
       askTools: approval?.askTools ?? [],
       mcpConfigPath,
       unrestricted,
+      persistSession,
+      resumeSessionId,
+      profile,
+      reviewExport,
     });
+    const { args, input } = invoked;
+    effectiveModel = invoked.effectiveModel;
+    effectiveEffort = invoked.effectiveEffort;
     // extraEnv is only set in apiKey auth mode and goes to this one child; login mode keeps the allowlist exactly.
-    const childEnv = extraEnv ? { ...env, ...extraEnv } : env;
-    const child = spawn(ready.binary, args, { cwd: runCwd, env: childEnv, shell: false, detached: true });
+    let childEnv = extraEnv ? { ...env, ...extraEnv } : env;
+    // jail(scratchDir) → SBPL profile text: the CLI runs under sandbox-exec (enclosed reviewer jail, plan §5.2).
+    const jailText = typeof jail === 'function' ? await jail({ scratchDir, binary: ready.binary }) : null;
+    // Write and folder-review jails grant only this call's scratch dir as temp space (plan §5.2 per-call TMPDIR).
+    if (jailText && (profile === 'write' || profile === 'folder-review')) childEnv = { ...childEnv, TMPDIR: scratchDir + '/' };
+    const child = jailText
+      ? spawn('/usr/bin/sandbox-exec', ['-p', jailText, ready.binary, ...args], { cwd: runCwd, env: childEnv, shell: false, detached: true })
+      : spawn(ready.binary, args, { cwd: runCwd, env: childEnv, shell: false, detached: true });
     const decoder = new StringDecoder('utf8');
-    const streamState = createStreamState();
     let pending = '';
     let failure;
     let lastEmitAt = 0;
@@ -980,6 +1214,7 @@ export async function runProvider(provider, {
     });
 
     child.stdout.on('data', chunk => {
+      trace?.write(chunk);
       if (failure) return;
       pending += decoder.write(chunk);
       try {
@@ -1033,19 +1268,19 @@ export async function runProvider(provider, {
     for (let i = 0; i < 20 && groupSignal(child.pid, 0); i++) await new Promise(resolve => setTimeout(resolve, 50));
     if (groupSignal(child.pid, 0)) {
       try { groupSignal(child.pid, 'SIGKILL'); } catch {}
-      return { state: 'interrupted', message: 'A child process survived provider exit. Verify cleanup before retrying.' };
+      return { state: 'interrupted', telemetry: partial(), message: 'A child process survived provider exit. Verify cleanup before retrying.' };
     }
-    if (signal.aborted) return { state: 'cancelled' };
-    if (failure) return { state: 'failed', message: failure };
+    if (signal.aborted) return { state: 'cancelled', telemetry: partial() };
+    if (failure) return { state: 'failed', telemetry: partial(), message: failure };
     try {
       accept(pending + decoder.end());
       emitProgress(true);
     } catch {
-      return { state: 'failed', message: 'Invalid final event.' };
+      return { state: 'failed', telemetry: partial(), message: 'Invalid final event.' };
     }
 
     const terminal = streamState.terminal;
-    const telemetry = extractTelemetry(provider, streamState, effectiveModel, startedAtMs, effectiveEffort);
+    const telemetry = partial();
     const success = provider === 'codex'
       ? terminal?.type === 'turn.completed'
       : provider === 'agy'
@@ -1077,23 +1312,41 @@ export async function runProvider(provider, {
       text = provider === 'agy' ? terminal.result.response : terminal.result;
     }
 
+    // Implementer passes (write profile): changed files with empty notes are a valid pass (plan §5.3).
+    if (allowEmptyOutput && (typeof text !== 'string' || !text.trim())) {
+      return { state: 'completed', text: '', telemetry, toolEvents: streamState.toolEvents, ...(streamState.deniedActions.length ? { denials: streamState.deniedActions } : {}) };
+    }
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > maxFrame) {
       return { state: 'failed', telemetry, message: `Final artifact was empty or exceeded its ${Math.round(maxFrame / 1024)} KiB limit (Settings → Limits).` };
     }
     const shapeOk = requireMarkdownHeading ? isMarkdown(text) : text.trim().length > 0;
+    // With Tool restrictions off the owner does not want runs to stop for tools the CLI itself refused
+    // (e.g. Claude Code's own dangerous-rm check): continue and keep the blocked calls as a notice.
+    if (shapeOk && streamState.denied && (unrestricted || !holdOnDenial)) {
+      return {
+        state: 'completed',
+        text: text.trim(),
+        telemetry,
+        ...(streamState.deniedActions.length ? { denials: streamState.deniedActions } : {}),
+        toolEvents: streamState.toolEvents,
+        message: denialMessage(streamState.deniedActions),
+      };
+    }
     if (!shapeOk || streamState.denied) {
       return {
         state: 'held',
         text: text.trim(),
         telemetry,
+        toolEvents: streamState.toolEvents,
         ...(streamState.denied && streamState.deniedActions.length ? { denials: streamState.deniedActions } : {}),
         message: streamState.denied
           ? denialMessage(streamState.deniedActions)
           : 'Output did not match expected Markdown heading structure. Inspect before continuing.',
       };
     }
-    return { state: 'completed', text: text.trim(), telemetry };
+    return { state: 'completed', text: text.trim(), telemetry, toolEvents: streamState.toolEvents };
   } finally {
+    trace?.close();
     await rm(scratchDir, { recursive: true, force: true });
   }
 }

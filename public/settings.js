@@ -1,5 +1,5 @@
 // Settings view + the confirmation dialog for unverified providers. DOM only; all validation is server-side.
-import { getLanguage, t, tk } from './i18n.js';
+import { en, getLanguage, my, t, tk } from './i18n.js';
 import { classLabel, toolClasses, toolOptions } from './run-settings.js';
 
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -45,11 +45,27 @@ export const commandText = command => command.map(quoteArg).join(' ');
 
 const builtinNames = [['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'Antigravity']];
 
-function field(label, input, help) {
+// Hover help: the label's own key + "tip." (found from the shown text), or an explicit tip key for labels with values.
+export function tipKeyFor(text) {
+  const dict = getLanguage() === 'my' ? my : en;
+  for (const [key, value] of Object.entries(dict)) {
+    if (value === text && !key.startsWith('tip.') && Object.hasOwn(dict, `tip.${key}`)) return `tip.${key}`;
+  }
+  return null;
+}
+
+function withTip(node, tipKey) {
+  if (!tipKey) return node;
+  node.title = t(tipKey);
+  node.classList.add('has-tip');
+  return node;
+}
+
+function field(label, input, help, tipKey) {
   const wrap = el('label', null, 'field');
   wrap.append(el('span', label, 'field-label'), input);
   if (help) wrap.append(el('span', help, 'help'));
-  return wrap;
+  return withTip(wrap, tipKey ?? tipKeyFor(label));
 }
 
 function textInput(value, onInput, { placeholder, type = 'text', max } = {}) {
@@ -72,14 +88,14 @@ function numberInput(value, onInput, min, max) {
   return input;
 }
 
-function checkbox(label, checked, onChange) {
+function checkbox(label, checked, onChange, tipKey) {
   const wrap = el('label', null, 'inline-check');
   const box = el('input');
   box.type = 'checkbox';
   box.checked = Boolean(checked);
   box.onchange = () => onChange(box.checked);
   wrap.append(box, document.createTextNode(' ' + label));
-  return wrap;
+  return withTip(wrap, tipKey ?? tipKeyFor(label));
 }
 
 function selectInput(options, value, onChange) {
@@ -165,6 +181,52 @@ export async function confirmUnverified(api, items) {
 export function createSettingsView({ api, root, onChange, notice, onLanguage }) {
   let state;
   let busy = false;
+  // Save feedback lives in the action row: clean | dirty | saving | saved | failed (the language is saved on its own, so it is ignored here).
+  let baseline = '';
+  let saveState = { kind: 'clean', message: '' };
+  const snapshot = () => JSON.stringify({ ...state.settings, defaults: { ...state.settings.defaults, uiLanguage: undefined } });
+  const setSaveState = (kind, message = '') => {
+    saveState = { kind, message };
+    paintSaveState();
+  };
+  function paintSaveState() {
+    const node = root.querySelector('[data-save-state]');
+    if (!node) return;
+    const text = {
+      clean: '', dirty: t('s.state.dirty'), saving: t('s.state.saving'), saved: t('s.state.saved'), failed: t('s.state.failed', { message: saveState.message }),
+    }[saveState.kind];
+    node.textContent = text;
+    node.className = `settings-state state-${saveState.kind}`;
+    const button = root.querySelector('[data-save-button]');
+    if (button) button.disabled = saveState.kind === 'saving';
+  }
+  const syncDirty = () => {
+    if (!state || saveState.kind === 'saving') return;
+    const dirty = snapshot() !== baseline;
+    if (dirty && saveState.kind !== 'dirty') setSaveState('dirty');
+    else if (!dirty && saveState.kind === 'dirty') setSaveState('clean');
+  };
+  root.addEventListener('input', syncDirty);
+  root.addEventListener('change', syncDirty);
+
+  // Re-renders replace the whole view; the focused control (by position) and its caret survive them.
+  const controlsOf = () => [...root.querySelectorAll('input, select, textarea, button, summary')];
+  function captureControl() {
+    const active = document.activeElement;
+    if (!active || !root.contains(active)) return null;
+    const index = controlsOf().indexOf(active);
+    if (index < 0) return null;
+    return { index, start: active.selectionStart ?? null, end: active.selectionEnd ?? null, scroll: root.parentElement?.scrollTop ?? 0 };
+  }
+  function restoreControl(saved) {
+    if (!saved) return;
+    const target = controlsOf()[saved.index];
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    if (saved.start !== null) {
+      try { target.setSelectionRange(saved.start, saved.end); } catch { /* not a text control */ }
+    }
+  }
 
   // Test results are kept by key so they survive the re-render that save() triggers.
   const statusMemo = new Map();
@@ -202,13 +264,36 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
 
   async function load() {
     state = await api('/settings');
+    baseline = snapshot();
+    saveState = { kind: 'clean', message: '' };
     render();
   }
 
+  // Persists the edits. Used by Save and by the "Save settings and test" actions, which report a save failure separately from a test result.
   async function save() {
-    state = await api('/settings', state.settings, 'PUT');
+    setSaveState('saving');
+    try {
+      state = await api('/settings', state.settings, 'PUT');
+      baseline = snapshot();
+      saveState = { kind: 'saved', message: '' };
+    } catch (error) {
+      setSaveState('failed', error.message);
+      throw error;
+    }
     render();
     await onChange?.();
+  }
+
+  // The first half of a test button: save, reporting "settings saved" or "settings not saved" in that provider's own status line.
+  async function saveThenTest(key) {
+    try {
+      await save();
+    } catch (error) {
+      const saveError = new Error(t('s.testSaveFailed', { message: error.message }));
+      saveError.saveFailed = true;
+      throw saveError;
+    }
+    setStatus(key, t('s.testSavedTesting'), true, true);
   }
 
   const guarded = fn => async () => {
@@ -266,26 +351,30 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       field(t('s.timeout'), numberInput(config.timeoutMinutes, v => { config.timeoutMinutes = v; }, 1, 60)),
     );
     const live = checkbox(t('rs.live'), config.allowLiveRepo, v => { config.allowLiveRepo = v; });
-    const test = el('button', t('s.testCli'), 'small-btn');
+    const test = el('button', t('s.saveAndTest'), 'small-btn');
     test.type = 'button';
     const statusKey = `cli:${name}`;
     const result = statusSpan(statusKey);
-    test.onclick = testAction(statusKey, t('s.probing'), async () => {
-      await save();
+    test.onclick = testAction(statusKey, t('s.savingThenTesting'), async () => {
+      await saveThenTest(statusKey);
       const out = await api('/settings/test-cli', { provider: name });
       setStatus(statusKey, out.status === 'ready' ? `${out.path} · v${out.version}` : `${out.status}: ${out.message ?? ''}`, out.status === 'ready');
     });
-    card.append(head, grid, live, el('div', null, 'buttons'));
+    card.append(head, el('h4', t('s.group.config'), 'settings-group-title'), grid, live, el('div', null, 'buttons'));
     card.lastChild.append(test, result);
+    card.append(el('h4', t('s.group.access'), 'settings-group-title'));
     if (toolOptions[name]) {
-      const tools = el('div', null, 'auth-box');
-      tools.append(el('strong', t('s.allowTools')));
+      // The read-only / network / write classification stays in each label; the group is one fieldset.
+      const tools = el('fieldset', null, 'auth-box tool-permissions');
+      tools.append(withTip(el('legend', t('s.allowTools')), 'tip.s.allowTools'));
+      const list = el('div', null, 'tool-list');
       for (const tool of toolOptions[name]) {
         const on = config.allowTools.includes(tool);
-        tools.append(checkbox(`${tool} · ${classLabel(toolClasses[tool])}`, on, v => {
+        list.append(checkbox(`${tool} · ${classLabel(toolClasses[tool])}`, on, v => {
           config.allowTools = v ? [...config.allowTools, tool] : config.allowTools.filter(item => item !== tool);
         }));
       }
+      tools.append(list);
       tools.append(el('p', t('s.allowToolsHelp'), 'help'));
       if (name === 'claude') {
         tools.append(field(t('s.toolApproval'), selectInput(
@@ -299,6 +388,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       card.append(el('p', t('s.codexTools'), 'help'));
     }
 
+    card.append(el('h4', t('s.group.auth'), 'settings-group-title'));
     if (meta.apiKey !== false) {
       const auth = el('div', null, 'auth-box');
       auth.append(field(t('s.auth'), selectInput(
@@ -339,7 +429,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     const grid = el('div', null, 'settings-grid');
     grid.append(
       field(t('s.displayName'), textInput(agent.name, v => { agent.name = v; }, { max: 80 })),
-      field(t('s.executable', { id: agent.id }), textInput(agent.executable, v => { agent.executable = v; }, { placeholder: '/usr/local/bin/my-agent' })),
+      field(t('s.executable', { id: agent.id }), textInput(agent.executable, v => { agent.executable = v; }, { placeholder: '/usr/local/bin/my-agent' }), undefined, 'tip.s.executable'),
       field(t('s.versionArgs'), Object.assign(el('textarea'), { rows: 2, value: agent.versionArgs.join('\n'), oninput() { agent.versionArgs = lines(this.value); } })),
       field(
         t('s.args'),
@@ -355,13 +445,13 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     );
     card.append(head, grid);
 
-    const test = el('button', t('s.testVersion'), 'small-btn');
+    const test = el('button', t('s.saveAndTest'), 'small-btn');
     const remove = el('button', t('common.remove'), 'small-btn ghost-danger');
     test.type = remove.type = 'button';
     const statusKey = `custom:${agent.id}`;
     const result = statusSpan(statusKey);
-    test.onclick = testAction(statusKey, t('s.probing'), async () => {
-      await save();
+    test.onclick = testAction(statusKey, t('s.savingThenTesting'), async () => {
+      await saveThenTest(statusKey);
       const out = await api('/settings/test-cli', { customId: agent.id });
       setStatus(statusKey, out.status === 'ready' ? `${out.path} · ${out.version}` : `${out.status}: ${out.message ?? ''}`, out.status === 'ready');
     });
@@ -413,7 +503,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     const grid = el('div', null, 'settings-grid');
     grid.append(
       field(t('s.displayName'), textInput(entry.name, v => { entry.name = v; }, { max: 80 })),
-      field(t('s.preset', { id: entry.id }), el('span', t('s.presetValue', { label: preset?.label ?? entry.preset, format: entry.format }), 'static-value')),
+      field(t('s.preset', { id: entry.id }), el('span', t('s.presetValue', { label: preset?.label ?? entry.preset, format: entry.format }), 'static-value'), undefined, 'tip.s.preset'),
       field(t('s.baseUrl'), textInput(entry.baseUrl, v => { entry.baseUrl = v; }, { placeholder: 'https://…' }), t('s.baseUrlHelp')),
       field(t('s.defaultModel'), modelInput),
       field(t('s.maxOutput'), numberInput(entry.maxOutputTokens, v => { entry.maxOutputTokens = v; }, 256, 200000)),
@@ -424,13 +514,13 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       entry.apiKey = ref ? { ref, last4: state.secrets.find(s => s.ref === ref)?.last4 ?? '' } : null;
     }));
 
-    const test = el('button', t('s.testConnection'), 'small-btn');
+    const test = el('button', t('s.saveAndTest'), 'small-btn');
     const remove = el('button', t('common.remove'), 'small-btn ghost-danger');
     test.type = remove.type = 'button';
     const statusKey = `api:${entry.id}`;
     const result = statusSpan(statusKey);
-    test.onclick = testAction(statusKey, t('s.listing'), async () => {
-      await save();
+    test.onclick = testAction(statusKey, t('s.savingThenTesting'), async () => {
+      await saveThenTest(statusKey);
       const out = await api('/settings/test-api', { apiProviderId: entry.id });
       if (out.ok) {
         setStatus(statusKey, t('s.connected', { count: out.models.length }), true);
@@ -467,30 +557,73 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
   }
 
   function render() {
+    const saved = captureControl();
+    renderInto();
+    restoreControl(saved);
+    paintSaveState();
+  }
+
+  function renderInto() {
     const { settings } = state;
     root.replaceChildren();
-    const top = el('div', null, 'aside-title');
-    top.append(el('h1', t('nav.settings')));
+    // One Save action in an opaque, reserved row at the top; the unsaved/saving/saved/failed state is announced beside it.
+    const top = el('div', null, 'settings-actions');
+    const heading = el('h1', t('nav.settings'));
     const saveButton = el('button', t('s.save'), 'primary');
     saveButton.type = 'button';
-    saveButton.onclick = guarded(async () => { await save(); notice(t('s.saved')); });
-    top.append(saveButton);
+    saveButton.dataset.saveButton = '1';
+    saveButton.onclick = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        await save();
+      } catch { /* shown in the action row */ } finally {
+        busy = false;
+      }
+    };
+    const stateNode = el('span', null, 'settings-state');
+    stateNode.dataset.saveState = '1';
+    stateNode.setAttribute('role', 'status');
+    stateNode.setAttribute('aria-live', 'polite');
+    const nav = el('nav', null, 'settings-nav');
+    nav.setAttribute('aria-label', t('s.sections'));
+    top.append(heading, stateNode, saveButton, nav);
     root.append(top);
+    // Keyboard and section-link scrolling stop below the action row (its height varies with the width and the language).
+    const scroller = root.parentElement;
+    const syncRowHeight = () => {
+      const sticky = getComputedStyle(top).position === 'sticky';
+      const height = sticky ? Math.ceil(top.getBoundingClientRect().height) : 0;
+      root.style.setProperty('--settings-row-h', `${height}px`);
+      scroller?.style.setProperty('--settings-row-h', `${height}px`);
+    };
+    if (typeof globalThis.ResizeObserver === 'function') new globalThis.ResizeObserver(syncRowHeight).observe(top);
+    requestAnimationFrame(syncRowHeight);
     if (state.warning) root.append(el('p', state.warning, 'warn-box'));
     if (state.secretStore?.fallbackInUse) root.append(el('p', state.secretStore.message, 'warn-box'));
 
-    const section = (title, help) => {
+    const section = (title, help, id) => {
       const node = el('section', null, 'settings-section');
+      node.id = `settings-${id}`;
       node.append(el('h2', title));
       if (help) node.append(el('p', help, 'help'));
       root.append(node);
+      const link = el('a', title, 'settings-nav-link');
+      link.href = `#${node.id}`;
+      link.onclick = event => {
+        event.preventDefault();
+        node.scrollIntoView({ block: 'start', behavior: globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        node.querySelector('h2').tabIndex = -1;
+        node.querySelector('h2').focus({ preventScroll: true });
+      };
+      nav.append(link);
       return node;
     };
 
-    const builtin = section(t('s.builtin.title'), t('s.builtin.help'));
+    const builtin = section(t('s.builtin.title'), t('s.builtin.help'), 'builtin');
     for (const name of ['claude', 'codex', 'agy']) builtin.append(builtinCard(name));
 
-    const custom = section(t('s.custom.title'), t('s.custom.help'));
+    const custom = section(t('s.custom.title'), t('s.custom.help'), 'custom');
     settings.customAgents.forEach((agent, index) => custom.append(customCard(agent, index)));
     const addCustom = el('button', t('s.custom.add'), 'small-btn');
     addCustom.type = 'button';
@@ -504,7 +637,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     };
     custom.append(addCustom);
 
-    const apis = section(t('s.api.title'), t('s.api.help'));
+    const apis = section(t('s.api.title'), t('s.api.help'), 'api');
     settings.apiProviders.forEach((entry, index) => apis.append(apiCard(entry, index)));
     const presetSelect = selectInput(Object.entries(state.presets).map(([id, p]) => [id, p.label]), 'openai', () => {});
     const addApi = el('button', t('s.api.add'), 'small-btn');
@@ -523,7 +656,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     addRow.append(presetSelect, addApi);
     apis.append(addRow);
 
-    const keys = section(t('s.keys.title'), t('s.keys.help', { where: state.secretStore?.backend === 'keychain' ? t('s.keys.keychain') : t('s.keys.file') }));
+    const keys = section(t('s.keys.title'), t('s.keys.help', { where: state.secretStore?.backend === 'keychain' ? t('s.keys.keychain') : t('s.keys.file') }), 'keys');
     if (!state.secrets.length) keys.append(el('p', t('s.keys.none'), 'help'));
     for (const secret of state.secrets) {
       const row = el('div', null, 'buttons');
@@ -539,7 +672,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       keys.append(row);
     }
 
-    const limitsSection = section(t('s.limits.title'), t('s.limits.help'));
+    const limitsSection = section(t('s.limits.title'), t('s.limits.help'), 'limits');
     const bounds = state.limitBounds;
     const limitsGrid = el('div', null, 'settings-grid');
     const limitHelp = {
@@ -552,6 +685,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       referenceContextKiB: tk('s.limit.help.referenceContextKiB'),
       contextKiB: tk('s.limit.help.contextKiB'),
       artifactMaxKiB: tk('s.limit.help.artifactMaxKiB'),
+      planTargetKiB: tk('s.limit.help.planTargetKiB'),
     };
     const limitLabel = {
       maxRoundsCeiling: tk('s.limit.label.maxRoundsCeiling'),
@@ -563,6 +697,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       referenceContextKiB: tk('s.limit.label.referenceContextKiB'),
       contextKiB: tk('s.limit.label.contextKiB'),
       artifactMaxKiB: tk('s.limit.label.artifactMaxKiB'),
+      planTargetKiB: tk('s.limit.label.planTargetKiB'),
     };
     const refreshLimitErrors = () => {
       const errors = limitErrors(settings.limits, bounds, settings.defaults);
@@ -570,18 +705,19 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     };
     for (const [key, spec] of Object.entries(bounds)) {
       const input = numberInput(settings.limits[key], v => { settings.limits[key] = v; refreshLimitErrors(); }, spec.min, spec.max);
-      const wrap = field(t('s.limit.field', { label: limitLabel[key] ? t(limitLabel[key]) : spec.label, min: spec.min, max: spec.max, default: spec.default }), input, limitHelp[key] ? t(limitHelp[key]) : undefined);
+      const wrap = field(t('s.limit.field', { label: limitLabel[key] ? t(limitLabel[key]) : spec.label, min: spec.min, max: spec.max, default: spec.default }), input, limitHelp[key] ? t(limitHelp[key]) : undefined, limitLabel[key] ? `tip.limit.${key}` : undefined);
       wrap.append(statusSpan(`limit:${key}`));
       limitsGrid.append(wrap);
     }
     limitsSection.append(limitsGrid);
     refreshLimitErrors();
 
-    const defaults = section(t('s.defaults.title'), t('s.defaults.help'));
+    const defaults = section(t('s.defaults.title'), t('s.defaults.help'), 'defaults');
+    defaults.append(el('p', t('s.defaults.note'), 'help settings-note'));
     const grid = el('div', null, 'settings-grid');
     grid.append(
-      field(t('s.defaults.maxRounds', { max: settings.limits.maxRoundsCeiling }), numberInput(settings.defaults.maxRounds, v => { settings.defaults.maxRounds = v; refreshLimitErrors(); }, 1, settings.limits.maxRoundsCeiling), t('s.defaults.maxRoundsHelp')),
-      field(t('s.defaults.reviewers', { max: settings.limits.maxReviewers }), numberInput(settings.defaults.reviewerCount, v => { settings.defaults.reviewerCount = v; refreshLimitErrors(); }, 1, settings.limits.maxReviewers), t('s.defaults.reviewersHelp')),
+      field(t('s.defaults.maxRounds', { max: settings.limits.maxRoundsCeiling }), numberInput(settings.defaults.maxRounds, v => { settings.defaults.maxRounds = v; refreshLimitErrors(); }, 1, settings.limits.maxRoundsCeiling), t('s.defaults.maxRoundsHelp'), 'tip.s.defaults.maxRounds'),
+      field(t('s.defaults.reviewers', { max: settings.limits.maxReviewers }), numberInput(settings.defaults.reviewerCount, v => { settings.defaults.reviewerCount = v; refreshLimitErrors(); }, 1, settings.limits.maxReviewers), t('s.defaults.reviewersHelp'), 'tip.s.defaults.reviewers'),
       field(t('s.defaults.language'), selectInput([['en', 'English'], ['my', 'မြန်မာ (Burmese)']], settings.defaults.uiLanguage ?? getLanguage(), v => {
         settings.defaults.uiLanguage = v;
         void onLanguage?.(v);
@@ -612,6 +748,62 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       el('p', t('tr.help'), 'help'),
       restrictionWarn,
     );
+
+    // Implementation (plan §18): the toggle is always shown; everything else only while the feature is on.
+    const implSection = section(t('s.impl.title'), t('s.impl.help'), 'implementation');
+    const impl = settings.implementation ?? (settings.implementation = { enabled: false, root: '', branchPrefix: 'mba/', checkNetwork: 'loopback', baseline: true, readAllow: [], canaries: [], limits: {} });
+    const implBody = el('div');
+    implSection.append(checkbox(t('s.impl.enabled'), impl.enabled, v => { impl.enabled = v; implBody.hidden = !v; }), implBody);
+    implBody.hidden = !impl.enabled;
+    const implGrid = el('div', null, 'settings-grid');
+    implGrid.append(
+      field(t('s.impl.root'), textInput(impl.root ?? '', v => { impl.root = v.trim(); }, { placeholder: '~/.multi-brand-agents/impl' }), t('s.impl.rootHelp')),
+      field(t('s.impl.branchPrefix'), textInput(impl.branchPrefix ?? 'mba/', v => { impl.branchPrefix = v.trim(); }, { max: 40 })),
+      field(t('s.impl.checkNetwork'), selectInput([['loopback', t('impl.net.loopback')], ['none', t('impl.net.none')], ['full', t('impl.net.full')]], impl.checkNetwork ?? 'loopback', v => { impl.checkNetwork = v; }), t('s.impl.checkNetworkHelp')),
+    );
+    const implBounds = state.implLimitBounds ?? {};
+    impl.limits ??= {};
+    for (const [key, spec] of Object.entries(implBounds)) {
+      implGrid.append(field(t('s.limit.field', { label: t(`s.impl.limit.${key}`), min: spec.min, max: spec.max, default: spec.default }),
+        numberInput(impl.limits[key] ?? spec.default, v => { impl.limits[key] = v; }, spec.min, spec.max)));
+    }
+    implBody.append(
+      implGrid,
+      checkbox(t('s.impl.baseline'), impl.baseline !== false, v => { impl.baseline = v; }),
+      el('p', t('s.impl.note'), 'help settings-note'),
+      el('p', t('s.impl.canaries', { count: (impl.canaries ?? []).length }), 'help'),
+      storageBlock(),
+    );
+  }
+
+  // Storage (Phase 7): folders under the implementation root; orphans are listed and removed only on request.
+  function storageBlock() {
+    const box = el('div', null, 'impl-storage');
+    const list = el('div');
+    const paint = data => {
+      list.replaceChildren();
+      const orphans = data.entries.filter(e => e.state !== 'in-use');
+      list.append(el('p', t('s.impl.storage.summary', { total: data.entries.length, orphans: orphans.length, root: data.root }), 'help'));
+      for (const entry of orphans) {
+        const row = el('div', null, 'buttons');
+        row.append(el('span', `${entry.name} · ${t(entry.state === 'orphan' ? 's.impl.storage.orphan' : 's.impl.storage.unknown')}`, 'help'));
+        if (entry.state === 'orphan') {
+          const remove = el('button', t('s.impl.storage.remove'), 'small-btn');
+          remove.type = 'button';
+          remove.onclick = guarded(async () => {
+            if (!confirm(t('s.impl.storage.confirm', { path: entry.path }))) return;
+            paint(await api('/implement/storage/remove', { name: entry.name }));
+          });
+          row.append(remove);
+        }
+        list.append(row);
+      }
+    };
+    const check = el('button', t('s.impl.storage.check'), 'small-btn');
+    check.type = 'button';
+    check.onclick = guarded(async () => paint(await api('/implement/storage')));
+    box.append(el('h4', t('s.impl.storage.title')), check, list);
+    return box;
   }
 
   return { load, render: () => state && render() };

@@ -74,10 +74,21 @@ export function linkSections(itemText, sections) {
 }
 
 export function collectUnresolved(run) {
+  if (run?.mode === 'implement') {
+    // Implement runs: the outstanding findings of the latest review batch, judged against the settled plan.
+    const rounds = run.implement?.rounds ?? [];
+    const round = [...rounds].reverse().find(r => r.batches?.length);
+    if (!round) return { round: 0, planVersion: undefined, reviewers: [], total: 0 };
+    return collectFrom({ round: round.round, reviews: round.batches.at(-1).reviews ?? [] }, run.implement.plan);
+  }
   const consensus = run?.consensus;
   const lastRound = consensus?.rounds?.at(-1);
   if (!lastRound) return { round: 0, planVersion: undefined, reviewers: [], total: 0 };
   const plan = consensus.plans?.find(p => p.version === lastRound.planVersion) ?? consensus.plans?.at(-1);
+  return collectFrom(lastRound, plan);
+}
+
+function collectFrom(lastRound, plan) {
   const sections = planSections(plan?.text);
   const reviewers = (lastRound.reviews ?? [])
     .filter(review => review.state === 'completed' && review.settled !== true)

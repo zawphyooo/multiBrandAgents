@@ -70,8 +70,30 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
     }
   }
 
+  // Implement runs (plan §5.1, §9.5): only an API provider, or a built-in CLI with a passing enclosed canary
+  // (none can be recorded yet in this version), may translate their documents, and only to a confirmed recipient.
+  function implementEligible(provider) {
+    if (typeof provider !== 'string' || provider === 'manual') return false;
+    if (provider.startsWith('api:')) return true;
+    if (['claude', 'codex', 'agy'].includes(provider)) {
+      return (settings.get().implementation?.canaries ?? []).some(c => c.cli === provider && c.profile === 'diff-review' && c.read);
+    }
+    return false;
+  }
+
   function resolveChoice(run) {
     const defaults = settings.get().defaults;
+    if (run.mode === 'implement') {
+      const candidates = [defaults.translationProvider, ...(run.implement?.reviewers ?? []).map(r => r.provider)].filter(Boolean);
+      const provider = candidates.find(implementEligible);
+      if (!provider) {
+        throw new Error('Documents of an implement run can only be translated by an API provider. Choose one in Settings → Defaults.');
+      }
+      registry.check(provider);
+      const model = defaults.translationProvider === provider ? defaults.translationModel || undefined : run.implement.reviewers.find(r => r.provider === provider)?.model;
+      if (model && !modelPattern.test(model)) throw new Error('Invalid translation model identifier.');
+      return { provider, model };
+    }
     const provider = defaults.translationProvider || run.consensus?.author?.provider || run.steps?.[0]?.provider;
     if (!provider || provider === 'manual') {
       throw new Error('Choose a translation provider in Settings → Defaults (manual cannot translate).');
@@ -80,6 +102,46 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
     const model = defaults.translationModel || undefined;
     if (model && !modelPattern.test(model)) throw new Error('Invalid translation model identifier.');
     return { provider, model };
+  }
+
+  const confirmPath = runId => join(dir, `implement-confirm-${runId}.json`);
+  async function confirmedFingerprints(run) {
+    const out = new Set();
+    for (const r of run.implement?.disclosure?.recipients ?? []) if ((r.data ?? []).includes('documents')) out.add(r.fingerprint);
+    for (const a of run.implement?.disclosure?.amendments ?? []) if (a.recipient?.dataScope === 'documents') out.add(a.recipient.fingerprint);
+    try {
+      for (const f of JSON.parse(await readFile(confirmPath(run.id), 'utf8'))) out.add(f);
+    } catch {}
+    return out;
+  }
+
+  async function recordConfirmation(run, fingerprint) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const list = [...(await confirmedFingerprints({ id: run.id }))];
+    if (!list.includes(fingerprint)) list.push(fingerprint);
+    const tmp = join(dir, `.tmp-${randomUUID()}.json`);
+    await writeFile(tmp, JSON.stringify(list), { mode: 0o600 });
+    await rename(tmp, confirmPath(run.id));
+    // Also on the run itself when no pipeline holds it in memory (an active pipeline would overwrite the save).
+    if (runner.active?.id !== run.id) {
+      try {
+        const fresh = runner.get(run.id);
+        delete fresh.live;
+        delete fresh.pendingApprovals;
+        delete fresh.translations;
+        fresh.implement.disclosure.amendments.push({ at: new Date().toISOString(), recipient: { fingerprint, dataScope: 'documents' } });
+        runner.save(fresh);
+      } catch {}
+    }
+  }
+
+  /** Implement runs: { recipient, fingerprint, needsConfirmation } for the provider that would translate. */
+  async function implementRecipient(run) {
+    const { provider, model } = resolveChoice(run);
+    const recipient = registry.recipient ? registry.recipient(provider) : { provider };
+    const fingerprint = JSON.stringify(recipient);
+    const needsConfirmation = !(await confirmedFingerprints(run)).has(fingerprint);
+    return { provider, model, recipient, fingerprint, needsConfirmation };
   }
 
   function source(runId, hash, kind) {
@@ -96,14 +158,18 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
     const { run } = source(runId, hash, kind);
     const hit = await cached(hash);
     if (hit) return { cached: true, provider: hit.provider, model: hit.model };
+    if (run.mode === 'implement') {
+      const r = await implementRecipient(run);
+      return { cached: false, provider: r.provider, model: r.model ?? '', providerName: registry.name(r.provider), recipient: r.recipient, fingerprint: r.fingerprint, dataScope: 'documents', needsConfirmation: r.needsConfirmation };
+    }
     const { provider, model } = resolveChoice(run);
     return { cached: false, provider, model: model ?? '', providerName: registry.name(provider) };
   }
 
-  async function perform(hash, text, { run, runId }) {
+  async function perform(hash, text, { run, runId, choice }) {
     const hit = await cached(hash);
     if (hit) return { ...hit, cached: true };
-    const { provider, model } = resolveChoice(run);
+    const { provider, model } = choice ?? resolveChoice(run);
     const maxBytes = limits().artifactMaxKiB * 1024;
     const controller = new AbortController();
     controllers.add(controller);
@@ -114,6 +180,7 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
         prompt: `${translationInstruction}\n\n${formatEnclosed([['DOCUMENT', text]])}`,
         model,
         liveReadOnly: false,
+        ...(run.mode === 'implement' ? { implementRun: true, profile: 'diff-review' } : {}),
         requireMarkdownHeading: false,
         signal: controller.signal,
         onStart() {},
@@ -148,13 +215,25 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
     return { text: translated, cached: false, provider, model: resolvedModel };
   }
 
-  async function translate({ runId, hash, kind }) {
+  async function translate({ runId, hash, kind, confirmFingerprint }) {
     const { run, text } = source(runId, hash, kind);
     const hit = await cached(hash);
     if (hit) return { ...hit, cached: true, translations: run.translations ?? 0 };
+    let choice;
+    // Eligibility and confirmation run before a request starts or joins an in-flight call (§9.5).
+    if (run.mode === 'implement') {
+      const r = await implementRecipient(run);
+      if (r.needsConfirmation) {
+        if (confirmFingerprint !== r.fingerprint) {
+          throw Object.assign(new Error(`Confirm that this document may be sent to ${r.recipient.endpoint ?? r.provider}.`), { status: 409, needsConfirmation: true, recipient: r.recipient });
+        }
+        await recordConfirmation(run, r.fingerprint);
+      }
+      choice = { provider: r.provider, model: r.model };
+    }
     let pending = inflight.get(hash);
     if (!pending) {
-      pending = perform(hash, text, { run, runId }).finally(() => inflight.delete(hash));
+      pending = perform(hash, text, { run, runId, choice }).finally(() => inflight.delete(hash));
       inflight.set(hash, pending);
     }
     const out = await pending;
