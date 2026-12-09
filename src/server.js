@@ -34,6 +34,7 @@ import {
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+  '/confirm-dialog.js': ['confirm-dialog.js', 'application/javascript; charset=utf-8'],
   '/markdown-diff.js': ['markdown-diff.js', 'application/javascript; charset=utf-8'],
   '/i18n.js': ['i18n.js', 'application/javascript; charset=utf-8'],
   '/estimate.js': ['estimate.js', 'application/javascript; charset=utf-8'],
@@ -261,6 +262,14 @@ export async function startServer({
         if (entry) entry.last4 = last4;
         else draft.secrets.push({ ref, last4, createdAt: new Date().toISOString() });
         for (const api of draft.settings.apiProviders) if (api.apiKey?.ref === ref) api.apiKey.last4 = last4;
+        if (input.bind && typeof input.bind === 'object') {
+          if (input.bind.kind === 'builtin' && builtinProviders.includes(input.bind.provider)) {
+            draft.settings.providers[input.bind.provider].apiKeyRef = ref;
+          } else if (input.bind.kind === 'api' && typeof input.bind.id === 'string') {
+            const target = draft.settings.apiProviders.find(item => item.id === input.bind.id);
+            if (target) target.apiKey = { ref, last4 };
+          }
+        }
       });
       return json(response, 200, { ref, last4 });
     }

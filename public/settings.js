@@ -1,6 +1,7 @@
 // Settings view + the confirmation dialog for unverified providers. DOM only; all validation is server-side.
 import { en, getLanguage, my, t, tk } from './i18n.js';
 import { classLabel, toolClasses, toolOptions } from './run-settings.js';
+import { confirmDialog } from './confirm-dialog.js';
 
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const builtinMeta = {
@@ -178,13 +179,14 @@ export async function confirmUnverified(api, items) {
   });
 }
 
-export function createSettingsView({ api, root, onChange, notice, onLanguage }) {
+export function createSettingsView({ api, root, onChange, notice, onLanguage, getCapabilities = () => [] }) {
   let state;
   let busy = false;
   // Save feedback lives in the action row: clean | dirty | saving | saved | failed (the language is saved on its own, so it is ignored here).
   let baseline = '';
   let saveState = { kind: 'clean', message: '' };
-  const snapshot = () => JSON.stringify({ ...state.settings, defaults: { ...state.settings.defaults, uiLanguage: undefined } });
+  const snapshotOf = s => JSON.stringify({ ...s, defaults: { ...s.defaults, uiLanguage: undefined } });
+  const snapshot = () => snapshotOf(state.settings);
   const setSaveState = (kind, message = '') => {
     saveState = { kind, message };
     paintSaveState();
@@ -324,7 +326,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     return selectInput(options, currentRef ?? '', value => onPick(value || null));
   }
 
-  function keyEditor(currentRef, onPick) {
+  function keyEditor(currentRef, onPick, bind) {
     const wrap = el('div', null, 'key-editor');
     wrap.append(field(t('s.storedKey'), secretChooser(currentRef, onPick)));
     const input = textInput('', () => {}, { type: 'password', placeholder: t('s.newKeyPlaceholder') });
@@ -333,17 +335,56 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     button.type = 'button';
     button.onclick = guarded(async () => {
       if (!input.value) return;
-      const result = await api('/settings/secrets', { value: input.value });
+      const payload = { value: input.value };
+      if (bind) payload.bind = bind;
+      const result = await api('/settings/secrets', payload);
       input.value = '';
       const refreshed = await api('/settings');
       state.secrets = refreshed.secrets;
       state.secretStore = refreshed.secretStore;
       onPick(result.ref);
+      if (bind) {
+        const serverSnap = snapshotOf(refreshed.settings);
+        if (snapshot() === serverSnap) {
+          baseline = serverSnap;
+          if (saveState.kind === 'dirty') saveState = { kind: 'clean', message: '' };
+        }
+      }
       render();
     });
     const row = el('div', null, 'buttons');
     row.append(input, button);
     wrap.append(row);
+    return wrap;
+  }
+
+  function defaultModelInput(name, config) {
+    const models = getCapabilities().find(c => c.provider === name)?.models ?? [];
+    if (!models.length) {
+      return textInput(config.defaultModel, v => { config.defaultModel = v; }, { placeholder: t('s.cliDefault') });
+    }
+    const ids = new Set(models.map(m => m.id));
+    const isCustom = Boolean(config.defaultModel) && !ids.has(config.defaultModel);
+    const wrap = el('div', null, 'model-default-picker');
+    const customInput = textInput(isCustom ? config.defaultModel : '', v => { config.defaultModel = v.trim(); }, { placeholder: t('picker.customPlaceholder'), max: 120 });
+    customInput.className = 'model-custom-input';
+    customInput.hidden = !isCustom;
+    const options = [
+      ['', t('s.cliDefault')],
+      ...models.map(m => [m.id, m.label || m.id]),
+      ['__custom__', t('picker.customOption')],
+    ];
+    const select = selectInput(options, isCustom ? '__custom__' : (config.defaultModel ?? ''), val => {
+      if (val === '__custom__') {
+        customInput.hidden = false;
+        config.defaultModel = customInput.value.trim();
+        customInput.focus();
+      } else {
+        customInput.hidden = true;
+        config.defaultModel = val;
+      }
+    });
+    wrap.append(select, customInput);
     return wrap;
   }
 
@@ -356,7 +397,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     const grid = el('div', null, 'settings-grid');
     grid.append(
       field(t('s.cliPath'), textInput(config.cliPath, v => { config.cliPath = v; }, { placeholder: t('s.cliPathPlaceholder', { env: `COMMAND_CENTER_${name.toUpperCase()}_PATH` }) }), t('s.cliPathHelp')),
-      field(t('s.defaultModel'), textInput(config.defaultModel, v => { config.defaultModel = v; }, { placeholder: t('s.cliDefault') })),
+      field(t('s.defaultModel'), defaultModelInput(name, config)),
       field(t('s.defaultEffort'), selectInput([['', t('s.cliDefault')], ...efforts.map(e => [e, e])], config.defaultEffort, v => { config.defaultEffort = v; })),
       field(t('s.timeout'), numberInput(config.timeoutMinutes, v => { config.timeoutMinutes = v; }, 1, 60)),
     );
@@ -380,9 +421,13 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       const list = el('div', null, 'tool-list');
       for (const tool of toolOptions[name]) {
         const on = config.allowTools.includes(tool);
-        list.append(checkbox(`${tool} · ${classLabel(toolClasses[tool])}`, on, v => {
+        const cls = toolClasses[tool] ?? 'write';
+        const pillClass = cls === 'write' ? 'pill pill-warn' : cls === 'network' ? 'pill pill-amber' : 'pill';
+        const row = checkbox(tool, on, v => {
           config.allowTools = v ? [...config.allowTools, tool] : config.allowTools.filter(item => item !== tool);
-        }));
+        });
+        row.append(' ', el('span', classLabel(cls), pillClass));
+        list.append(row);
       }
       tools.append(list);
       tools.append(el('p', t('s.allowToolsHelp'), 'help'));
@@ -407,7 +452,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       )));
       if (config.authMode === 'apiKey') {
         auth.append(
-          keyEditor(config.apiKeyRef, ref => { config.apiKeyRef = ref; }),
+          keyEditor(config.apiKeyRef, ref => { config.apiKeyRef = ref; }, { kind: 'builtin', provider: name }),
           field(
             meta.bestEffortUrl ? t('s.baseUrlBestEffort') : t('s.baseUrlOptional'),
             textInput(config.baseUrl, v => { config.baseUrl = v; }, { placeholder: t('s.vendorDefault') }),
@@ -522,7 +567,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     card.append(head, grid, datalist);
     card.append(keyEditor(entry.apiKey?.ref ?? null, ref => {
       entry.apiKey = ref ? { ref, last4: state.secrets.find(s => s.ref === ref)?.last4 ?? '' } : null;
-    }));
+    }, derived ? { kind: 'api', id: entry.id } : undefined));
 
     const test = el('button', t('s.saveAndTest'), 'small-btn');
     const remove = el('button', t('common.remove'), 'small-btn ghost-danger');
@@ -678,7 +723,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
       const del = el('button', t('s.delete'), 'small-btn ghost-danger');
       del.type = 'button';
       del.onclick = guarded(async () => {
-        if (!confirm(t('s.keys.confirmDelete', { ref: secret.ref }))) return;
+        if (!(await confirmDialog({ body: t('s.keys.confirmDelete', { ref: secret.ref }), danger: true }))) return;
         await api(`/settings/secrets/${encodeURIComponent(secret.ref)}`, undefined, 'DELETE');
         await load();
         await onChange?.();
@@ -806,7 +851,7 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
           const remove = el('button', t('s.impl.storage.remove'), 'small-btn');
           remove.type = 'button';
           remove.onclick = guarded(async () => {
-            if (!confirm(t('s.impl.storage.confirm', { path: entry.path }))) return;
+            if (!(await confirmDialog({ body: t('s.impl.storage.confirm', { path: entry.path }), danger: true }))) return;
             paint(await api('/implement/storage/remove', { name: entry.name }));
           });
           row.append(remove);
@@ -821,5 +866,5 @@ export function createSettingsView({ api, root, onChange, notice, onLanguage }) 
     return box;
   }
 
-  return { load, render: () => state && render() };
+  return { load, render: () => state && render(), isDirty: () => saveState.kind === 'dirty' };
 }

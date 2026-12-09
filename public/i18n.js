@@ -1228,6 +1228,8 @@ export const en = {
   "flow.toolbar.finalPlan": "Final plan",
   "flow.toolbar.shortcuts": "Shortcuts",
   "flow.shortcuts.help": "F: Follow · 0: Fit · +/−: Zoom · [/]: Rounds · Esc: Close",
+  "s.unsavedLeave": "You have unsaved changes in Settings. Leave without saving?",
+  "impl.start.addSuggestion": "Click to add suggested checks:",
 };
 
 export const my = {
@@ -2357,4 +2359,6 @@ export const my = {
   "flow.toolbar.finalPlan": "နောက်ဆုံး Plan",
   "flow.toolbar.shortcuts": "ဖြတ်လမ်းခလုတ်များ",
   "flow.shortcuts.help": "F: လိုက်ကြည့် · 0: ချိန်ညှိ · +/−: ချဲ့/ကျဉ်း · [/]: Round · Esc: ပိတ်",
+  "s.unsavedLeave": "ဆက်တင်များတွင် မသိမ်းရသေးသော ပြောင်းလဲမှုများ ရှိနေသည်။ မသိမ်းဘဲ ထွက်မလား?",
+  "impl.start.addSuggestion": "အကြံပြု စစ်ဆေးမှုများ ထည့်ရန် နှိပ်ပါ:",
 };

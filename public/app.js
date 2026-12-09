@@ -14,6 +14,7 @@ import { previewModel, previewSig } from './run-preview.js';
 import { buildDiffViewer, buildImplementTimeline, buildStartForm, renderImplementDetails } from './impl-view.js';
 import { implementBadge } from './impl-model.js';
 import { createGitGraphPanel } from './git-graph-view.js';
+import { confirmDialog } from './confirm-dialog.js';
 
 const $ = id => document.getElementById(id);
 const builtinNames = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
@@ -53,7 +54,7 @@ const implDrafts = new Map();
 function implCtx() {
   return {
     api, t, tn, stateLabel, drafts: implDrafts, providerName: id => providerName(id),
-    copyText, show, notice, report, confirm: text => window.confirm(text),
+    copyText, show, notice, report, confirm: async (text, opts) => confirmDialog({ body: text, ...opts }),
     refresh: async () => { await refresh(); },
     openDoc: viewId => flowView?.openDoc(viewId),
     renderMarkdown: text => {
@@ -980,11 +981,6 @@ function renderWorkingBar(run) {
   }
 }
 
-// Last few lines of streamed text for the compact preview.
-function tail(text, lines = 4) {
-  return String(text).trimEnd().split('\n').slice(-lines).join('\n').slice(-600);
-}
-
 function updateBusyIndicator(list) {
   const busy = (list ?? []).filter(r => ['running', 'queued'].includes(r.state));
   $('busy-indicator').hidden = busy.length === 0;
@@ -1152,7 +1148,7 @@ function createTranslateUi({ key, kind, text, onChange }) {
         } else {
           const runId = currentRun?.id;
           const info = await api('/translate/preview', { runId, hash, kind });
-          if (!info.cached && !window.confirm(t('doc.translateConfirm', { provider: info.providerName || info.provider }))) return;
+          if (!info.cached && !(await confirmDialog({ body: t('doc.translateConfirm', { provider: info.providerName || info.provider }) }))) return;
           state.loading = true;
           change();
           const result = await api('/translate', { runId, hash, kind });
@@ -1947,18 +1943,23 @@ function buildItemActions(run, item, { key, slotId = '', index } = {}) {
         });
         const go = el('button', t('tools.confirmBtn'), 'small-btn');
         go.type = 'button';
-        go.onclick = () => {
+        go.onclick = async () => {
           const chosen = checks.filter(input => input.checked).map(input => input.value);
-          if (!chosen.length) return;
+          if (!chosen.length || go.disabled) return;
           const classes = chosen.map(tool => toolClasses[tool] ?? 'write');
           const lines = chosen.map((tool, i) => `• ${tool} (${classLabel(classes[i])})`);
           const extra = [];
           if (classes.includes('write')) extra.push(t('tools.warn.write'));
           if (classes.includes('network')) extra.push(t('tools.warn.network'));
           if (classes.includes('write') && runUsesLive(run)) extra.push(t('tools.scratchNote'));
-          if (!confirm(t('tools.confirmText', { list: lines.join('\n') }) + (extra.length ? '\n\n' + extra.join('\n') : ''))) return;
-          if (classic) void mutate('/retry', { index, provider: item.provider, model: item.model, allowTools: chosen }, true);
-          else void mutate('/resume', { slotId: slotId || undefined, allowTools: chosen });
+          go.disabled = true;
+          try {
+            if (!(await confirmDialog({ body: t('tools.confirmText', { list: lines.join('\n') }) + (extra.length ? '\n\n' + extra.join('\n') : ''), danger: classes.includes('write') }))) return;
+            if (classic) await mutate('/retry', { index, provider: item.provider, model: item.model, allowTools: chosen }, true);
+            else await mutate('/resume', { slotId: slotId || undefined, allowTools: chosen });
+          } finally {
+            go.disabled = false;
+          }
         };
         det.append(go);
         box.append(det);
@@ -3170,7 +3171,7 @@ function createHistoryRow(entry) {
   const btn = el('button', null, 'history-item');
   btn.type = 'button';
   btn.append(el('span', null, 'history-title'), el('span', null, 'history-meta'));
-  btn.onclick = () => show(row.dataset.runId);
+  btn.onclick = async () => { if (await leaveSettingsIfAllowed()) show(row.dataset.runId); };
   const rename = el('button', '✎', 'icon-btn history-rename');
   rename.type = 'button';
   rename.onclick = () => startHistoryRename(row);
@@ -3386,12 +3387,19 @@ async function mutate(action, payload = {}, switchToReturnedRun = false) {
   }
 }
 
+async function leaveSettingsIfAllowed() {
+  if ($('settings-view').hidden || !settingsView.isDirty()) return true;
+  return confirmDialog({ body: t('s.unsavedLeave'), danger: true });
+}
+
 // Event Listeners
-$('brand-home').onclick = event => {
+$('brand-home').onclick = async event => {
   event.preventDefault();
-  show(null);
+  if (await leaveSettingsIfAllowed()) show(null);
 };
-$('new-run').onclick = () => show(null);
+$('new-run').onclick = async () => {
+  if (await leaveSettingsIfAllowed()) show(null);
+};
 $('refresh-providers').onclick = async () => {
   try {
     await refreshCapabilities();
@@ -3454,6 +3462,7 @@ const settingsView = createSettingsView({
   api,
   root: $('settings-view'),
   notice,
+  getCapabilities: () => capabilities,
   onChange: () => refreshCapabilities().catch(report),
   onLanguage: lang => changeLanguage(lang),
 });
@@ -3492,7 +3501,7 @@ $('finalize-btn').onclick = () => void acceptFinal();
 $('budget-accept-btn').onclick = () => void acceptBudget();
 $('budget-continue-btn').onclick = () => void continueBudget($('budget-raise').value);
 $('delete-run').onclick = async () => {
-  if (!currentId || !confirm(t('confirm.deleteRun'))) return;
+  if (!currentId || !(await confirmDialog({ body: t('confirm.deleteRun'), danger: true }))) return;
   const deletingId = currentId;
   try {
     await api(`/runs/${deletingId}/delete`, {});
@@ -3570,9 +3579,9 @@ $('export-cancel').onclick = () => {
   placeExportForm();
   if (exportOpener?.isConnected) exportOpener.focus();
 };
-$('output-subfolder').onclick = () => {
+$('output-subfolder').onclick = async () => {
   if (!localFolder) { notice(t('output.needFolder')); return; }
-  const name = prompt(t('output.subfolderPrompt'), 'new-project-plan');
+  const name = await confirmDialog({ promptLabel: t('output.subfolderPrompt'), promptDefault: 'new-project-plan' });
   if (!name || !name.trim()) return;
   const clean = name.trim().replace(/^\/+|\/+$/g, '');
   if (clean.split('/').some(part => !part || part === '..')) { notice(t('output.badSubfolder')); return; }
@@ -3594,17 +3603,17 @@ $('export-form').onsubmit = async event => {
       saved = await api(`/runs/${currentId}/export`, payload);
     } catch (err) {
       if (err.status === 409 && err.payload?.missingRoot) {
-        if (!confirm(t('confirm.createFolder', { message: err.message }))) return;
+        if (!(await confirmDialog({ body: t('confirm.createFolder', { message: err.message }) }))) return;
         payload.createRoot = true;
         try {
           saved = await api(`/runs/${currentId}/export`, payload);
         } catch (retryErr) {
           if (!(retryErr.status === 409 && retryErr.payload?.exists)) throw retryErr;
-          if (!confirm(t('confirm.overwrite', { message: retryErr.message }))) return;
+          if (!(await confirmDialog({ body: t('confirm.overwrite', { message: retryErr.message }), danger: true }))) return;
           saved = await api(`/runs/${currentId}/export`, { ...payload, overwrite: true });
         }
       } else if (err.status === 409 && err.payload?.exists) {
-        if (!confirm(t('confirm.overwrite', { message: err.message }))) return;
+        if (!(await confirmDialog({ body: t('confirm.overwrite', { message: err.message }), danger: true }))) return;
         saved = await api(`/runs/${currentId}/export`, { ...payload, overwrite: true });
       } else {
         throw err;
@@ -3649,9 +3658,9 @@ function applyPromptSuggestions(prompts) {
     chip.title = suggestion.task;
     if (index === 0 && filledTask) chip.classList.add('active');
     chip.setAttribute('aria-pressed', String(index === 0 && filledTask));
-    chip.onclick = () => {
+    chip.onclick = async () => {
       const current = $('request').value.trim();
-      if (current && current !== autoFilled.request && !confirm(t('suggest.replaceConfirm'))) return;
+      if (current && current !== autoFilled.request && !(await confirmDialog({ body: t('suggest.replaceConfirm') }))) return;
       autoFilled.request = '';
       fillBox('request', suggestion.task);
       for (const other of chips.children) {
@@ -3944,7 +3953,7 @@ $('create').onsubmit = async event => {
       await refreshCapabilities({ preserveForm: true });
     }
     const estimate = updateEstimate();
-    if (estimate.perToken && !confirm(t('confirm.startRun', { estimate: describeEstimate(estimate, id => names[id] ?? id) }))) return;
+    if (estimate.perToken && !(await confirmDialog({ body: t('confirm.startRun', { estimate: describeEstimate(estimate, id => names[id] ?? id) }) }))) return;
 
     const run = await api('/runs', payload);
     show(run.id);
@@ -3979,10 +3988,6 @@ function flushStreams() {
       }
     }
     if (!stream.liveText) continue;
-    for (const peek of document.querySelectorAll(`[data-stream-peek="${escaped}"]`)) {
-      peek.textContent = tail(stream.liveText);
-      peek.hidden = false;
-    }
     for (const txtEl of document.querySelectorAll(`[data-stream-text="${escaped}"]`)) {
       const nearBottom = txtEl.scrollHeight - txtEl.scrollTop - txtEl.clientHeight < 48;
       txtEl.textContent = stream.liveText;

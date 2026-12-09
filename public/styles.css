@@ -41,7 +41,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); }
 button, input, select, textarea { font: inherit; }
-code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 
 button, select, .file-button {
   border: 1px solid var(--line-bright);
@@ -108,7 +108,7 @@ aside {
   gap: 0.5rem;
 }
 aside h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; margin: 0; color: var(--muted); }
-.aside-title, .detail-heading, .buttons, .provider-row {
+.aside-title, .buttons, .provider-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -356,8 +356,6 @@ textarea { resize: vertical; font: 0.88rem/1.55 ui-monospace, monospace; }
 }
 
 .config-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; margin-bottom: 0.85rem; }
-.rounds-picker { min-width: 175px; }
-.rounds-picker label { margin-top: 0; }
 .consensus-roles { display: grid; grid-template-columns: 265px minmax(0, 1fr); gap: 0.9rem; align-items: start; }
 .reviewers-box { border: 1px solid var(--line); border-radius: 9px; padding: 0.8rem; background: var(--bg); }
 .box-label { margin-top: 0; margin-bottom: 0.6rem; }
@@ -397,7 +395,7 @@ textarea { resize: vertical; font: 0.88rem/1.55 ui-monospace, monospace; }
   padding: 0.4rem 0.55rem !important;
   min-height: 40px;
 }
-.model-input { margin-top: 0.45rem; font-size: 0.82rem; padding: 0.42rem 0.6rem !important; }
+.model-default-picker { display: flex; flex-direction: column; gap: 0.35rem; }
 
 .primary {
   display: inline-flex;
@@ -767,6 +765,7 @@ textarea { resize: vertical; font: 0.88rem/1.55 ui-monospace, monospace; }
 .confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .confirm-body { padding: 1.1rem 1.3rem; }
 .confirm-body .doc { white-space: pre-wrap; word-break: break-all; }
+.confirm-message { white-space: pre-wrap; margin: 0.4rem 0 0.85rem; line-height: 1.5; }
 @media (max-width: 760px) { .settings-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* ---------- Shell ---------- */
@@ -895,9 +894,12 @@ body.nav-compact .workspace { padding: 16px; }
   background: color-mix(in srgb, var(--warn) 7%, var(--panel));
   padding: 1rem 1.1rem;
   margin: 1rem 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: 0.8rem;
+  align-items: start;
 }
 .unresolved-head h2 { margin: 0; font-size: 1.05rem; color: var(--warn); }
-.unresolved-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0.8rem; align-items: start; }
 .unresolved-panel[hidden] { display: none; }
 .unresolved-head { grid-column: 1 / -1; }
 .unresolved-reviewer { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0.75rem 0.9rem; }
@@ -937,36 +939,22 @@ body.nav-compact .workspace { padding: 16px; }
 }
 .busy-indicator { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--lime); font-size: 0.82rem; animation: cc-pulse 1.6s ease-in-out infinite; }
 .busy-indicator[hidden] { display: none; }
+/* Working bar stays compact and in normal flow so it never covers the answer below it. */
 .working-bar {
-  position: sticky;
-  top: 0;
-  z-index: 5;
+  position: static;
   border: 1px solid var(--lime);
   background: color-mix(in srgb, var(--lime) 7%, var(--panel));
   border-radius: 12px;
-  padding: 0.7rem 0.9rem;
+  padding: 0.5rem 0.8rem;
   margin: 0.8rem 0;
   display: grid;
   gap: 0.6rem;
-  box-shadow: 0 0.4rem 1rem rgba(0, 0, 0, 0.35);
 }
 .working-bar[hidden] { display: none; }
 .working-row { display: grid; gap: 0.25rem; }
 .working-head { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
 .working-what { color: var(--muted); }
 .working-timer { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--lime); }
-.working-activity { font-size: 0.85rem; color: var(--ink); padding-left: 1.45rem; }
-.working-peek {
-  margin: 0 0 0 1.45rem;
-  max-height: 5.5rem;
-  overflow: hidden;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font: 0.76rem/1.45 ui-monospace, monospace;
-  color: var(--muted);
-  border-left: 2px solid var(--line);
-  padding-left: 0.6rem;
-}
 button.is-busy { opacity: 0.75; cursor: progress; }
 .budget-raise-input { width: 5rem; }
 
@@ -1010,11 +998,10 @@ button.is-busy { opacity: 0.75; cursor: progress; }
 @media (max-width: 660px) { .run-settings-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Interface language switch (EN | မြန်မာ) */
-.lang-switch { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.lang-switch { display: inline-flex; align-items: stretch; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
 .lang-btn { border: 0; border-radius: 0; padding: 0.4rem 0.7rem; font-size: 0.9rem; line-height: 1.7; background: transparent; min-height: 38px; }
 .lang-btn + .lang-btn { border-left: 1px solid var(--line); }
 .lang-btn[aria-pressed="true"] { background: var(--lime-dim); color: var(--lime); font-weight: 650; }
-.lang-switch { align-items: stretch; }
 header { gap: 0.8rem; }
 .header-meta { flex-wrap: wrap; justify-content: flex-end; }
 
@@ -1022,7 +1009,7 @@ header { gap: 0.8rem; }
 :lang(my) {
   font-family: "Noto Sans Myanmar", "Myanmar Text", "Padauk", "Myanmar MN", "Myanmar Sangam MN", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
 }
-:lang(my) code, :lang(my) pre, :lang(my) .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+:lang(my) code, :lang(my) pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 :lang(my) body { line-height: 1.75; }
 :lang(my) .pill, :lang(my) .flow-verdict, :lang(my) .flow-state-label { text-transform: none; letter-spacing: normal; font-family: inherit; font-size: 0.86rem; line-height: 1.7; white-space: nowrap; overflow-wrap: normal; }
 :lang(my) button, :lang(my) select, :lang(my) summary, :lang(my) label, :lang(my) .help,
@@ -1045,8 +1032,6 @@ header { gap: 0.8rem; }
 .translate-error { color: var(--warn); }
 .unresolved-burmese { margin-top: 0.6rem; border-top: 1px dashed var(--line); padding-top: 0.5rem; }
 
-/* Working bar stays compact and in the flow so it never covers the answer below it. */
-.working-bar { position: static; box-shadow: none; padding: 0.5rem 0.8rem; }
 .working-jump { margin-left: 0.4rem; font-size: 0.82rem; }
 
 /* Decisions live inside the item's own card */
@@ -1118,7 +1103,6 @@ details.round-card .round-heading { font-size: 1rem; margin: 0.6rem 0; }
 .workspace.flow-active { display: flex; flex-direction: column; }
 .workspace.flow-active > #detail:not([hidden]) { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 .workspace.flow-active > #detail > * { flex: none; }
-.workspace.flow-active > #detail > .flow-root { flex: 1 1 0; }
 .flow-titlebar { display: none; }
 body.flow-fullscreen > header, body.flow-fullscreen aside { display: none; }
 body.flow-fullscreen main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
@@ -1365,6 +1349,7 @@ button.flow-node:focus-visible { outline: 2px solid var(--focus); outline-offset
 .tool-permissions legend { font-weight: 650; padding: 0; margin-bottom: 4px; }
 .tool-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: 0 12px; }
 .tool-list .inline-check { margin: 4px 0; }
+.tool-list .pill { margin-left: 0.35rem; font-size: 0.72rem; }
 .settings-note { margin: 0 0 8px; }
 /* Short or heavily zoomed viewports: the row would cover a focused control, so it scrolls with the page. */
 @media (max-height: 520px), (max-width: 400px) {
@@ -1409,6 +1394,7 @@ legend.has-tip::after { content: " ⓘ"; color: var(--muted, #8a8f98); font-size
 .impl-row input[type=number] { width: 5.5rem; }
 .impl-inline { display: flex; align-items: center; gap: 0.4rem; font-size: 0.87rem; }
 .impl-policy textarea, .impl-start textarea, .impl-action textarea { min-height: 4.5rem; font: 0.82rem/1.4 ui-monospace, monospace; }
+.impl-suggestions { display: grid; gap: 0.35rem; margin-top: 0.45rem; }
 .impl-reviewers { display: grid; gap: 0.25rem; }
 .impl-file-list { list-style: none; margin: 0 0 0.65rem; padding: 0; display: grid; gap: 0.2rem; font-size: 0.84rem; }
 .impl-file-list li { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }

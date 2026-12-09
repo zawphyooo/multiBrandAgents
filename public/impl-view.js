@@ -369,7 +369,7 @@ function buildDeliveryCard(run, ctx, card) {
   row.append(button(ctx.t('impl.delivery.keep'), async () => {
     try {
       const preview = await ctx.api(`/runs/${run.id}/delivery-preview`, {});
-      if (!ctx.confirm(ctx.t('impl.delivery.confirmKeep', { branch: preview.expect.refName, repo: preview.target.toplevel }))) return;
+      if (!(await ctx.confirm(ctx.t('impl.delivery.confirmKeep', { branch: preview.expect.refName, repo: preview.target.toplevel })))) return;
       await ctx.api(`/runs/${run.id}/deliver`, { action: 'keep-branch', expect: preview.expect });
       await ctx.refresh();
     } catch (error) {
@@ -441,7 +441,7 @@ function renderMergePreview(run, ctx, preview) {
     }
     out.push(el('p', ctx.t('impl.merge.note'), 'help'));
     out.push(button(ctx.t('impl.merge.button', { branch }), async () => {
-      if (!ctx.confirm(ctx.t('impl.merge.confirm', { branch, repo: preview.target.toplevel }))) return;
+      if (!(await ctx.confirm(ctx.t('impl.merge.confirm', { branch, repo: preview.target.toplevel })))) return;
       try {
         await ctx.api(`/runs/${run.id}/deliver`, { action: 'merge', expect: preview.expect, style: style.value, message: message.value, acknowledge: acks.filter(b => b.checked).map(b => b.value) });
         await ctx.refresh();
@@ -454,7 +454,7 @@ function renderMergePreview(run, ctx, preview) {
     for (const r of merge.refusals ?? []) out.push(el('p', `${r.message}${r.paths?.length ? ` (${r.paths.slice(0, 10).join(', ')})` : ''}`, 'help impl-warn'));
   }
   out.push(button(ctx.t('impl.apply.button'), async () => {
-    if (!ctx.confirm(ctx.t('impl.apply.confirm', { repo: preview.target.toplevel }))) return;
+    if (!(await ctx.confirm(ctx.t('impl.apply.confirm', { repo: preview.target.toplevel })))) return;
     try {
       await ctx.api(`/runs/${run.id}/deliver`, { action: 'apply', expect: preview.expect });
       await ctx.refresh();
@@ -511,7 +511,7 @@ export function buildPolicyEditor(ctx, key, initial = {}) {
     if (ps.checked) row.allowPs = true;
     return row;
   });
-  return { node, read: () => ({ setup: parse(setup.value, 'setup'), checks: parse(checks.value, 'check'), checkNetwork: net.value }) };
+  return { node, checksInput: checks, read: () => ({ setup: parse(setup.value, 'setup'), checks: parse(checks.value, 'check'), checkNetwork: net.value }) };
 }
 
 // ---- start form (§16.1) -----------------------------------------------------------------------------------------
@@ -646,7 +646,7 @@ export function buildStartForm(planRun, ctx) {
     if (initable && primary && (folder.value.trim() || primary) === primary) {
       result.append(el('p', ctx.t(initable.id === 'not-git' ? 'impl.init.helpNotGit' : 'impl.init.helpNoCommits'), 'help'));
       result.append(button(ctx.t('impl.init.button'), async () => {
-        if (!ctx.confirm(ctx.t(initable.id === 'not-git' ? 'impl.init.confirmNotGit' : 'impl.init.confirmNoCommits', { folder: primary }))) return;
+        if (!(await ctx.confirm(ctx.t(initable.id === 'not-git' ? 'impl.init.confirmNotGit' : 'impl.init.confirmNoCommits', { folder: primary })))) return;
         try {
           const res = await ctx.api('/implement/init-repo', { planRunId: planRun.id, folder: primary });
           ctx.notice?.(ctx.t(res.identity?.fallback ? 'impl.init.doneFallback' : 'impl.init.done', { files: res.files, sha: String(res.commit ?? '').slice(0, 10) }));
@@ -663,8 +663,27 @@ export function buildStartForm(planRun, ctx) {
       result.append(dl);
     }
     for (const w of pre.warnings ?? []) result.append(el('p', w.message, 'help'));
-    if (pre.suggestions?.length && !ctx.drafts.get(`${key}:policy:checks`)) {
-      result.append(el('p', ctx.t('impl.start.suggestions', { list: pre.suggestions.map(s => s.command).join(', ') }), 'help'));
+    if (pre.suggestions?.length) {
+      const suggWrap = el('div', null, 'impl-suggestions');
+      suggWrap.append(el('span', ctx.t('impl.start.addSuggestion'), 'help'));
+      const chips = el('div', null, 'prompt-chips');
+      for (const s of pre.suggestions) {
+        const line = `${s.name}: ${s.command}`;
+        const chip = el('button', `+ ${line}`, 'small-btn prompt-chip');
+        chip.type = 'button';
+        chip.onclick = () => {
+          const ta = policy.checksInput;
+          const existing = ta.value.split('\n').map(l => l.trim()).filter(Boolean);
+          if (!existing.includes(line)) {
+            ta.value = [...existing, line].join('\n');
+            ctx.drafts.set(`${key}:policy:checks`, ta.value);
+          }
+          ta.focus();
+        };
+        chips.append(chip);
+      }
+      suggWrap.append(chips);
+      result.append(suggWrap);
     }
     if (!pre.jail?.available) result.append(el('p', ctx.t('impl.start.noJail'), 'help impl-warn'));
     if (pre.policyError) result.append(el('p', pre.policyError, 'help impl-warn'));
