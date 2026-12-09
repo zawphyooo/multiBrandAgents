@@ -2,11 +2,11 @@
 // `git` runs through execFile with fixed arguments, a timeout and output caps. File names are sanitised.
 // Fingerprinting (dirty and untracked working-tree files) is the only code that opens files, and every read follows
 // the containment rules of readLocal: lstat each component, realpath equality, O_NOFOLLOW | O_NONBLOCK, fstat, regular files only.
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { readOnlyGit } from './gitrepo.js';
 
 export const DIGEST_MAX_BYTES = 8 * 1024;
 export const FINGERPRINT_FILE_CAP = 500;
@@ -23,13 +23,7 @@ export function cleanName(value, max = NAME_MAX) {
 }
 
 function git(root, args) {
-  return new Promise(resolve => {
-    execFile('git', args, { cwd: root, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
-      if (!error) return resolve({ ok: true, stdout });
-      const limit = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'git-output-cap' : error.killed || error.signal ? 'git-timeout' : null;
-      resolve({ ok: false, stdout: typeof stdout === 'string' ? stdout : '', limit });
-    });
-  });
+  return readOnlyGit(root, args, { timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
 }
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');

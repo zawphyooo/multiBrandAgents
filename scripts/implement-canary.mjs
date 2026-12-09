@@ -94,11 +94,12 @@ async function main() {
     if (!dataDir) throw new Error('--record needs --data <dir>');
     if (!verdict.pass) { console.log('Not recorded: the canary did not pass.'); process.exitCode = 1; return; }
     const { createSettingsStore } = await import('../src/settings.js');
+    const { JAIL_REV } = await import('../src/jail.js');
     const store = createSettingsStore({ dataDir });
     await store.load();
     await store.mutate(draft => {
       const list = draft.settings.implementation.canaries.filter(c => !(c.cli === cli && c.profile === 'diff-review'));
-      list.push({ cli, version, profile: 'diff-review', write: false, read: true, noNetwork: false, at: new Date().toISOString() });
+      list.push({ cli, version, profile: 'diff-review', write: false, read: true, noNetwork: false, jailRev: JAIL_REV, at: new Date().toISOString() });
       draft.settings.implementation.canaries = list;
     });
     console.log(`Recorded: ${cli} ${version} is an eligible enclosed reviewer.`);

@@ -6,6 +6,18 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const sandboxExec = '/usr/bin/sandbox-exec';
+export const JAIL_REV = 2;
+
+/** Sensitive files/subtrees inside MBA's dataDir that jailed CLIs must never read (leaves impl/ work/export accessible). */
+export function dataDirSecrets(dataDir) {
+  if (!dataDir) return [];
+  return [
+    'runs.sqlite', 'runs.sqlite-wal', 'runs.sqlite-shm', 'runs.sqlite-journal',
+    'session.json', 'secrets.json', 'keychain-index.json',
+    'settings.json', 'settings.json.pre-implementation', 'settings.json.bad',
+    'artifacts', 'translations',
+  ].map(name => join(dataDir, name));
+}
 
 /** True when the platform can apply the app jail. MBA's own jail tests skip inside a jail (nested sandbox). */
 export function jailAvailable() {
@@ -111,27 +123,49 @@ export function jailArgv(profile, argv) {
   return [sandboxExec, '-p', profile, ...argv];
 }
 
-/** CLI state paths an enclosed reviewer's CLI process (not its model) must reach (measured in the Phase 0A item 3 spike). */
+/**
+ * CLI state paths an enclosed reviewer/implementer CLI process must reach (measured in Phase 0A/0B spikes).
+ * Split into read-only paths (~/.local/bin, ~/Library/Keychains) and minimal writable runtime state/cache paths.
+ * Note: ~/.claude.json remains writable because Claude CLI rewrites it on start; MBA passes --strict-mcp-config.
+ */
 export function cliStatePaths(cli, home = homedir()) {
   const h = (...p) => join(home, ...p);
-  const common = [h('.local', 'bin'), h('Library', 'Keychains'), h('Library', 'Caches')];
-  if (cli === 'claude') return [...common, h('.claude'), h('.claude.json'), h('.claude.json.backup'), h('.local', 'share', 'claude'), h('.local', 'state', 'claude'), h('.config', 'claude')];
-  if (cli === 'codex') return [...common, h('.codex')];
-  if (cli === 'agy') return [...common, h('.gemini')];
-  return common;
+  const readOnly = [h('.local', 'bin'), h('Library', 'Keychains')];
+  const commonWritable = [h('Library', 'Caches')];
+  if (cli === 'claude') {
+    return {
+      readOnly,
+      writable: [...commonWritable, h('.claude'), h('.claude.json'), h('.claude.json.backup'), h('.local', 'share', 'claude'), h('.local', 'state', 'claude'), h('.config', 'claude')],
+    };
+  }
+  if (cli === 'codex') return { readOnly, writable: [...commonWritable, h('.codex')] };
+  if (cli === 'agy') return { readOnly, writable: [...commonWritable, h('.gemini')] };
+  return { readOnly, writable: commonWritable };
+}
+
+function presentPaths(list) {
+  return list.filter(p => existsSync(p) || p.endsWith('.json'));
 }
 
 /**
  * Jail for an enclosed reviewer / translator CLI (plan §5.2 "Enclosed reviewer, translator"): writes only to its scratch
- * directory, the per-user temp dir and its own state paths; reads only system locations, toolchains and those state
- * paths; the data dir and `deny` (git data, source toplevels) are unreadable; MBA's port is denied.
+ * directory (also exported as per-call TMPDIR) and its writable state paths; CLI config/hook files are write-denied;
+ * reads only system locations, toolchains, read-only CLI paths and those state paths; the data dir secrets and `deny`
+ * (git data, source toplevels) are unreadable; MBA's port is denied.
  */
 export function enclosedJail({ cli, scratchDir, dataDir, deny = [], mbaPort, home = homedir(), readAllow = [] }) {
-  const state = cliStatePaths(cli, home).filter(p => existsSync(p) || p.endsWith('.json'));
-  const tmp = process.env.TMPDIR && isAbsolute(process.env.TMPDIR) ? process.env.TMPDIR : '/tmp';
+  const state = cliStatePaths(cli, home);
+  const ro = presentPaths(state.readOnly);
+  const rw = presentPaths(state.writable);
   return buildProfile({
-    home, writeRoots: [scratchDir, tmp, ...state], readAllow: [...state, ...readAllow], readDeny: dataDir ? [dataDir] : [],
-    hardDenyRead: deny, network: 'full', mbaPort,
+    home,
+    writeRoots: [scratchDir, ...rw],
+    readAllow: [...ro, ...rw, ...readAllow],
+    readDeny: dataDir ? [dataDir] : [],
+    hardDenyRead: [...deny, ...dataDirSecrets(dataDir)],
+    hardDenyWrite: cliConfigFiles(home),
+    network: 'full',
+    mbaPort,
   });
 }
 
@@ -144,30 +178,46 @@ export function cliConfigFiles(home = homedir()) {
 
 /**
  * Jail for a folder reviewer (§5.2 "Folder reviewer"): reads scratch, the immutable export and the CLI's state paths;
- * writes only scratch, TMPDIR and state paths (never the export). Git data, the data dir and source toplevels are
- * unreadable; MBA's port is denied.
+ * writes only scratch (per-call TMPDIR) and writable state paths (never the export or ~/.local/bin). Git data, dataDir
+ * secrets and source toplevels are unreadable; MBA's port is denied.
  */
 export function folderReviewJail({ cli, scratchDir, exportDir, dataDir, deny = [], mbaPort, home = homedir() }) {
   if (!exportDir) throw new Error('The folder-review jail needs the export folder.');
-  const state = cliStatePaths(cli, home).filter(p => existsSync(p) || p.endsWith('.json'));
+  const state = cliStatePaths(cli, home);
+  const ro = presentPaths(state.readOnly);
+  const rw = presentPaths(state.writable);
   // Per-call temp dir only (runProvider exports TMPDIR=scratchDir for these profiles), not the whole per-user TMPDIR.
   return buildProfile({
-    home, writeRoots: [scratchDir, ...state], readAllow: [...state, exportDir], readDeny: dataDir ? [dataDir] : [],
-    hardDenyRead: deny, hardDenyWrite: [exportDir, ...cliConfigFiles(home)], network: 'full', mbaPort,
+    home,
+    writeRoots: [scratchDir, ...rw],
+    readAllow: [...ro, ...rw, exportDir],
+    readDeny: dataDir ? [dataDir] : [],
+    hardDenyRead: [...deny, ...dataDirSecrets(dataDir)],
+    hardDenyWrite: [exportDir, ...cliConfigFiles(home)],
+    network: 'full',
+    mbaPort,
   });
 }
 
 /**
- * Jail for the confined implementer (§5.2 "Implementer"): writes the workspace, TMPDIR and CLI state; the worktree's
- * `.git` pointer, CLI configuration and hook files are write-denied; reads add only `readAllow`; the private repo
- * (`repo.git`, including the worktree's git dir) and the source toplevel are unreadable. Network stays on for the
- * vendor connection only (commands are not offered for jail-wrapped CLIs, §5.4); MBA's port is denied.
+ * Jail for the confined implementer (§5.2 "Implementer"): writes the workspace, scratchDir (TMPDIR) and writable CLI
+ * state; the worktree's `.git` pointer, CLI configuration and hook files are write-denied; reads add only `readAllow`
+ * and read-only CLI paths; the private repo (`repo.git`, including the worktree's git dir), dataDir secrets, and the
+ * source toplevel are unreadable. Network stays on for the vendor connection only; MBA's port is denied.
  */
 export function implementerJail({ cli, workDir, gitPointer, scratchDir, dataDir, deny = [], mbaPort, home = homedir(), readAllow = [] }) {
   if (!workDir) throw new Error('The implementer jail needs the workspace folder.');
-  const state = cliStatePaths(cli, home).filter(p => existsSync(p) || p.endsWith('.json'));
+  const state = cliStatePaths(cli, home);
+  const ro = presentPaths(state.readOnly);
+  const rw = presentPaths(state.writable);
   return buildProfile({
-    home, writeRoots: [workDir, ...(scratchDir ? [scratchDir] : []), ...state], readAllow: [...state, workDir, ...readAllow], readDeny: dataDir ? [dataDir] : [],
-    hardDenyRead: deny, hardDenyWrite: [gitPointer ?? join(workDir, '.git'), ...cliConfigFiles(home)], network: 'full', mbaPort,
+    home,
+    writeRoots: [workDir, ...(scratchDir ? [scratchDir] : []), ...rw],
+    readAllow: [...ro, ...rw, workDir, ...readAllow],
+    readDeny: dataDir ? [dataDir] : [],
+    hardDenyRead: [...deny, ...dataDirSecrets(dataDir)],
+    hardDenyWrite: [gitPointer ?? join(workDir, '.git'), ...cliConfigFiles(home)],
+    network: 'full',
+    mbaPort,
   });
 }

@@ -3,6 +3,8 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { formatEnclosed } from './consensus.js';
+import { canaryMatches } from './implement-run.js';
+import { enclosedJail } from './jail.js';
 import { artifact } from './runner.js';
 import { modelPattern } from './settings.js';
 
@@ -52,7 +54,7 @@ function unfence(text) {
  * (index) + <dataDir>/artifacts (the translated text, content-addressed). Duplicate in-flight
  * requests share one call.
  */
-export function createTranslator({ dataDir, runner, settings, registry, adapter, limits }) {
+export function createTranslator({ dataDir, runner, settings, registry, adapter, limits, cliVersion, jailAvailable, mbaPort }) {
   const dir = join(dataDir, 'translations');
   const inflight = new Map();
   const controllers = new Set();
@@ -71,21 +73,27 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
   }
 
   // Implement runs (plan §5.1, §9.5): only an API provider, or a built-in CLI with a passing enclosed canary
-  // (none can be recorded yet in this version), may translate their documents, and only to a confirmed recipient.
-  function implementEligible(provider) {
+  // matching the installed version and current JAIL_REV (with the app jail available), may translate their documents.
+  async function implementEligible(provider) {
     if (typeof provider !== 'string' || provider === 'manual') return false;
     if (provider.startsWith('api:')) return true;
     if (['claude', 'codex', 'agy'].includes(provider)) {
-      return (settings.get().implementation?.canaries ?? []).some(c => c.cli === provider && c.profile === 'diff-review' && c.read);
+      if (typeof jailAvailable !== 'function' || !jailAvailable()) return false;
+      if (typeof cliVersion !== 'function') return false;
+      const version = await cliVersion(provider).catch(() => null);
+      return canaryMatches(settings.get().implementation?.canaries, provider, 'diff-review', version);
     }
     return false;
   }
 
-  function resolveChoice(run) {
+  async function resolveChoice(run) {
     const defaults = settings.get().defaults;
     if (run.mode === 'implement') {
       const candidates = [defaults.translationProvider, ...(run.implement?.reviewers ?? []).map(r => r.provider)].filter(Boolean);
-      const provider = candidates.find(implementEligible);
+      let provider;
+      for (const candidate of candidates) {
+        if (await implementEligible(candidate)) { provider = candidate; break; }
+      }
       if (!provider) {
         throw new Error('Documents of an implement run can only be translated by an API provider. Choose one in Settings → Defaults.');
       }
@@ -137,7 +145,7 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
 
   /** Implement runs: { recipient, fingerprint, needsConfirmation } for the provider that would translate. */
   async function implementRecipient(run) {
-    const { provider, model } = resolveChoice(run);
+    const { provider, model } = await resolveChoice(run);
     const recipient = registry.recipient ? registry.recipient(provider) : { provider };
     const fingerprint = JSON.stringify(recipient);
     const needsConfirmation = !(await confirmedFingerprints(run)).has(fingerprint);
@@ -162,25 +170,46 @@ export function createTranslator({ dataDir, runner, settings, registry, adapter,
       const r = await implementRecipient(run);
       return { cached: false, provider: r.provider, model: r.model ?? '', providerName: registry.name(r.provider), recipient: r.recipient, fingerprint: r.fingerprint, dataScope: 'documents', needsConfirmation: r.needsConfirmation };
     }
-    const { provider, model } = resolveChoice(run);
+    const { provider, model } = await resolveChoice(run);
     return { cached: false, provider, model: model ?? '', providerName: registry.name(provider) };
   }
 
   async function perform(hash, text, { run, runId, choice }) {
     const hit = await cached(hash);
     if (hit) return { ...hit, cached: true };
-    const { provider, model } = choice ?? resolveChoice(run);
+    const { provider, model } = choice ?? await resolveChoice(run);
+    const builtinImpl = run.mode === 'implement' && ['claude', 'codex', 'agy'].includes(provider);
+    if (builtinImpl && !(await implementEligible(provider))) {
+      throw new Error('Documents of an implement run can only be translated by an API provider or a CLI with a current enclosed canary.');
+    }
     const maxBytes = limits().artifactMaxKiB * 1024;
     const controller = new AbortController();
     controllers.add(controller);
     let result;
     try {
+      const implOpts = run.mode === 'implement'
+        ? {
+            implementRun: true,
+            profile: 'diff-review',
+            ...(builtinImpl
+              ? {
+                  jail: ({ scratchDir }) => enclosedJail({
+                    cli: provider,
+                    scratchDir,
+                    dataDir,
+                    deny: [run.implement?.repo?.dir, run.implement?.target?.toplevel].filter(Boolean),
+                    mbaPort: mbaPort?.() ?? undefined,
+                  }),
+                }
+              : {}),
+          }
+        : {};
       // Scratch mode: no workspaceRoot, liveReadOnly false -> an empty temp cwd and no repo access.
       result = await adapter(provider, {
         prompt: `${translationInstruction}\n\n${formatEnclosed([['DOCUMENT', text]])}`,
         model,
         liveReadOnly: false,
-        ...(run.mode === 'implement' ? { implementRun: true, profile: 'diff-review' } : {}),
+        ...implOpts,
         requireMarkdownHeading: false,
         signal: controller.signal,
         onStart() {},

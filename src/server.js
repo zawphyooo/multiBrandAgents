@@ -12,6 +12,7 @@ import { discover, loginShellDirs, probeBuiltin, probeCustom, setMaxFrame } from
 import { tmpdir } from 'node:os';
 import { runBlobRefs } from './blobs.js';
 import { folderGraph, runGraph } from './git-graph.js';
+import { jailAvailable } from './jail.js';
 import { Runner } from './runner.js';
 import { createTranslator } from './translate.js';
 import { assertValue, createSecretStore, last4Of, newRef } from './secrets.js';
@@ -137,6 +138,8 @@ export async function startServer({
   const secretBackend = secretStore ?? createSecretStore({ dataDir });
   const registry = createAgentRegistry({ settings: settingsStore, secrets: secretBackend, fetchImpl });
   const runner = new Runner(join(dataDir, 'runs.sqlite'), adapter ?? registry.adapter, registry.hooks);
+  const cliVersion = async cli => (await discover(cli, tmpdir(), { cliPath: settingsStore.get().providers[cli]?.cliPath || undefined })).version ?? null;
+  let listeningPort = null;
   const translator = createTranslator({
     dataDir,
     runner,
@@ -144,15 +147,17 @@ export async function startServer({
     registry,
     adapter: adapter ?? registry.adapter,
     limits: () => settingsStore.get().limits,
+    cliVersion,
+    jailAvailable,
+    mbaPort: () => listeningPort,
   });
   const implSettings = () => settingsStore.get().implementation;
-  let listeningPort = null;
   runner.configureImplement({
     implRoot: () => implSettings().root || join(dataDir, 'impl'),
     settings: implSettings,
     mbaPort: () => listeningPort,
     recipient: id => registry.recipient(id),
-    cliVersion: async cli => (await discover(cli, tmpdir(), { cliPath: settingsStore.get().providers[cli]?.cliPath || undefined })).version ?? null,
+    cliVersion,
     pathDirs: async () => [...new Set([...(process.env.PATH ?? '').split(':'), ...(await loginShellDirs())].filter(Boolean))],
     dataDir,
   });

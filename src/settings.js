@@ -62,7 +62,7 @@ export function defaultImplementation() {
   };
 }
 
-function validateImplementation(input) {
+function validateImplementation(input, existing) {
   const value = plainObject(input ?? {}, 'implementation', ['enabled', 'root', 'branchPrefix', 'checkNetwork', 'baseline', 'readAllow', 'canaries', 'limits']);
   const prefix = text(value.branchPrefix ?? 'mba/', 'implementation.branchPrefix', { max: 40 });
   if (!/^[a-z0-9][a-z0-9._-]*\/$/.test(prefix) || prefix.includes('..')) fail('implementation.branchPrefix must look like "mba/".');
@@ -70,7 +70,9 @@ function validateImplementation(input) {
   if (!['none', 'loopback', 'full'].includes(checkNetwork)) fail('implementation.checkNetwork must be none, loopback or full.');
   const readAllow = value.readAllow ?? [];
   if (!Array.isArray(readAllow) || readAllow.length > implCaps.readAllow) fail(`implementation.readAllow must be a list of at most ${implCaps.readAllow} paths.`);
-  const canaries = value.canaries ?? [];
+  // Canaries are server-owned (recorded by provider-spike/implement-canary): ignore client-supplied canaries on save,
+  // while still validating existing (disk) canaries on load.
+  const canaries = existing !== undefined ? (existing?.canaries ?? []) : [];
   if (!Array.isArray(canaries) || canaries.length > implCaps.canaries) fail('implementation.canaries is too long.');
   const limitsIn = plainObject(value.limits ?? {}, 'implementation.limits', Object.keys(implLimitSpecs));
   const implLimits = {};
@@ -87,12 +89,14 @@ function validateImplementation(input) {
     baseline: bool(value.baseline, 'implementation.baseline', true),
     readAllow: readAllow.map((p, i) => absolutePath(p, `implementation.readAllow[${i}]`, true)),
     canaries: canaries.map((c, i) => {
-      plainObject(c, `implementation.canaries[${i}]`, ['cli', 'version', 'profile', 'write', 'read', 'noNetwork', 'at']);
-      return {
+      plainObject(c, `implementation.canaries[${i}]`, ['cli', 'version', 'profile', 'write', 'read', 'noNetwork', 'at', 'jailRev']);
+      const entry = {
         cli: text(c.cli, 'canary cli', { max: 40 }), version: text(c.version, 'canary version', { max: 80 }),
         profile: text(c.profile, 'canary profile', { max: 40 }), write: bool(c.write, 'canary write', false),
         read: bool(c.read, 'canary read', false), noNetwork: bool(c.noNetwork, 'canary noNetwork', false), at: text(c.at, 'canary at', { max: 40 }),
       };
+      if (c.jailRev !== undefined) entry.jailRev = integer(c.jailRev, `implementation.canaries[${i}].jailRev`, 1, 10_000, 1);
+      return entry;
     }),
     limits: implLimits,
   };
@@ -470,7 +474,7 @@ export function validateSettings(input, { secrets = [], existing = defaultSettin
       patternMessage: 'defaults.translationModel is not a valid model identifier.',
     }),
   };
-  const implementation = validateImplementation(input.implementation);
+  const implementation = validateImplementation(input.implementation, existing?.implementation);
   return { providers, customAgents, apiProviders, defaults, limits: runLimits, implementation };
 }
 

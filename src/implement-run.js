@@ -15,7 +15,7 @@ import {
   estimateImplementCalls, evaluateEvidence, folderCoverage, isHookFile, observedReads, latestCandidate, makeHold, parseCodeReview,
 } from './implement.js';
 import { groupSignal, processIdentity, sameProcess } from './providers.js';
-import { enclosedJail, folderReviewJail, implementerJail, jailAvailable } from './jail.js';
+import { enclosedJail, folderReviewJail, implementerJail, jailAvailable, JAIL_REV } from './jail.js';
 import { implLimitSpecs } from './settings.js';
 
 const now = () => new Date().toISOString();
@@ -115,6 +115,17 @@ export function classifyLeaderless({ recordedBoot, boot, leaderStartMs, members 
   return ok ? 'owned' : 'uncertain';
 }
 
+/**
+ * Pure canary eligibility check: requires an exact CLI version match, current JAIL_REV, unconditional read attestation,
+ * plus write/noNetwork when requested by the profile.
+ */
+export function canaryMatches(canaries, cli, profile, version, need = {}) {
+  if (!version || typeof version !== 'string') return false;
+  return (canaries ?? []).some(c => c.cli === cli && c.profile === profile && c.read === true &&
+    c.version === version && (c.jailRev === undefined || c.jailRev === JAIL_REV) &&
+    (!need.write || c.write === true) && (!need.noNetwork || c.noNetwork === true));
+}
+
 export class ImplementController {
   constructor(runner) {
     this.runner = runner;
@@ -171,10 +182,9 @@ export class ImplementController {
 
   // ---- participants and disclosure (§9.5) ----------------------------------------------------------------------------
 
-  /** A passing canary for this CLI and profile, recorded for the installed version (a version change invalidates it). */
+  /** A passing canary for this CLI and profile, recorded for the installed version and current JAIL_REV. */
   hasCanary(cli, profile, version, need = {}) {
-    return (this.d.settings().canaries ?? []).some(c => c.cli === cli && c.profile === profile && c.read &&
-      (!need.write || c.write) && (!need.noNetwork || c.noNetwork) && (!version || c.version === version));
+    return canaryMatches(this.d.settings().canaries, cli, profile, version, need);
   }
 
   /** Folder access (§9.1): a built-in CLI with a passing folder-review canary for the installed version. */
@@ -216,6 +226,7 @@ export class ImplementController {
     if (kind === 'custom') return { ok: false, reason: 'Custom agents take no part in implement runs.' };
     if (kind === 'builtin') {
       if (!this.d.jail.available) return { ok: false, reason: 'The app jail is not available on this machine.' };
+      if (!versions[provider]) return { ok: false, reason: 'The CLI version could not be read.' };
       return this.hasCanary(provider, 'diff-review', versions[provider])
         ? { ok: true }
         : { ok: false, reason: 'No passing enclosed-review canary is recorded for this CLI. Use an API provider or a manual paste.' };
@@ -969,6 +980,10 @@ export class ImplementController {
         exportDir = join(impl.repo.dir, 'review', String(batch.sha).slice(0, 12));
         await this.d.git.exportTree(impl.repo.gitDir, batch.sha, exportDir);
         rev.exportDir = exportDir;
+      } else if (BUILTIN.has(rev.provider)) {
+        // Re-verify enclosed-review canary against the installed CLI version before every invocation.
+        const elig = this.reviewerEligibility(rev.provider, await this.cliVersions([rev.provider]));
+        if (!elig.ok) throw new Error(elig.reason);
       }
       const req = this.reviewRequest(run, batch, rev, exportDir ?? undefined);
       rev.coverage = req.coverage;

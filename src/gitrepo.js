@@ -7,7 +7,13 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { baseEnv } from './providers.js';
+
+// Keep gitEnv self-contained (same allowlist as providers.js baseEnv) to avoid circular imports with local-files.js -> providers.js.
+const gitBaseEnv = Object.fromEntries(
+  ['HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL', 'SystemRoot', 'LOCALAPPDATA', 'USERPROFILE', 'TEMP', 'TMP']
+    .filter(key => process.env[key] !== undefined)
+    .map(key => [key, process.env[key]]),
+);
 
 export const ZERO_OID = '0000000000000000000000000000000000000000';
 export const markerFile = '.mba-run';
@@ -36,14 +42,14 @@ function findGit() {
     } catch {}
   }
   try {
-    const found = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8', env: baseEnv }).trim();
+    const found = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8', env: gitBaseEnv }).trim();
     if (isAbsolute(found)) return found;
   } catch {}
   return null;
 }
 
 export const gitEnv = {
-  ...baseEnv,
+  ...gitBaseEnv,
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_TERMINAL_PROMPT: '0',
@@ -52,16 +58,93 @@ export const gitEnv = {
 };
 
 function defaultExec(gitPath) {
-  return (args, { cwd, env, input, buffer = false, maxBuffer = 64 * MiB } = {}) => new Promise((resolveExec, reject) => {
+  return (args, { cwd, env, input, buffer = false, maxBuffer = 64 * MiB, timeout } = {}) => new Promise((resolveExec, reject) => {
     const child = execFile(gitPath, ['--no-pager', ...args], {
-      cwd, env, shell: false, maxBuffer, encoding: buffer ? 'buffer' : 'utf8', windowsHide: true,
+      cwd, env, shell: false, maxBuffer, timeout, encoding: buffer ? 'buffer' : 'utf8', windowsHide: true,
     }, (error, stdout, stderr) => {
       if (error && typeof error.code !== 'number') return reject(error);
       resolveExec({ code: error ? error.code : 0, stdout, stderr: String(stderr ?? '') });
     });
+    child.stdin?.on('error', () => {});
     if (input !== undefined) child.stdin.end(input);
     else child.stdin.end();
   });
+}
+
+let cachedGitPath;
+function resolvedGitPath(explicit) {
+  if (explicit) return explicit;
+  cachedGitPath ??= findGit();
+  return cachedGitPath;
+}
+
+/**
+ * Lists the effective filter drivers and config-based hooks for a repository (never --local, so include.path is
+ * followed). Throws `{ refusal: 'unsafe-driver-name' }` if any driver/hook name cannot be neutralised safely.
+ */
+export async function effectiveDrivers({ gitDir, toplevel }, { run, gitPath } = {}) {
+  const execFn = run ?? (resolvedGitPath(gitPath) ? defaultExec(resolvedGitPath(gitPath)) : null);
+  if (!execFn) throw new Error('git was not found.');
+  const env = { ...gitEnv, GIT_OPTIONAL_LOCKS: '0' };
+  const result = await execFn(
+    ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', `--git-dir=${gitDir}`, 'config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
+    { cwd: toplevel, env },
+  );
+  const names = parseDriverNames(result.code === 0 ? result.stdout : '');
+  if (names.bad.length) {
+    throw Object.assign(new Error('A filter driver or hook name in this repository contains "=" or a line break, so it cannot be neutralised safely.'), { refusal: 'unsafe-driver-name' });
+  }
+  return names;
+}
+
+/**
+ * Neutralised read-only git command for untrusted folders (used by local-files.js and digest.js).
+ * Always resolves to `{ ok, stdout, limit, reason }` and never throws or inherits server secrets.
+ */
+export async function readOnlyGit(root, args, { timeout = 4000, maxBuffer = MiB, gitPath } = {}) {
+  const bin = resolvedGitPath(gitPath);
+  if (!bin) return { ok: false, stdout: '', limit: null, reason: 'no-git' };
+  const env = { ...gitEnv, GIT_OPTIONAL_LOCKS: '0' };
+  const runRaw = (argv, cwd) => new Promise(resolveRaw => {
+    const child = execFile(bin, ['--no-pager', ...argv], {
+      cwd, env, shell: false, timeout, maxBuffer, encoding: 'utf8', windowsHide: true,
+    }, (error, stdout) => {
+      if (!error) return resolveRaw({ ok: true, stdout: String(stdout ?? ''), limit: null, reason: null });
+      const limit = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+        ? 'git-output-cap'
+        : error.killed || error.signal ? 'git-timeout' : null;
+      resolveRaw({ ok: false, stdout: typeof stdout === 'string' ? stdout : '', limit, reason: limit ?? 'git-error' });
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end();
+  });
+
+  // 1. Discover toplevel and gitDir under neutral config.
+  const probe = await runRaw([...neutralArgs(), 'rev-parse', '--is-inside-work-tree', '--show-toplevel', '--absolute-git-dir'], root);
+  if (!probe.ok) return { ok: false, stdout: '', limit: probe.limit, reason: probe.limit ?? 'not-a-repo' };
+  const [inside, toplevel, gitDir] = probe.stdout.trim().split('\n');
+  if (inside !== 'true' || !toplevel || !gitDir) return { ok: false, stdout: '', limit: null, reason: 'not-a-repo' };
+
+  // 2. Discover effective filter/hook drivers (following include.path) before running any worktree command.
+  let profile;
+  try {
+    profile = await effectiveDrivers({ gitDir, toplevel }, {
+      run: async (argv, opts) => {
+        const r = await runRaw(argv, opts.cwd);
+        return { code: r.ok ? 0 : 1, stdout: r.stdout, stderr: '' };
+      },
+    });
+  } catch (error) {
+    if (error.refusal === 'unsafe-driver-name') return { ok: false, stdout: '', limit: null, reason: 'unsafe-driver-name' };
+    return { ok: false, stdout: '', limit: null, reason: 'config-error' };
+  }
+
+  // 3. Execute requested read-only subcommand with full neutralised driver profile.
+  const finalArgs = [...args];
+  if (finalArgs[0] === 'status' && !finalArgs.some(a => a.startsWith('--ignore-submodules'))) {
+    finalArgs.push('--ignore-submodules=all');
+  }
+  return runRaw([...neutralArgs(profile), `--git-dir=${gitDir}`, `--work-tree=${toplevel}`, ...finalArgs], root);
 }
 
 /** ASCII slug of a title for branch names: [a-z0-9-], at most 40 characters; '' for non-ASCII titles. */
@@ -214,13 +297,9 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
 
   /** Lists the effective filter drivers and config-based hooks (never --local: misses include.path). */
   async function sourceProfile(facts) {
-    const result = await git(['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', `--git-dir=${facts.gitDir}`,
-      'config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'], { cwd: facts.toplevel, allowFail: true, source: true });
-    const names = parseDriverNames(result.code === 0 ? result.stdout : '');
-    if (names.bad.length) {
-      throw Object.assign(new Error('A filter driver or hook name in this repository contains "=" or a line break, so it cannot be neutralised safely.'), { refusal: 'unsafe-driver-name' });
-    }
-    return names;
+    return effectiveDrivers(facts, {
+      run: (args, opts) => git(args, { ...opts, allowFail: true, source: true }),
+    });
   }
 
   async function version() {

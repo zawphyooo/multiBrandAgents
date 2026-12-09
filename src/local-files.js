@@ -1,11 +1,9 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { readOnlyGit } from './gitrepo.js';
 
-const exec = promisify(execFile);
 const maxFile = 1024 * 1024;
 const allowedFile = /^(?:Dockerfile|Makefile|Procfile|Gemfile|Rakefile)|(?:\.(?:md|markdown|txt|js|mjs|cjs|jsx|ts|tsx|json|jsonc|html|css|scss|py|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|hpp|cs|sql|toml|ya?ml|sh|bash|zsh|vue|svelte|astro|graphql|gql|proto|prisma|xml))$/i;
 const exportableMarkdown = /\.(?:md|markdown|txt)$/i;
@@ -83,18 +81,19 @@ export async function readLocal(root, file, limit = maxFile) {
 
 export async function gitSnapshot(root) {
   try {
-    const opts = { cwd: root, timeout: 4000, maxBuffer: 512 * 1024, windowsHide: true };
-    const inside = await exec('git', ['rev-parse', '--is-inside-work-tree'], opts);
-    if (inside.stdout.trim() !== 'true') return null;
+    const opts = { timeout: 4000, maxBuffer: 512 * 1024 };
+    const inside = await readOnlyGit(root, ['rev-parse', '--is-inside-work-tree'], opts);
+    if (!inside.ok || inside.stdout.trim() !== 'true') return null;
     const [branchRes, commitRes, statusRes] = await Promise.all([
-      exec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], opts).catch(() => ({ stdout: 'HEAD' })),
-      exec('git', ['rev-parse', '--short', 'HEAD'], opts).catch(() => ({ stdout: 'uncommitted' })),
-      exec('git', ['status', '--porcelain=v1', '-uall'], opts),
+      readOnlyGit(root, ['rev-parse', '--abbrev-ref', 'HEAD'], opts),
+      readOnlyGit(root, ['rev-parse', '--short', 'HEAD'], opts),
+      readOnlyGit(root, ['status', '--porcelain=v1', '-uall'], opts),
     ]);
+    if (!statusRes.ok) return null;
     const lines = statusRes.stdout.split('\n').filter(Boolean);
     return {
-      branch: branchRes.stdout.trim() || 'HEAD',
-      commit: commitRes.stdout.trim() || 'uncommitted',
+      branch: (branchRes.ok ? branchRes.stdout.trim() : '') || 'HEAD',
+      commit: (commitRes.ok ? commitRes.stdout.trim() : '') || 'uncommitted',
       dirtyCount: lines.length,
       clean: lines.length === 0,
       statusHash: hash(statusRes.stdout),

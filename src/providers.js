@@ -1167,8 +1167,10 @@ export async function runProvider(provider, {
     let childEnv = extraEnv ? { ...env, ...extraEnv } : env;
     // jail(scratchDir) → SBPL profile text: the CLI runs under sandbox-exec (enclosed reviewer jail, plan §5.2).
     const jailText = typeof jail === 'function' ? await jail({ scratchDir, binary: ready.binary }) : null;
-    // Write and folder-review jails grant only this call's scratch dir as temp space (plan §5.2 per-call TMPDIR).
-    if (jailText && (profile === 'write' || profile === 'folder-review')) childEnv = { ...childEnv, TMPDIR: scratchDir + '/' };
+    // Jailed profiles (write, folder-review, diff-review) grant only this call's scratch dir as temp space (per-call TMPDIR).
+    if (jailText && (profile === 'write' || profile === 'folder-review' || profile === 'diff-review')) {
+      childEnv = { ...childEnv, TMPDIR: scratchDir + '/' };
+    }
     const child = jailText
       ? spawn('/usr/bin/sandbox-exec', ['-p', jailText, ready.binary, ...args], { cwd: runCwd, env: childEnv, shell: false, detached: true })
       : spawn(ready.binary, args, { cwd: runCwd, env: childEnv, shell: false, detached: true });

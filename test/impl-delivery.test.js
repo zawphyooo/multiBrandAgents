@@ -94,7 +94,8 @@ test('update onto latest (conflict, Phase 7): a resolve-conflicts pass, then gat
 });
 
 test('folder review: refused without a folder-review canary; with one, the reviewer gets a read-only export without .git and a folder jail', { skip }, async () => {
-  const canaries = [{ cli: 'claude', version: '2.0', profile: 'diff-review', write: false, read: true, noNetwork: false, at: 'x' }];
+  const { JAIL_REV } = await import('../src/jail.js');
+  const canaries = [{ cli: 'claude', version: '2.0', profile: 'diff-review', write: false, read: true, noNetwork: false, jailRev: JAIL_REV, at: 'x' }];
   const seen = [];
   const h = makeHarness({
     jail: true, cliVersion: async () => '2.0', settings: { canaries },
@@ -108,7 +109,7 @@ test('folder review: refused without a folder-review canary; with one, the revie
   await assert.rejects(h.start({ reviewers: [{ provider: 'claude', access: 'folder' }], maxModelCalls: 5 }), /folder-review canary/);
   const pre = await h.runner.impl.preflight(h.planId, { folder: h.source });
   assert.equal(pre.reviewerChoices[0].folder.ok, false, 'api providers have no folder mode');
-  canaries.push({ cli: 'claude', version: '2.0', profile: 'folder-review', write: false, read: true, noNetwork: false, at: 'x' });
+  canaries.push({ cli: 'claude', version: '2.0', profile: 'folder-review', write: false, read: true, noNetwork: false, jailRev: JAIL_REV, at: 'x' });
   const { run } = await h.start({ reviewers: [{ provider: 'claude', access: 'folder' }], maxModelCalls: 5 });
   let r = await h.waitFor(run.id, ['awaiting-changes']);
   fix(r);

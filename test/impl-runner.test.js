@@ -461,8 +461,9 @@ test('amendment after reviews: gate re-runs on the same candidate and a regate b
 });
 
 test('built-in CLI reviewers: eligible only with a passing enclosed canary for the installed version; launched enclosed and jailed', { skip }, async () => {
+  const { JAIL_REV } = await import('../src/jail.js');
   const seen = [];
-  const canaries = [{ cli: 'codex', version: '0.173.0', profile: 'diff-review', write: false, read: true, noNetwork: false, at: 'x' }];
+  const canaries = [{ cli: 'codex', version: '0.173.0', profile: 'diff-review', write: false, read: true, noNetwork: false, jailRev: JAIL_REV, at: 'x' }];
   const h = makeHarness({
     jail: true, cliVersion: async () => '0.173.0', settings: { canaries },
     adapter: async (provider, opts) => { seen.push({ provider, opts }); return { state: 'completed', text: settledReview('codex') }; },

@@ -9,11 +9,11 @@ import test from 'node:test';
 import { git, hasGit, makeRepo } from './helpers/git-fixture.mjs';
 import { makeHarness, settledReview } from './helpers/impl-harness.mjs';
 import { createStreamState, invocation, parseStreamEvent, runProvider } from '../src/providers.js';
-import { implementerJail } from '../src/jail.js';
+import { implementerJail, JAIL_REV } from '../src/jail.js';
 import { createAgentRegistry } from '../src/agents.js';
 
 const skip = !hasGit();
-const writeCanary = (cli, version = '2.0', extra = {}) => ({ cli, version, profile: 'write', write: true, read: true, noNetwork: false, at: 'x', ...extra });
+const writeCanary = (cli, version = '2.0', extra = {}) => ({ cli, version, profile: 'write', write: true, read: true, noNetwork: false, jailRev: JAIL_REV, at: 'x', ...extra });
 
 test('write profile arguments: never skip-permissions, danger-full-access, --add-dir, the approval MCP or network; toolRestrictions changes nothing', () => {
   for (const cli of ['claude', 'codex', 'agy']) {
