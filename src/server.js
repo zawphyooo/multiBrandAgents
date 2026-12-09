@@ -298,18 +298,37 @@ export async function startServer({
   }
   let origin;
   let host;
-  const streams = new Set();
+  const streams = new Map(); // response -> cleanup()
+
+  const closeStream = stream => {
+    const cleanup = streams.get(stream);
+    if (!cleanup) return;
+    streams.delete(stream);
+    cleanup();
+  };
 
   // A slow reader (e.g. a background tab) only causes buffering. The stream is dropped when the backlog is
   // really large, not on the first write() === false, which caused spurious "Reconnecting" during long runs.
   const SSE_BACKLOG_LIMIT = 8 * 1024 * 1024;
   const sseWrite = (stream, frame) => {
-    stream.write(frame);
-    if (stream.writableLength > SSE_BACKLOG_LIMIT) stream.destroy();
+    if (stream.destroyed || stream.writableEnded) {
+      closeStream(stream);
+      return;
+    }
+    try {
+      stream.write(frame);
+      if (stream.writableLength > SSE_BACKLOG_LIMIT) {
+        closeStream(stream);
+        stream.destroy();
+      }
+    } catch {
+      closeStream(stream);
+      stream.destroy();
+    }
   };
   const broadcast = (eventName, payload) => {
     const frame = (eventName ? `event: ${eventName}\n` : '') + 'data: ' + JSON.stringify(payload) + '\n\n';
-    for (const stream of streams) sseWrite(stream, frame);
+    for (const stream of [...streams.keys()]) sseWrite(stream, frame);
   };
 
   // Live stream events carry only the tail of the streamed text; the full text is in GET /api/runs/:id.
@@ -389,15 +408,15 @@ export async function startServer({
       if (method === 'GET' && path === '/api/events') {
         if (streams.size >= 16) return json(response, 429, { error: 'Too many open tabs.' });
         response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-        streams.add(response);
-        response.write('retry: 1500\ndata: {}\n\n');
         const heartbeat = setInterval(() => {
           sseWrite(response, ': heartbeat\n\n');
         }, 15_000);
-        response.on('close', () => {
-          streams.delete(response);
-          clearInterval(heartbeat);
-        });
+        heartbeat.unref?.();
+        const cleanup = () => clearInterval(heartbeat);
+        streams.set(response, cleanup);
+        response.on('close', () => closeStream(response));
+        response.on('error', () => closeStream(response));
+        sseWrite(response, 'retry: 1500\ndata: {}\n\n');
         return;
       }
       if (method === 'GET' && path === '/api/runs') return json(response, 200, runner.list());
@@ -602,13 +621,18 @@ export async function startServer({
   async function shutdown() {
     if (closing) return;
     closing = true;
-    for (const stream of streams) stream.end();
+    for (const stream of [...streams.keys()]) {
+      closeStream(stream);
+      if (!stream.destroyed && !stream.writableEnded) stream.end();
+    }
     const active = runner.active;
     translator.close();
     const stopped = new Promise(resolve => server.close(resolve));
+    server.closeIdleConnections?.();
     if (active) {
       await runner.stop(active.id).catch(() => {});
-      while (runner.active) await new Promise(resolve => setTimeout(resolve, 50));
+      const deadline = Date.now() + 15_000;
+      while (runner.active && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     }
     await stopped;
     runner.close();

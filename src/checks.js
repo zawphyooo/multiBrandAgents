@@ -278,6 +278,7 @@ export function runCommand({ argv, cwd, env, profile = null, timeoutMs = 15 * 60
       rejectRun(error);
       return;
     }
+    child.stdin?.on('error', () => {});
     const redactor = createRedactor();
     const capture = createLogCapture(logBytes);
     let live = 0;

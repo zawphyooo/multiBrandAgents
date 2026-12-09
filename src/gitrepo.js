@@ -911,7 +911,18 @@ export function createGit({ gitPath = findGit(), exec, onCall } = {}) {
     let buf = '';
     let err = '';
     const waiters = [];
-    const exited = new Promise(res => child.on('close', code => { res(code); for (const w of waiters.splice(0)) w.reject(new Error(err.trim() || `update-ref exited ${code}`)); }));
+    let spawnErr = null;
+    const exited = new Promise(res => {
+      child.on('error', e => {
+        spawnErr = e;
+        res(-1);
+        for (const w of waiters.splice(0)) w.reject(e);
+      });
+      child.on('close', code => {
+        res(code);
+        for (const w of waiters.splice(0)) w.reject(spawnErr ?? new Error(err.trim() || `update-ref exited ${code}`));
+      });
+    });
     child.stdout.on('data', d => {
       buf += d;
       for (const w of [...waiters]) if (buf.includes(w.token)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(); }

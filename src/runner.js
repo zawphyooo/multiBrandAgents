@@ -599,8 +599,8 @@ export class Runner extends EventEmitter {
   save(run) {
     // A rename wins over an in-flight run object that still carries the old title.
     if (this.renamed.has(run.id)) run.title = this.renamed.get(run.id);
-    // The usage summary is derived on read and never stored.
-    const { usageSummary: _derived, ...stored } = run;
+    // Derived / ephemeral fields attached on get() are never persisted into SQLite.
+    const { usageSummary: _u, live: _l, pendingApprovals: _p, translations: _t, ...stored } = run;
     const payload = JSON.stringify(stored);
     const summary = JSON.stringify(brief(run));
     this.db.exec('BEGIN IMMEDIATE');
@@ -2079,7 +2079,7 @@ export class Runner extends EventEmitter {
   async stop(id) {
     const run = this.get(id);
     this.approvals.cancelRun(id);
-    if (run.state === 'running' && this.active?.id === id) {
+    if (this.active?.id === id) {
       this.active.controller.abort();
       return;
     }
@@ -2186,6 +2186,9 @@ export class Runner extends EventEmitter {
     const run = { ...prior, id: randomUUID(), retryOf: id, createdAt: timestamps(), state: 'queued', index, steps, calls: [] };
     delete run.callsTruncated;
     delete run.live;
+    delete run.pendingApprovals;
+    delete run.translations;
+    delete run.usageSummary;
     this.#recordLabels(run, steps.map(step => step.provider));
     this.save(run);
     void this.advance(run);

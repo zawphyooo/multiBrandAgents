@@ -16,7 +16,7 @@ import {
 } from './implement.js';
 import { groupSignal, processIdentity, sameProcess } from './providers.js';
 import { enclosedJail, folderReviewJail, implementerJail, jailAvailable, JAIL_REV } from './jail.js';
-import { implLimitSpecs } from './settings.js';
+import { implLimitSpecs, modelPattern, runBudgetHardCap, validEfforts } from './settings.js';
 
 const now = () => new Date().toISOString();
 const BUILTIN = new Set(['claude', 'codex', 'agy']);
@@ -75,8 +75,10 @@ export function implProcessItems(impl) {
   if (!impl) return [];
   const items = [];
   for (const setup of impl.setups ?? []) for (const step of setup.steps ?? []) items.push(step);
+  for (const step of impl.prepare?.setupBuilding?.steps ?? []) items.push(step);
   for (const step of impl.prepare?.baseline?.results?.flatMap(r => r.attempts ?? []) ?? []) items.push(step);
   for (const round of impl.rounds ?? []) {
+    for (const step of round.setupBuilding?.steps ?? []) items.push(step);
     for (const pass of round.passes ?? []) items.push(pass);
     for (const gate of round.gates ?? []) for (const r of gate.results ?? []) for (const a of r.attempts ?? []) items.push(a);
     for (const batch of round.batches ?? []) for (const rev of batch.reviews ?? []) items.push(rev);
@@ -380,7 +382,15 @@ export class ImplementController {
     if (out.policyError) throw new Error(out.policyError);
     if (input.policyHash !== out.policyHash) throw conflict('The test policy changed since it was shown. Review it again.');
     if (!out.reviewers.length) throw new Error('Choose at least one reviewer.');
+    const maxReviewers = this.runner.hooks.limits?.().maxReviewers ?? 8;
+    if (out.reviewers.length > maxReviewers) throw new Error(`Choose at most ${maxReviewers} reviewers.`);
     for (const r of out.reviewers) {
+      if (r.model !== undefined && (typeof r.model !== 'string' || !modelPattern.test(r.model))) {
+        throw new Error('Invalid reviewer model identifier.');
+      }
+      if (r.effort !== undefined && (typeof r.effort !== 'string' || !validEfforts.includes(r.effort))) {
+        throw new Error('Invalid reviewer reasoning effort.');
+      }
       const elig = this.reviewerEligibility(r.provider, versions);
       if (!elig.ok) throw new Error(`${r.label}: ${elig.reason}`);
       if (r.access === 'folder') {
@@ -393,7 +403,7 @@ export class ImplementController {
     if (!out.policy.checks.some(row => row.required) && input.confirmNoChecks !== true) {
       throw new Error('No required checks are configured. Confirm that the run can only end unsettled (branch or patch delivery).');
     }
-    const automated = implementerChoice === 'agent' || out.reviewers.some(r => r.provider !== 'manual');
+    const automated = implementerChoice !== 'manual' || out.reviewers.some(r => r.provider !== 'manual');
     const budget = input.maxModelCalls;
     if (automated && (!Number.isInteger(budget) || budget < 1 || budget > 500)) throw new Error('A model call budget from 1 to 500 is required.');
     const { maxRounds, maxGateFixes } = out.config;
@@ -505,7 +515,7 @@ export class ImplementController {
     this.runner.active = { id: run.id, controller };
     try {
       let guard = 0;
-      while (run.state === 'queued' && guard++ < 50) {
+      while (run.state === 'queued' && !controller.signal.aborted && guard++ < 50) {
         const impl = run.implement;
         run.state = 'running';
         this.runner.save(run);
@@ -514,10 +524,14 @@ export class ImplementController {
         else if (impl.stage === 'reviewing') await this.review(run, controller.signal);
         else if (impl.stage === 'implementing' || impl.stage === 'fixing') await this.agentPass(run, controller.signal);
         else { run.state = 'failed'; impl.errorMessage = `Unexpected stage ${impl.stage}.`; this.runner.save(run); }
-        if (controller.signal.aborted && run.state === 'running') {
+        if (controller.signal.aborted && (run.state === 'running' || run.state === 'queued')) {
           run.state = 'cancelled';
           this.runner.save(run);
         }
+      }
+      if (controller.signal.aborted && run.state === 'queued') {
+        run.state = 'cancelled';
+        this.runner.save(run);
       }
       // Auto-deliver (start-form choice): only on reaching awaiting-approval, never from unsettled.
       if (run.state === 'awaiting-approval' && !controller.signal.aborted) {
@@ -687,7 +701,11 @@ export class ImplementController {
       result = { state: 'failed', message: error.message };
     }
     this.runner.implClearStream(run.id, streamKey);
-    delete pass.process;
+    if (result.state === 'interrupted') {
+      if (pass.process) pass.lock = true;
+    } else {
+      delete pass.process;
+    }
     if (result.telemetry) pass.telemetry = result.telemetry;
     if (result.denials?.length) pass.denials = result.denials;
     if (Array.isArray(result.toolEvents)) pass.toolCalls = result.toolEvents.length;
@@ -822,11 +840,13 @@ export class ImplementController {
     let setup = null;
     if (impl.policy.setup.length) {
       try {
-        const res = await ensureSetup(ctx, { sha: cand.pass.sha, tree: cand.pass.tree, existing: impl.setups, signal, lifecycle: impl.lifecycle, onStep: () => this.runner.save(run) });
+        const res = await ensureSetup(ctx, { sha: cand.pass.sha, tree: cand.pass.tree, existing: impl.setups, signal, lifecycle: impl.lifecycle, onStep: rec => { round.setupBuilding = rec; this.runner.save(run); } });
         setup = res.setup;
         if (!res.reused) impl.setups.push(setup);
+        delete round.setupBuilding;
         impl.setupRef = { sha: cand.pass.sha };
       } catch (error) {
+        delete round.setupBuilding;
         if (error.cancelled || signal.aborted) { run.state = 'cancelled'; this.runner.save(run); return; }
         if (error.record) impl.setups.push({ ...error.record, state: 'failed' });
         const remove = impl.counters.gateFixesTotal >= impl.config.gateFixCeiling ? ['fix'] : [];
@@ -997,7 +1017,11 @@ export class ImplementController {
         onProgress: progress => this.runner.implSetStream(run.id, streamKey, typeof progress === 'number' ? { events: progress } : progress),
       });
       this.runner.implClearStream(run.id, streamKey);
-      delete rev.process;
+      if (result.state === 'interrupted') {
+        if (rev.process) rev.lock = true;
+      } else {
+        delete rev.process;
+      }
       if (result.telemetry) rev.telemetry = result.telemetry;
       if (exportDir) rev.coverage = folderCoverage(rev.coverage, observedReads(result.toolEvents, exportDir));
       if (result.state === 'completed' || result.state === 'held') {
@@ -1074,6 +1098,7 @@ export class ImplementController {
   // ---- manual review paste (import) ----------------------------------------------------------------------------------
 
   import(id, text, { slotId } = {}) {
+    if (this.mutex.has(id)) throw conflict('Another action on this run is in progress.');
     const run = this.runner.get(id);
     if (!['waiting', 'held'].includes(run.state)) throw new Error('This run has no review waiting for a paste.');
     this.runner.ensureIdle(id);
@@ -1104,10 +1129,13 @@ export class ImplementController {
       if (run.state === 'budget-reached') {
         const add = input.extraCalls;
         if (!Number.isInteger(add) || add < 1 || add > 500) throw new Error('Raise the budget by 1 to 500 calls.');
+        const nextBudget = (run.maxModelCalls ?? 0) + add;
+        if (nextBudget > runBudgetHardCap) throw new Error(`Total model call budget cannot exceed ${runBudgetHardCap}.`);
         startsWork();
-        run.maxModelCalls = (run.maxModelCalls ?? 0) + add;
+        run.maxModelCalls = nextBudget;
         impl.counters.extensions.push({ at: now(), kind: 'calls', add });
         delete impl.budgetPause;
+        delete impl.outcome;
         run.state = 'queued';
         return this.requeue(run);
       }
@@ -1837,19 +1865,32 @@ export class ImplementController {
       run.state = 'interrupted';
       save();
     }
-    if (!['running', 'queued'].includes(run.state)) {
+    const wasActive = ['running', 'queued'].includes(run.state);
+    const hasLocked = implHasLock(run);
+    if (!wasActive && !hasLocked) {
       this.cleanLeftovers(run);
       return;
     }
-    // Processes.
+    // Processes: check running/queued runs AND any run (held, waiting, failed, interrupted) carrying a process lock.
+    let changed = false;
     for (const item of implProcessItems(impl)) {
-      if (!item.process && item.state !== 'running') continue;
-      if (item.process?.kind === 'remote') { delete item.process; item.state = 'interrupted'; continue; }
+      if (!item.process && !item.lock && item.state !== 'running') continue;
+      if (item.process?.kind === 'remote') {
+        delete item.process;
+        item.lock = false;
+        item.owned = false;
+        if (wasActive || item.state === 'running') item.state = 'interrupted';
+        changed = true;
+        continue;
+      }
       const pid = item.process?.pid;
       if (!item.process?.identity) {
         // A gate attempt without a saved identity never ran (launch stub); discard it.
         delete item.process;
-        item.state = 'interrupted';
+        item.lock = false;
+        item.owned = false;
+        if (wasActive || item.state === 'running') item.state = 'interrupted';
+        changed = true;
         continue;
       }
       const live = Boolean(pid && groupSignal(pid, 0));
@@ -1858,13 +1899,18 @@ export class ImplementController {
       item.lock = live;
       item.owned = owned;
       if (live && !identity) item.uncertain = true;
+      else delete item.uncertain;
       if (!live) delete item.process;
-      item.state = 'interrupted';
+      if (wasActive || item.state === 'running') item.state = 'interrupted';
+      changed = true;
     }
-    for (const round of impl.rounds) for (const gate of round.gates) if (gate.state === 'running') gate.state = 'interrupted';
-    if (impl.setups) impl.setups = impl.setups.filter(s => s.state === 'ready' || s.state === 'removed' || s.state === 'failed');
-    run.state = 'interrupted';
-    save();
+    if (wasActive) {
+      for (const round of impl.rounds) for (const gate of round.gates) if (gate.state === 'running') gate.state = 'interrupted';
+      if (impl.setups) impl.setups = impl.setups.filter(s => s.state === 'ready' || s.state === 'removed' || s.state === 'failed');
+      run.state = 'interrupted';
+      changed = true;
+    }
+    if (changed) save();
     this.cleanLeftovers(run);
   }
 
@@ -1874,8 +1920,17 @@ export class ImplementController {
     const gateDir = join(impl.repo.dir, 'gate');
     const ready = new Set((impl.setups ?? []).filter(s => s.state === 'ready').map(s => s.key));
     const pendingUser = new Set(impl.rounds.flatMap(r => r.gates).map(g => g.userAttempt?.id).filter(Boolean));
+    // Never remove gate/{attempt,build,setup} dirs while any process using them is still locked or uncertain.
+    const setupLocked = [impl.prepare?.setupBuilding, ...(impl.rounds ?? []).map(r => r.setupBuilding), ...(impl.setups ?? [])]
+      .some(s => (s?.steps ?? []).some(st => st.lock || st.uncertain));
+    const checkLocked = [
+      ...(impl.prepare?.baseline?.results?.flatMap(r => r.attempts ?? []) ?? []),
+      ...(impl.rounds ?? []).flatMap(r => (r.gates ?? []).flatMap(g => (g.results ?? []).flatMap(res => res.attempts ?? []))),
+    ].some(a => a.lock || a.uncertain);
     let removed = false;
     for (const sub of ['attempt', 'build', 'setup']) {
+      if (sub === 'attempt' && checkLocked) continue;
+      if ((sub === 'build' || sub === 'setup') && setupLocked) continue;
       let names = [];
       try { names = readdirSync(join(gateDir, sub)); } catch { continue; }
       for (const name of names) {
