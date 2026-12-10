@@ -145,7 +145,7 @@ npm test
 
 ## Acknowledgements
 
-MBA was planned, built and reviewed with the AI agents it runs: **Claude Code** (Anthropic), **Codex** (OpenAI) and **Antigravity** (Google Gemini). Commits carry `Co-authored-by` / `Assisted-by` trailers for them.
+MBA was planned, built and reviewed with the AI agents it runs: **Claude Code** (Anthropic), **Codex** (OpenAI) and **Antigravity** (Google Gemini). Commits carry `Co-authored-by` trailers for them (Antigravity appears as Google's Gemini CLI bot, since Antigravity has no GitHub identity of its own).
 
 ## Security
 
