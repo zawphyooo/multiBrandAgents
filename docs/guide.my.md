@@ -47,6 +47,14 @@ Linux နှင့် WSL တွင် UI နှင့် manual planning သာ
 | **git** | implementation run များနှင့် git history panel | git မပါဘဲ plan ရေးနိုင်သည်။ git မရှိလျှင် launcher က သတိပေးချက် ပြသည်။ |
 | agent အနည်းဆုံး တစ်ခု | model ခေါ်ဆိုမှုများ | **Claude Code** (`claude`)၊ **Codex** (`codex`)၊ **Antigravity** (`agy`) သို့မဟုတ် API key။ တစ်ခုမှ မရှိသော်လည်း Markdown ကို ကိုယ်တိုင် paste လုပ်၍ manual plan ရေးနိုင်သည်။ |
 
+**Node.js 24+ နှင့် git ထည့်သွင်းနည်း။** ဦးစွာ `node -v` ကို run ပါ။ `v24` (သို့) အထက် ပြလျှင် Node အဆင်သင့် ဖြစ်ပြီးသားပါ။
+
+| OS | Node.js 24+ | git (မဖြစ်မနေ မဟုတ်) |
+|---|---|---|
+| macOS | `brew install node` (သို့) [nodejs.org](https://nodejs.org/en/download) မှ LTS installer | `xcode-select --install` (သို့) `brew install git` |
+| Windows | PowerShell တွင် `winget install OpenJS.NodeJS.LTS` (သို့) [nodejs.org](https://nodejs.org/en/download) မှ LTS installer၊ ပြီးလျှင် terminal အသစ် ဖွင့်ပါ | `winget install Git.Git` |
+| Linux | distribution ၏ Node 24+ package (သို့) [nodejs.org](https://nodejs.org/en/download) | package manager (`apt install git`၊ `dnf install git`) |
+
 ### MBA ကို စတင်ခြင်း
 
 ```sh

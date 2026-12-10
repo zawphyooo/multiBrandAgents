@@ -41,6 +41,14 @@ CLI (see [section 10](#10-platform-notes-windows-and-linux)); Linux and WSL run 
 | **git** | implementation runs and the git history panel | Planning works without git. The launchers warn if git is missing. |
 | At least one agent | model calls | **Claude Code** (`claude`), **Codex** (`codex`), **Antigravity** (`agy`), or an API key. Without any of them you can still plan manually by pasting Markdown. |
 
+**Installing Node.js 24+ and git.** Run `node -v` first; if it prints `v24` or higher, Node is ready.
+
+| OS | Node.js 24+ | git (optional) |
+|---|---|---|
+| macOS | `brew install node`, or the LTS installer from [nodejs.org](https://nodejs.org/en/download) | `xcode-select --install` or `brew install git` |
+| Windows | `winget install OpenJS.NodeJS.LTS` (PowerShell), or the LTS installer from [nodejs.org](https://nodejs.org/en/download); open a new terminal afterwards | `winget install Git.Git` |
+| Linux | your distribution's Node 24+ package, or [nodejs.org](https://nodejs.org/en/download) | your package manager (`apt install git`, `dnf install git`) |
+
 ### Start MBA
 
 ```sh

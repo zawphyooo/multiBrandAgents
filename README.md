@@ -14,6 +14,15 @@ A localhost AI agent command center for **Claude Code**, **Codex**, and **Antigr
 
 Requires Node.js 24+ (no `npm install` needed: MBA has no dependencies). You do not need any agent CLI or API key to try it: manual planning (pasting Markdown between steps) works without a provider.
 
+**Install Node.js 24 or newer** (skip if `node -v` already prints `v24` or higher):
+
+- **Any OS:** download the LTS installer from [nodejs.org](https://nodejs.org/en/download).
+- **macOS (Homebrew):** `brew install node`
+- **Windows:** `winget install OpenJS.NodeJS.LTS` in PowerShell, then open a new terminal.
+- **Linux:** use your distribution's Node 24+ package or [nodejs.org](https://nodejs.org/en/download) (MBA runs the UI and manual planning only on Linux).
+
+Check it with `node -v` (must print `v24` or higher). git 2.40+ is optional: macOS `xcode-select --install` or `brew install git`; Windows `winget install Git.Git`.
+
 1. Get the code: `git clone https://github.com/zawphyooo/multiBrandAgents.git`, or download it as a ZIP from GitHub and unzip it.
 2. In that folder, start the server:
 
