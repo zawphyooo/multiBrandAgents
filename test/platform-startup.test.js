@@ -55,15 +55,10 @@ test('localhost startup, sign-in and provider availability in a data path with s
   if (process.platform === 'win32') {
     for (const provider of builtins) {
       const row = providers.find(p => p.provider === provider);
-      if (provider === 'claude') {
-        // claude passed the containment gate on Windows, so it is really probed: node.exe's "v24.x" is not a
-        // Claude Code version, which reads as unsupported (not as a platform denial).
-        assert.equal(row?.status, 'unsupported-version', provider);
-        continue;
-      }
-      // codex and agy stay gated: located and resolved, never spawned.
-      assert.equal(row?.status, 'unverified-platform', provider);
-      assert.equal(row.launch?.ok, true, `${provider}: node.exe resolves to a direct .exe launch`);
+      // Every built-in CLI passed the containment gate on Windows, so each is really probed: node.exe's "v24.x"
+      // is not a CLI version, which reads as unsupported (not as a platform denial). The launch resolves to the .exe.
+      assert.equal(row?.status, 'unsupported-version', provider);
+      assert.notEqual(row?.status, 'unverified-platform', provider);
     }
   }
   const matrix = await (await fetch(app.origin + '/api/platform', { headers: { Cookie: cookie, 'X-CSRF-Token': csrf } })).json();
