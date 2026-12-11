@@ -139,11 +139,12 @@ Agent CLI တစ်ခုမှ မထည့်သွင်းရသေးလျ
 1. CLI တစ်ခုအတွက် ပြထားသော install command ကို run ပါ။ ဥပမာ Claude Code အတွက်
    `curl -fsSL https://claude.ai/install.sh | bash` (macOS / Linux)၊ `irm https://claude.ai/install.ps1 | iex`
    (Windows PowerShell) (သို့) `npm install -g @anthropic-ai/claude-code` (platform အားလုံး)၊ Codex အတွက်
-   `npm install -g @openai/codex`။ Antigravity အတွက် **Download** ဖြင့် app ကို ရယူပါ။
+   `npm install -g @openai/codex`။ Antigravity အတွက် CLI ကို ထည့်သွင်းပါ (Windows: `irm https://antigravity.google/cli/install.ps1 | iex`)။
 2. Terminal တွင် တစ်ကြိမ် sign in ဝင်ပါ: Claude Code အတွက် `claude auth login`၊ Codex အတွက် `codex login`။
-   Antigravity အတွက် app ထဲတွင် sign in ဝင်ပါ။
+   Antigravity အတွက် `agy` ကို တစ်ကြိမ် run ၍ browser တွင် sign in ဝင်ပါ (Windows: `& "$env:LOCALAPPDATA\agy\bin\agy.exe"`)။
 3. Panel ရှိ **Re-check** (သို့) **Providers** ဘေးရှိ **↻** ကို နှိပ်ပါ။ CLI သည် **Ready** ဖြစ်လာပြီး run form တွင်
    ရွေးချယ်နိုင်ပြီ ဖြစ်သည်။
+   MBA ကို ပြန်စရန် မလိုပါ (Windows တွင် PATH ထဲ မရှိသော်လည်း `%APPDATA%\npm` နှင့် `%LOCALAPPDATA%\agy\bin` ကိုပါ ရှာသည်)။
 
 CLI ကို ထည့်သွင်းပြီးသော်လည်း sign in မဝင်ရသေးလျှင် panel က **Sign in needed** ဟု မှတ်ပြီး sign-in အဆင့်ကိုသာ ပြသည်။
 
@@ -624,7 +625,10 @@ feature တစ်ခုချင်း၏ အကြောင်းရင်း�
 - `start.cmd` — Node.js နှင့် git ကို စစ်ပြီး server ကို စတင်ကာ sign-in link ကို ဖွင့်ပေးသည် (`MBA_NO_BROWSER=1` ဖြင့်
   browser ကို ကျော်နိုင်သည်)။ Windows 11 နှင့် Node 24 တွင် စမ်းသပ်ပြီးဖြစ်သည်။
 - Localhost UI၊ run history၊ Settings၊ Setup & sign-in panel နှင့် **manual planning** (Paste Markdown)။
-- Planning agent အဖြစ် **Claude Code** (scratch mode၊ reference file များသာ)၊ Windows Job Object ထဲတွင် run သည်။
+- Planning agent အဖြစ် **Claude Code**၊ **Codex** နှင့် **Antigravity** (scratch mode၊ reference file များသာ)၊ Windows Job Object ထဲတွင်
+  run သည်။ Codex ကို `npm install -g @openai/codex` ဖြင့် ထည့်သွင်းပါ။ Antigravity **CLI** ကို app နှင့် သီးခြား
+  `irm https://antigravity.google/cli/install.ps1 | iex` ဖြင့် ထည့်သွင်းရပြီး (`%LOCALAPPDATA%\agy\bin` တွင် ရောက်သဖြင့် MBA က
+  ရှာတွေ့သည်) `agy` ကို တစ်ကြိမ် run ၍ sign in ဝင်ပါ။
   MBA သည် job launcher ကို Windows နှင့်အတူ ပါလာသော .NET Framework compiler (`csc.exe`) ဖြင့် တစ်ကြိမ် compile လုပ်သည်။
   ထို compiler မရှိလျှင် Windows Features တွင် .NET Framework 4.8 ကို ဖွင့်ပါ။
 - **API provider** များ (API planning) နှင့် API-key mode ဖြင့် Claude Code — MBA က သိမ်းထားသော key (DPAPI ဖြင့်
@@ -632,7 +636,7 @@ feature တစ်ခုချင်း၏ အကြောင်းရင်း�
   ဥပမာ `scripts\set-api-key.cmd` ဖြင့် သတ်မှတ်ထားသော `ANTHROPIC_API_KEY`။ Windows 11 တွင် end-to-end run အစစ်ဖြင့်
   စစ်ဆေးအတည်ပြုပြီး ဖြစ်သည်။
 
-Windows တွင် ပိတ်ထားဆဲများ: Codex နှင့် Antigravity CLI၊ custom CLI agent များ၊ live read-only repository
+Windows တွင် ပိတ်ထားဆဲများ: custom CLI agent များ၊ live read-only repository
 access၊ implementation၊ check များနှင့် delivery။ ပိတ်ထားသော feature တစ်ခုချင်း၏ အကြောင်းရင်းကို **⚙ Settings → Platform** တွင် ကြည့်နိုင်သည်။
 
 **Linux** (နှင့် WSL): `start.sh` run နိုင်ပြီး UI နှင့် manual planning (Paste Markdown) အလုပ်လုပ်သည် (အတည်မပြုရသေး)။ Agent
@@ -693,7 +697,7 @@ jail တစ်ခုတည်းဖြင့် macOS Keychain (MBA က API key 
 | --- | --- | --- |
 | Code review တွင် Antigravity ၏ tool များ | agy သည် tool များကို ဖယ်ရှား၍ မရဘဲ ငြင်းပယ်ရုံသာ ရသည်။ Diff review အတွင်း ဖိုင်ဖတ်ရန် ကြိုးစားနိုင်သော်လည်း ကြိုးစားမှုတိုင်း ငြင်းပယ်ခံရပြီး sandbox အပြင်သို့ ဘာမှ မရောက်ပါ။ | ဘာမှ လုပ်စရာ မလိုပါ။ Run တွင် denied အဖြစ် ပြသည်။ |
 | Windows နှင့် Linux တွင် implementation | ပိတ်ထားသည် (macOS တွင်သာ)။ ထို system များတွင် sandbox၊ git နှင့် worktree ကို စစ်ဆေးပြီးမှ ဖွင့်မည်။ | Windows တွင် plan ရေးပြီး Mac တွင် implement လုပ်ပါ။ |
-| Windows ပေါ်ရှိ Codex၊ Antigravity နှင့် custom CLI များ | Windows containment စစ်ဆေးချက် တစ်ခုချင်း မအောင်မချင်း ပိတ်ထားသည်။ Claude Code သာ ဖွင့်ထားသည်။ | Windows တွင် Claude Code (သို့) API provider ကို သုံးပါ။ |
+| Windows ပေါ်ရှိ custom CLI များ | Windows containment စစ်ဆေးချက် တစ်ခုချင်း မအောင်မချင်း ပိတ်ထားသည်။ Claude Code၊ Codex နှင့် Antigravity ဖွင့်ထားသည်။ | Windows တွင် built-in CLI (သို့) API provider ကို သုံးပါ။ |
 | Linux နှင့် WSL | UI နှင့် manual planning သာ ရသည်။ | Agent run များအတွက် macOS (သို့) Windows ကို သုံးပါ။ |
 | Sign-in စစ်ဆေးချက် | Setup & sign-in panel ၏ စစ်ဆေးချက်များသည် အကောင်းဆုံး ကြိုးစားမှုသာ ဖြစ်သည်။ "unknown" ဟု ပြခြင်းသည် error မဟုတ်ပါ။ | CLI ကို ကိုယ်တိုင် တစ်ကြိမ် run ပြီး sign in ဝင်ကာ **Re-check** ကို နှိပ်ပါ။ |
 | တစ်ကြိမ်လျှင် run တစ်ခု | MBA သည် workflow တစ်ခုကိုသာ တစ်ကြိမ်တွင် run သည် (သင့်ကို စောင့်နေသော implementation run များက အခြား run ကို မတားပါ)။ | လက်ရှိ run ပြီးမှ နောက် run ကို စပါ။ |

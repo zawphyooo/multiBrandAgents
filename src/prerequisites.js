@@ -31,12 +31,19 @@ const installHelp = {
     url: 'https://docs.claude.com/en/docs/claude-code/setup',
   }),
   codex: () => ({ command: 'npm install -g @openai/codex', shell: 'Terminal', url: 'https://github.com/openai/codex' }),
-  agy: () => ({ command: null, url: 'https://antigravity.google/download' }),
+  // The Antigravity IDE alone does not install the agy CLI. Official CLI installer (antigravity.google/docs/cli/install);
+  // on Windows it puts agy.exe in %LOCALAPPDATA%\\agy\\bin, where discovery looks.
+  agy: platform => (platform === 'win32'
+    ? { command: 'irm https://antigravity.google/cli/install.ps1 | iex', shell: 'PowerShell', url: 'https://antigravity.google/docs/cli/install', note: 'prereq.note.agyPath' }
+    : { command: null, url: 'https://antigravity.google/docs/cli/install' }),
 };
 const signInHelp = {
-  claude: { command: 'claude auth login', alternative: 'claude', kind: 'cli' },
-  codex: { command: 'codex login', kind: 'cli' },
-  agy: { command: null, kind: 'app' },
+  claude: () => ({ command: 'claude auth login', alternative: 'claude', kind: 'cli' }),
+  codex: () => ({ command: 'codex login', kind: 'cli' }),
+  // Windows: the CLI keeps its own sign-in (the app's does not carry over); start it once without arguments.
+  agy: platform => (platform === 'win32'
+    ? { command: '& "$env:LOCALAPPDATA\\agy\\bin\\agy.exe"', kind: 'cli', note: 'prereq.note.agySignIn' }
+    : { command: null, kind: 'app' }),
 };
 
 /** Best-effort, non-paid sign-in check: true / false / 'unknown', plus the method when the CLI reports one. */
@@ -135,7 +142,7 @@ export async function buildPrerequisites({
       apiKeyAlternative: provider !== 'agy',
       envDefault: builtinEnvDefaults[provider] ?? null,
       install: installHelp[provider](platform),
-      signInHelp: signInHelp[provider],
+      signInHelp: signInHelp[provider](platform),
     });
   }
 

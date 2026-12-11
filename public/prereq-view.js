@@ -80,11 +80,13 @@ function providerCard(row) {
     if (install.command) todo.append(step(t('prereq.do.install', { shell: install.shell }), install.command, install.url, t('prereq.docs')));
     else todo.append(step(t('prereq.do.download'), null, install.url));
     if (install.alternative) todo.append(step(t('prereq.do.installAlt'), install.alternative));
+    if (install.note) todo.append(step(t(install.note)));
   }
   if (row.authMode !== 'apiKey' && row.auth.signedIn !== true) {
     if (row.signInHelp.kind === 'app') todo.append(step(t('prereq.do.signInApp')));
     else if (row.provider === 'claude') todo.append(step(t('prereq.do.signInClaude'), row.signInHelp.command));
     else todo.append(step(t('prereq.do.signInCli'), row.signInHelp.command));
+    if (row.signInHelp.note) todo.append(step(t(row.signInHelp.note)));
   }
   if (row.authMode === 'apiKey' && !row.auth.signedIn) {
     todo.append(step(row.auth.method === 'env' ? t('prereq.do.setEnv', { name: row.auth.envName }) : t('prereq.do.storeKey')));

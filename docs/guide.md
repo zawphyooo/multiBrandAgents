@@ -131,9 +131,10 @@ You have two ways forward.
 1. Run the install command shown for one CLI, for example `curl -fsSL https://claude.ai/install.sh | bash` (macOS /
    Linux), `irm https://claude.ai/install.ps1 | iex` (Windows PowerShell) or `npm install -g @anthropic-ai/claude-code`
    (any platform) for Claude Code, or `npm install -g @openai/codex` for Codex. For
-   Antigravity, use **Download** to get the app.
-2. Sign in once in a terminal: `claude auth login` or `codex login`. For Antigravity, sign in inside the app.
-3. Press **Re-check** in the panel (or **↻** next to **Providers**). The CLI turns **Ready**, and you can pick it in the
+   Antigravity, install the CLI (Windows: `irm https://antigravity.google/cli/install.ps1 | iex`); the app alone is not enough.
+2. Sign in once in a terminal: `claude auth login` or `codex login`. For Antigravity, run `agy` once and sign in in the
+   browser (Windows: `& "$env:LOCALAPPDATA\agy\bin\agy.exe"`), then type `/quit`.
+3. Press **Re-check** in the panel (or **↻** next to **Providers**); no restart is needed. The CLI turns **Ready**, and you can pick it in the
    run form.
 
 If a CLI is installed but not signed in, the panel marks it **Sign in needed** and shows only the sign-in step:
@@ -167,7 +168,8 @@ and MBA then checks the result. These checks never make a paid call.
 | Codex | `npm install -g @openai/codex` | `codex login` |
 | Antigravity | download the app from antigravity.google | sign in inside the Antigravity app |
 
-After signing in, press **Re-check** in the panel or **↻** next to **Providers**.
+After signing in, press **Re-check** in the panel or **↻** next to **Providers**. MBA does not need a restart: it looks
+for the CLIs again (including `%APPDATA%\npm` and `%LOCALAPPDATA%\agy\bin` on Windows, even when they are not on PATH).
 
 ### Use an API key from an environment variable instead
 
@@ -603,14 +605,17 @@ What works on Windows now:
 - `start.cmd` — checks Node.js and git, starts the server, and opens the sign-in link (`MBA_NO_BROWSER=1` skips the
   browser). Tested on Windows 11 with Node 24.
 - The localhost UI, run history, Settings, the Setup & sign-in panel, and **manual planning** (Paste Markdown).
-- **Claude Code** as a planning agent, in scratch mode (reference files only), started inside a Windows Job Object.
+- **Claude Code**, **Codex** and **Antigravity** as planning agents, in scratch mode (reference files only), started inside a
+  Windows Job Object. Codex comes from `npm install -g @openai/codex`; the Antigravity **CLI** must be installed separately from
+  the Antigravity app with `irm https://antigravity.google/cli/install.ps1 | iex` (it lands in `%LOCALAPPDATA%\agy\bin`, where MBA
+  finds it), then signed in once by running `agy`.
   MBA compiles the job launcher once with the .NET Framework compiler (`csc.exe`) that ships with Windows. If that
   compiler is missing, turn on .NET Framework 4.8 in Windows Features.
 - **API providers** (API planning) and Claude Code in API-key mode, with a key stored by MBA (encrypted with DPAPI in
   `%LOCALAPPDATA%\MBA`) or from an environment variable (read case-insensitively), for example `ANTHROPIC_API_KEY` set
   with `scripts\set-api-key.cmd`. Verified with a real end-to-end run on Windows 11.
 
-Still off on Windows: Codex and Antigravity CLIs, custom CLI agents, live read-only repository access,
+Still off on Windows: custom CLI agents, live read-only repository access,
 implementation, checks and delivery. **⚙ Settings → Platform** shows the reason for each feature that is off.
 
 **Linux** (and WSL): `start.sh` runs, and the UI and manual planning (Paste Markdown) work, unverified. Agent CLIs, API
@@ -670,7 +675,7 @@ As of December 2026 (agy 1.5.27, codex 0.173.0, Claude Code 2.1.337):
 | --- | --- | --- |
 | Antigravity tools in code review | agy cannot remove its tools, only refuse them. During a diff review it may try to read files; every attempt is denied and nothing leaves the sandbox. | Nothing; the attempts show as denied in the run. |
 | Implementation on Windows and Linux | Off (macOS only): it needs a verified sandbox, git and worktree behaviour on those systems. | Plan on Windows; implement on a Mac. |
-| Codex, Antigravity and custom CLIs on Windows | Off until each passes the Windows containment check; only Claude Code is on. | Use Claude Code or an API provider on Windows. |
+| Custom CLIs on Windows | Off until each passes the Windows containment check; Claude Code, Codex and Antigravity are on. | Use a built-in CLI or an API provider on Windows. |
 | Linux and WSL | UI and manual planning only. | Use macOS or Windows for agent runs. |
 | Sign-in checks | The Setup & sign-in panel's checks are best effort. A state shown as "unknown" is not an error. | Run the CLI once yourself to sign in, then press **Re-check**. |
 | One active run at a time | MBA runs one workflow at a time (implementation runs that wait for you do not block others). | Queue the next run after the current one finishes. |

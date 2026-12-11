@@ -185,10 +185,12 @@ test('prerequisites: per provider install / sign-in / what to do, system rows an
   const codex = info.providers.find(p => p.provider === 'codex');
   assert.equal(codex.installed, false);
   assert.deepEqual(codex.auth, { method: 'env', envName: 'OPENAI_API_KEY', signedIn: false });
-  assert.equal(codex.capability.allowed, false);
+  assert.equal(codex.capability.allowed, true, 'codex passed the Windows containment gate');
+  assert.match(info.providers.find(p => p.provider === 'agy').install.command, /antigravity\.google\/cli\/install\.ps1/);
   const agy = info.providers.find(p => p.provider === 'agy');
   assert.equal(agy.auth.signedIn, 'unknown', 'a gated CLI is never spawned for a sign-in check');
-  assert.equal(agy.signInHelp.kind, 'app');
+  assert.equal(agy.signInHelp.kind, 'cli', 'on Windows the agy CLI keeps its own sign-in');
+  assert.match(agy.signInHelp.command, /agy\\bin\\agy.exe/);
   assert.deepEqual(info.system.map(s => [s.id, s.ok]), [['node', true], ['git', true], ['csc', false]]);
   assert.ok(info.denials.some(d => d.id === 'live-repo-read' && d.reason));
   const mac = await buildPrerequisites({ settings: defaultSettings(), platform: 'darwin', env: {}, probe, nodeVersion: '22.1.0', gitPath: null, exec: async () => ({ stdout: '' }), signIn: async () => ({ signedIn: true }) });

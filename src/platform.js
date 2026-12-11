@@ -31,7 +31,12 @@ const windowsAllowed = new Set(['ui', 'manual-planning', 'api-planning']);
 // that evidence. claude: Claude Code 2.1.310 on Windows 11, 2026-12-09 (fake-provider gate in
 // test/win-job-launcher.test.js, plus the real claude.exe discovered, versioned and run through the job against a
 // local fake endpoint). codex and agy were not installed on the test machine, so they stay off.
-export const windowsCliProviders = Object.freeze(['claude']);
+// codex: Codex CLI 0.175.0 (npm .cmd shim resolved to node + codex.js) on Windows 11, 2026-12-10: discovered,
+// versioned, a real scratch call completed through the job, and a cancel mid-run left no Codex process behind.
+// agy: Antigravity CLI 1.5.28 (%LOCALAPPDATA%\\agy\\bin\\agy.exe) on Windows 11, 2026-12-10: discovered, versioned, a real
+// scratch call completed through the job (run in the owner's own session: agy's keyring sign-in is not readable over SSH),
+// and a cancel mid-run left no agy process behind.
+export const windowsCliProviders = Object.freeze(['claude', 'codex', 'agy']);
 const windowsReasons = {
   'api-planning': 'API planning on Windows stays off until a native end-to-end API run and the DPAPI credential-storage tests pass.',
   'cli-planning': `On Windows only agent CLIs verified under the Job Object launcher are on: ${windowsCliProviders.join(', ') || 'none yet'}.`,

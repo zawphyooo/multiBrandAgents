@@ -39,15 +39,16 @@ test('native Windows: UI, manual planning and API planning are on; the rest is u
   }
   assert.match(checkCapability('cli-planning', { platform: 'win32' }).reason, /Job Object/);
   // Per provider: only CLIs that passed the containment gate on Windows are on.
-  assert.deepEqual(windowsCliProviders, ['claude']);
+  assert.deepEqual(windowsCliProviders, ['claude', 'codex', 'agy']);
   assert.equal(checkCapability('cli-planning', { platform: 'win32', provider: 'claude' }).allowed, true);
-  for (const provider of ['codex', 'agy']) {
+  // Every built-in CLI is verified on Windows now; any other CLI name stays denied with the verified list.
+  for (const provider of ['futurecli']) {
     const denied = checkCapability('cli-planning', { platform: 'win32', provider });
     assert.equal(denied.allowed, false, provider);
     assert.match(denied.reason, new RegExp(`${provider} CLI is not yet verified.*Verified: claude`));
   }
   assert.equal(checkCapability('custom-cli', { platform: 'win32', provider: 'custom:x' }).allowed, false);
-  assert.deepEqual(matrix.capabilities.find(c => c.id === 'cli-planning').providers, ['claude']);
+  assert.deepEqual(matrix.capabilities.find(c => c.id === 'cli-planning').providers, ['claude', 'codex', 'agy']);
   assert.equal(checkCapability('api-planning', { platform: 'win32' }).allowed, true, 'verified by a native end-to-end API run');
 });
 
@@ -112,7 +113,8 @@ test('agent registry: check() and the adapter refuse gated providers on Windows;
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const { registry, calls, settings } = await registryFor('win32', dataDir);
   assert.doesNotThrow(() => registry.check('manual'));
-  assert.throws(() => registry.check('codex'), error => error.code === DENIAL_CODE && /codex CLI is not yet verified/.test(error.message));
+  assert.doesNotThrow(() => registry.check('agy'), 'agy passed the Windows gate');
+  assert.doesNotThrow(() => registry.check('codex'), 'codex passed the Windows gate');
   assert.doesNotThrow(() => registry.check('claude'), 'claude passed the Windows containment gate');
   const api = settings.get().apiProviders.find(item => item.id === 'local');
   assert.ok(api, 'fixture API provider saved');
@@ -121,9 +123,6 @@ test('agent registry: check() and the adapter refuse gated providers on Windows;
     const listed = (await registry.list()).find(item => item.provider === 'api:local');
     assert.notEqual(listed.status, DENIAL_CODE);
   }
-  const out = await registry.adapter('codex', {});
-  assert.equal(out.state, 'failed');
-  assert.equal(out.code, DENIAL_CODE);
   assert.deepEqual(calls, [], 'no runner was reached');
   assert.equal(registry.liveAllowed('claude'), false);
 });
@@ -144,16 +143,11 @@ test('discovery and Test CLI on Windows locate the CLI but never spawn it', asyn
   const fake = join(dir, 'fake-cli');
   writeFileSync(fake, `#!/bin/sh\ntouch "${marker}"\necho 9.9.9\n`);
   chmodSync(fake, 0o755);
-  const found = await discover('codex', dir, { cliPath: fake, platform: 'win32' });
-  assert.equal(found.status, DENIAL_CODE);
-  assert.equal(found.code, DENIAL_CODE);
+  // agy is on for Windows; a path without .exe is not a Windows executable and is refused before anything runs.
+  const found = await discover('agy', dir, { cliPath: fake, platform: 'win32' });
+  assert.equal(found.status, 'setup-required');
+  assert.equal(found.code, 'unsupported-wrapper');
   assert.equal(found.version, undefined);
-  // A path without .exe is not a Windows executable: the launch refusal joins the capability reason.
-  assert.equal(found.launch.ok, false);
-  assert.equal(found.launch.code, 'unsupported-wrapper');
-  assert.match(found.message, /Job Object.*not a Windows executable/);
-  const probe = await probeBuiltin('agy', { cliPath: fake, platform: 'win32' });
-  assert.equal(probe.status, DENIAL_CODE);
   // claude is on for Windows, but a non-.exe, non-npm-shim file is still refused before anything runs.
   const claude = await discover('claude', dir, { cliPath: fake, platform: 'win32' });
   assert.equal(claude.status, 'setup-required');
@@ -203,8 +197,6 @@ test('server (platform win32): matrix in GET /api/platform and Settings; gated r
   await expectDenied(await call('GET', '/api/implement/storage'), 'implementation');
   await expectDenied(await call('POST', '/api/git-graph', { folder: dataDir }), 'live-repo-read');
   await expectDenied(await call('POST', '/api/runs', { mode: 'single', prompt: 'x', projects: [{ root: dataDir, accessMode: 'live-readonly', files: [] }] }), 'live-repo-read');
-  const cli = await call('POST', '/api/runs', { mode: 'consensus', prompt: 'Plan it', author: { provider: 'claude' }, reviewers: [{ provider: 'codex' }] });
-  await expectDenied(cli, 'cli-planning', 'codex');
   // Manual planning stays available.
   const manual = await call('POST', '/api/runs', { mode: 'consensus', prompt: 'Plan it', clarify: false, author: { provider: 'manual' }, reviewers: [{ provider: 'manual' }] });
   assert.equal(manual.status, 201, await manual.clone().text());
@@ -247,7 +239,7 @@ test('bridge: denials keep the code and reason; the roster and mba_agents name t
   };
   const client = createClient({ dataDir, port: 1, fetchImpl });
   await assert.rejects(client.startPlan({ task: 'x' }), err => err.code === DENIAL_CODE && err.message === `[${DENIAL_CODE}] ${reason}`);
-  await assert.rejects(client.startPlan({ task: 'x', author: { provider: 'claude' }, reviewers: [{ provider: 'codex' }] }),
+  await assert.rejects(client.startPlan({ task: 'x', author: { provider: 'claude' }, reviewers: [{ provider: 'agy' }] }),
     err => err.code === DENIAL_CODE && err.reason === reason);
   assert.equal((await client.platform()).platform, 'win32');
   const handle = createHandler(client);

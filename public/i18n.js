@@ -532,7 +532,7 @@ export const en = {
   "s.keys.confirmDelete": "Delete stored key {ref}? Providers using it will need a new key.",
   "s.keys.dpapi": "Windows DPAPI (current user, %LOCALAPPDATA%\\MBA)",
   "prereq.title": "Prerequisites & sign-in",
-  "prereq.help": "What each agent CLI needs on this computer: installed, signed in, and allowed on this platform.",
+  "prereq.help": "What each agent CLI needs on this computer: installed, signed in, and allowed on this platform. After you install a CLI or sign in, press Re-check: MBA picks it up without a restart.",
   "prereq.summary": "Setup & sign-in",
   "prereq.loading": "Checking prerequisites…",
   "prereq.failed": "Could not check prerequisites: {error}",
@@ -1310,6 +1310,8 @@ export const en = {
   "flow.shortcuts.help": "F: Follow · 0: Fit · +/−: Zoom · [/]: Rounds · Esc: Close",
   "s.unsavedLeave": "You have unsaved changes in Settings. Leave without saving?",
   "impl.start.addSuggestion": "Click to add suggested checks:",
+  "prereq.note.agyPath": "The installer may say agy is not on your PATH: that is fine, MBA finds it in %LOCALAPPDATA%\\agy\\bin. Afterwards press Re-check (or restart MBA).",
+  "prereq.note.agySignIn": "This opens a browser to sign in to the Antigravity CLI (the Antigravity app's sign-in does not carry over). When it says you are signed in, type /quit, then press Re-check.",
 };
 
 export const my = {
@@ -1743,7 +1745,7 @@ export const my = {
   "s.keys.confirmDelete": "သိမ်းထားသော key {ref} ကို ဖျက်မလား? ၎င်းကိုသုံးသော provider များသည် key အသစ် လိုအပ်ပါမည်။",
   "s.keys.dpapi": "Windows DPAPI (လက်ရှိအသုံးပြုသူ၊ %LOCALAPPDATA%\\MBA)",
   "prereq.title": "လိုအပ်ချက်များနှင့် အကောင့်ဝင်ခြင်း",
-  "prereq.help": "ဤကွန်ပျူတာပေါ်တွင် agent CLI တစ်ခုချင်းစီ လိုအပ်သည်များ — ထည့်သွင်းထားခြင်း၊ အကောင့်ဝင်ထားခြင်းနှင့် ဤ platform တွင် ခွင့်ပြုထားခြင်း။",
+  "prereq.help": "ဤကွန်ပျူတာပေါ်တွင် agent CLI တစ်ခုချင်းစီ လိုအပ်သည်များ — ထည့်သွင်းထားခြင်း၊ အကောင့်ဝင်ထားခြင်းနှင့် ဤ platform တွင် ခွင့်ပြုထားခြင်း။ CLI ထည့်သွင်းပြီး (သို့) sign in ဝင်ပြီးလျှင် ပြန်စစ်ရန် ကို နှိပ်ပါ- MBA ကို ပြန်စရန် မလိုပါ။",
   "prereq.summary": "စတင်ပြင်ဆင်ခြင်းနှင့် အကောင့်ဝင်ခြင်း",
   "prereq.loading": "လိုအပ်ချက်များကို စစ်ဆေးနေသည်…",
   "prereq.failed": "လိုအပ်ချက်များကို မစစ်ဆေးနိုင်ပါ- {error}",
@@ -2521,4 +2523,6 @@ export const my = {
   "flow.shortcuts.help": "F: လိုက်ကြည့် · 0: ချိန်ညှိ · +/−: ချဲ့/ကျဉ်း · [/]: Round · Esc: ပိတ်",
   "s.unsavedLeave": "ဆက်တင်များတွင် မသိမ်းရသေးသော ပြောင်းလဲမှုများ ရှိနေသည်။ မသိမ်းဘဲ ထွက်မလား?",
   "impl.start.addSuggestion": "အကြံပြု စစ်ဆေးမှုများ ထည့်ရန် နှိပ်ပါ:",
+  "prereq.note.agyPath": "Installer က agy သည် PATH ထဲ မရှိဟု ပြနိုင်သည်- ကိစ္စမရှိပါ၊ MBA က %LOCALAPPDATA%\\agy\\bin တွင် ရှာတွေ့သည်။ ပြီးလျှင် Re-check ကို နှိပ်ပါ (သို့) MBA ကို ပြန်စပါ။",
+  "prereq.note.agySignIn": "Antigravity CLI သို့ sign in ဝင်ရန် browser ပွင့်လာမည် (Antigravity app ၏ sign-in ကို CLI က မသုံးပါ)။ Sign in ဝင်ပြီးကြောင်း ပြလျှင် /quit ရိုက်ပြီး Re-check ကို နှိပ်ပါ။",
 };
